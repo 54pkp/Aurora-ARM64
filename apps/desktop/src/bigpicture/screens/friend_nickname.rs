@@ -857,6 +857,71 @@ mod tests {
         textures.finish(&mut out);
     }
 
+    #[test]
+    fn m56d_blank_clear_never_borrows_previous_friend_receipt_or_ime() {
+        use egui::Event;
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let mut previous = m48h_nickname_ime_editor();
+        let old_scope = previous.scope;
+        let original = previous.original.clone();
+        previous.text = "old unsaved fixture".into();
+        previous.keyboard = false;
+        previous.sync_final_text();
+        let old_clear = previous.id("clear");
+        let (late, receipt) = std::sync::mpsc::channel();
+        previous.advance(Stage::Pending(
+            PendingReceipt::Synthetic(receipt), Instant::now() + Duration::from_secs(15),
+        ));
+        // Even a colliding instance and identical comparison alias must not
+        // authorize the old Clear gesture in another friend's editor.
+        let mut scope = old_scope;
+        scope.friend.recipient += 1;
+        scope.friend.visit += 1;
+        let mut edit = Editor::new(scope, previous.instance, original.clone(), Id::new("new opener"));
+        assert_eq!(edit.text, original.as_deref().unwrap());
+        assert_ne!(edit.id("clear"), old_clear);
+        // Retiring the old owner drops its only receipt; a late failure
+        // cannot put the new owner into a retry state.
+        drop(previous);
+        assert!(late.send(client::NicknameOutcome::Rejected).is_err());
+        edit.poll(&ctx);
+        assert!(matches!(edit.stage, Stage::Edit));
+        m48h_nickname_raw(&ctx, &mut textures, &mut edit,
+            vec![m48h_commit("\u{65e7}"), Event::Text("\u{65e7}".into())], &[]);
+        assert_eq!(edit.text, original.as_deref().unwrap());
+        m48h_nickname_raw(&ctx, &mut textures, &mut edit, vec![m48h_preedit("xin")], &[]);
+        m48h_nickname_raw(&ctx, &mut textures, &mut edit,
+            vec![m48h_commit("\u{65b0}"), Event::Text("\u{65b0}".into())], &["\u{65b0}"]);
+        // Terminal frame cannot authorize even a confirmed removal.
+        let terminal_frame = edit.ime_frame.expect("IME terminal observed");
+        edit.keyboard = false;
+        edit.text.clear();
+        edit.sync_final_text();
+        assert_eq!(edit.visible_edit_actions(true, true), (None, true));
+        assert!(!edit.request_ready(Some(scope), Some(&original), terminal_frame + 1, &None),
+            "blank text never saves or deletes from the Edit stage");
+        edit.advance(Stage::Clear);
+        assert!(!edit.request_ready(Some(scope), Some(&original), terminal_frame, &None));
+        assert!(!edit.request_ready(Some(old_scope), Some(&original), terminal_frame + 1, &None));
+        assert!(!edit.request_ready(Some(scope), Some(&None), terminal_frame + 1, &None));
+        assert!(edit.request_ready(Some(scope), Some(&original), terminal_frame + 1, &None));
+
+        let mut calls = 0;
+        edit.submit_with(Some(scope), Some(&original), terminal_frame + 1, None, Instant::now(),
+            |friend, expected, desired| {
+                calls += 1;
+                assert!(friend == scope.friend);
+                assert_eq!(expected, original);
+                assert_eq!(desired, None);
+                None // synthetic rejection; never a real request.
+            });
+        assert_eq!(calls, 1);
+        assert!(edit.amendable());
+        assert!(edit.text.is_empty());
+        assert_eq!(edit.original, original);
+    }
+
     // Keep the real painter, focus registry and Back routes. Demo/no-local
     // startup installs a synthetic client in a separate, temporary profile;
     // only its in-memory state impersonates a live friend readback.

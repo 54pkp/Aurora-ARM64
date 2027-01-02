@@ -5171,4 +5171,118 @@ mod wave8_pair_tests {
         assert!(retry.finish_pair());
         assert!(!retry.target_retired());
     }
+
+    #[tokio::test]
+    async fn m56c_device_tree_adapter_address_cut_does_not_poison_other_device() {
+        use BtNativeFailure::{TargetChanged, TimedOut};
+        use std::{cell::Cell, future::{pending, ready}};
+
+        // The fake tree projects the same typed properties that BlueZ
+        // inventory supplies to checked_native_device_state. Both controllers
+        // report an identical device MAC and alias; only hci0's exact canonical
+        // path and reported Adapter can be observed on this list.
+        let adapter = "/org/bluez/hci0";
+        let headset_path = "/org/bluez/hci0/dev_02_00_00_00_00_21";
+        let controller_path = "/org/bluez/hci0/dev_02_00_00_00_00_22";
+        let old_address = "02:00:00:00:00:01";
+        let new_address = "02:00:00:00:00:02";
+        let owner = ":1.88";
+        let inventory = |headset_connected, controller_paired, controller_connected, address: &str| {
+            [
+                (headset_path, "02:00:00:00:00:21", true, headset_connected, adapter),
+                (controller_path, "02:00:00:00:00:22", controller_paired, controller_connected, adapter),
+                ("/org/bluez/hci1/dev_02_00_00_00_00_22", "02:00:00:00:00:22", true, true, "/org/bluez/hci1"),
+            ].into_iter().filter_map(|(path, mac, paired, connected, reported_adapter)| {
+                checked_native_device_state(adapter, path, Some(mac), Some(paired), Some(connected),
+                    Some(reported_adapter)).expect("typed synthetic Device1 properties").map(|(mac, paired, connected)| BtDeviceWitness {
+                        owner: owner.into(), adapter: "hci0".into(), adapter_address: address.into(),
+                        path: path.into(), mac, address_type: "public".into(), paired, connected,
+                    })
+            }).collect::<Vec<_>>()
+        };
+        let initial = inventory(true, false, false, old_address);
+        assert_eq!(initial.len(), 2);
+        let headset = initial[0].clone();
+        let controller = initial[1].clone();
+        assert_eq!(headset.select_current(initial.clone(), true), Some(headset.clone()));
+        assert_eq!(controller.select_current(initial, true), Some(controller.clone()));
+        assert_ne!(headset.path, controller.path);
+        assert_eq!(native_device_name(Some("Same alias"), None, &headset.mac),
+            native_device_name(Some("Same alias"), None, &controller.mac));
+
+        // Headset Disconnect observes its own false state while the
+        // neighboring controller reports Pair/Connect success first.
+        // A foreign adapter's identical MAC cannot satisfy this readback.
+        let after = inventory(false, true, true, old_address);
+        assert!(!ends_bt_device_scope(&headset, adapter, BtDeviceScopeEvent::Removed {
+            path: controller_path, adapter: false, device: false,
+        })); // Battery1 or another irrelevant interface event.
+        assert_eq!(confirm_bound_device_state(&headset, BtDeviceReadback::Connection(false), ||
+            ready(headset.select_current(after.clone(), false).ok_or(TargetChanged))).await,
+            Ok(after[0].clone()));
+        assert!(controller.select_current(after.clone(), true).is_none());
+        assert_eq!(confirm_bound_device_state(&controller, BtDeviceReadback::Pair, ||
+            ready(controller.select_current(after.clone(), false).ok_or(TargetChanged))).await,
+            Ok(after[1].clone()));
+
+        // An old Pair is still awaiting its answer. Even if the object path,
+        // address type, peer address and daemon sender are reused, a changed
+        // controller address terminates this exact operation's observation.
+        let old = BtPairSession::new(controller.mac.clone(), "Same alias".into());
+        let old_binding = PairBinding { owner: owner.into(), device: controller_path.into() };
+        let mut old_reply = old_binding.request(Some(owner), controller_path, &old,
+            BtPairPromptKind::AuthorizeJustWorks).unwrap();
+        let old_prompt = old.visible_prompt().unwrap().id;
+        let swapped = inventory(false, false, false, new_address);
+        let current = swapped[1].clone();
+        assert!(!controller.same_object(&current));
+        assert!(controller.select_current(swapped.clone(), false).is_none());
+        assert!(!adapter_scope_changed(old_address, Some(Some(true)), Some(Some(old_address)), &["Discovering".into()]));
+        assert!(adapter_scope_changed(old_address, Some(Some(true)), Some(Some(new_address)), &[]));
+        let reads = Cell::new(0);
+        let result = while_bt_device_scope(async {
+            assert!(ends_bt_device_scope(&controller, adapter, BtDeviceScopeEvent::AdapterPowerUnavailable));
+        }, confirm_bound_device_state(&controller, BtDeviceReadback::Pair, || {
+            reads.set(reads.get() + 1);
+            ready(Ok(after[1].clone())) // equally ready old RPC/readback
+        })).await;
+        assert_eq!(result, None);
+        assert_eq!(reads.get(), 0);
+        old.retire_target(); // outer production monitor's terminal boundary
+        assert_eq!(old_reply.try_recv(), Ok(BtPairDecision::Cancel));
+        assert_eq!(old.failure(), Some(TargetChanged));
+
+        // Explicit re-selection creates an independent session on the now
+        // current adapter. A late error AND late positive from the old
+        // controller cannot become the new session's result.
+        let fresh = BtPairSession::new(current.mac.clone(), "Same alias".into());
+        let current_binding = PairBinding { owner: owner.into(), device: controller_path.into() };
+        let mut fresh_reply = current_binding.request(Some(owner), controller_path, &fresh,
+            BtPairPromptKind::AuthorizeJustWorks).unwrap();
+        let prompt = fresh.visible_prompt().unwrap().id;
+        assert_ne!(old_prompt, prompt);
+        assert!(!fresh.answer(old_prompt, BtPairDecision::Confirm));
+        assert_eq!(old.record_native_error(TimedOut), TargetChanged);
+        assert_eq!(confirm_bound_device_state(&current, BtDeviceReadback::Pair,
+            || ready(Ok(after[1].clone()))).await, Err(TargetChanged));
+        assert_eq!(fresh.failure(), None);
+        assert_eq!(fresh.visible_prompt().unwrap().id, prompt);
+        assert!(fresh.answer(prompt, BtPairDecision::Confirm));
+        assert_eq!(fresh_reply.try_recv(), Ok(BtPairDecision::Confirm));
+        assert!(fresh.finish_pair());
+        let new_paired = inventory(false, true, false, new_address);
+        let paired = fresh.confirm_paired(&current,
+            || ready(current.select_current(new_paired.clone(), false).ok_or(TargetChanged))).await.unwrap();
+        let new_link = inventory(true, true, true, new_address);
+        let verified = while_bt_device_scope(pending(), while_live_pair(Some(&fresh),
+            confirm_bound_device_state(&paired, BtDeviceReadback::Connection(true), || {
+                assert_eq!(old.record_native_error(TimedOut), TargetChanged);
+                ready(paired.select_current(new_link.clone(), false).ok_or(TargetChanged))
+            }))).await.unwrap().unwrap();
+        assert_eq!(verified, new_link[1]);
+        assert_ne!(verified.mac, new_link[0].mac);
+        assert_eq!(fresh.failure(), None);
+        assert!(!fresh.target_retired());
+        assert_eq!(while_live_pair(Some(&old), ready(Ok(verified))).await, Err(TargetChanged));
+    }
 }

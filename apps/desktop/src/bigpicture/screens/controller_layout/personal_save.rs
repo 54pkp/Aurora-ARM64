@@ -252,6 +252,17 @@ fn rebind_rename_selection(request:&Request, source:&ActionSetContext, observed:
     *store=next;true
 }
 
+// Authoring a layer title is not activation. Preserve an independently
+// selected endpoint and only refresh this document's proven selection.
+// The other author operations retain their established selection behavior.
+fn finish_author_selection(op:&PrivateSetOperation,
+    rebind:impl FnOnce()->bool, select:impl FnOnce()->bool)->bool {
+    match op {
+        PrivateSetOperation::Author(action_set_editor::Operation::RenameLayer{..}) => rebind(),
+        _ => select(),
+    }
+}
+
 fn save_selection(request:&Request, observed:&ActionSetContext, index:usize,lease:&Lease)->bool{
     let app=request.proof.visit.game;
     let current=||request.selection_current(observed.revision,lease)
@@ -479,7 +490,9 @@ fn work(request:&Request,lease:&Lease,layer_config:Option<&GameControllerConfig>
                 || now.active_action_set!=before.active_action_set{return unconfirmed();}
             let mut indices=readback.sets.iter().enumerate().filter(|(i,s)|s.name==name&&readback.selectable(*i));
             let Some((index,_))=indices.next()else{return unconfirmed();};
-            if indices.next().is_some() || !post() || !save_selection(request,&readback,index,lease){return unconfirmed();}
+            if indices.next().is_some() || !post() || !finish_author_selection(&request.op,
+                || rebind_rename_selection(request,&current,&readback,&before,lease),
+                || save_selection(request,&readback,index,lease)) {return unconfirmed();}
         }
         // All confirmations (including the stable plan key and independent
         // document reread) passed. No title/index reconstruction on return.
@@ -1693,6 +1706,114 @@ mod tests {
                 "0123456789abcdef0123456789abcdef".to_owned()).unwrap()),
             revision, scope, install: None, root: PathBuf::from("synthetic-only"),
             preferences: 3, actor_login: 4, ui_login: 5,
+        }
+    }
+
+
+    #[test]
+    fn m56c_author_layer_rename_preserves_independent_active_scope_and_exact_reopen() {
+        use action_set_editor::Operation;
+        // The imported document can display duplicate base titles; every
+        // action uses a stable key, not title or ordinal.
+        let mut doc=LayoutDocument::parse(r#""controller_mappings" {
+            "actions" {"Walk" {"title" "Twin"} "Drive" {"title" "Twin"}}
+            "preset" {"id" "0" "name" "Walk"} "preset" {"id" "1" "name" "Drive"}
+        }"#).unwrap();
+        let layer=Operation::AddLayer{parent:"Walk".into()}.edit(&mut doc,"Aux").unwrap();
+        let peer=Operation::AddLayer{parent:"Drive".into()}.edit(&mut doc,"Peer").unwrap();
+        let bind=Operation::Ordinary{parent:"Drive".into(),layer:Some(peer.clone()),control:client::Control::A};
+        let binding=client::Output::Pad(client::Control::Y).encode();
+        bind.edit(&mut doc,&binding).unwrap();
+        let old=base_rename_fixture(doc.clone(),7);
+        let walk=old.sets.iter().position(|s|s.name=="Walk").unwrap();
+        let drive=old.sets.iter().position(|s|s.name=="Drive").unwrap();
+        assert_eq!(old.sets[walk].title,old.sets[drive].title);
+        let walk_proof=old.identity(walk).unwrap();
+        let mut independent=old.identity(drive).unwrap();
+        independent["device"]=serde_json::json!({"fixture":"other"});
+        let mut before=GameControllerConfig::default();
+        before.active_action_set=drive;
+        before.action_set_scope=Some(independent.clone());
+        before.action_set_history=vec![independent.clone(),walk_proof];
+        assert_eq!(old.selected(&before),Some(walk));
+
+        let rename=Operation::RenameLayer{parent:"Walk".into(),key:layer.clone()};
+        assert!(rename.edit(&mut doc.clone(),"Peer").is_err(),"duplicate title rejected");
+        assert!(Operation::RenameLayer{parent:"Drive".into(),key:layer.clone()}.edit(&mut doc.clone(),"Wrong").is_err());
+        assert_eq!(rename.edit(&mut doc,"Renamed").unwrap(),layer);
+        let observed=base_rename_fixture(LayoutDocument::parse(&doc.write()).unwrap(),8);
+        assert_eq!(observed.document.editable_action_layers().unwrap().iter()
+            .find(|(k,_,_)|k==&layer).unwrap().1,"Renamed");
+        assert_eq!(bind.draft(&observed.document),Some(binding.clone()));
+        assert!(Request::author_readback_matches(&doc,&layer,&observed,8,&observed.digest,&layer));
+        assert!(!Request::author_readback_matches(&doc,&layer,&observed,8,&observed.digest,&peer));
+
+        let saved=std::cell::RefCell::new(None);
+        assert!(finish_author_selection(&PrivateSetOperation::Author(rename.clone()),
+            || { let (cfg,index,refresh_active)=rename_selection_rebind(&old,&observed,&before,&before).unwrap();
+                assert_eq!(index,walk);assert!(!refresh_active);
+                *saved.borrow_mut()=Some(cfg);true },
+            || panic!("rename must never actively select the historical editor endpoint")));
+        let saved=saved.into_inner().unwrap();
+        let reopened:GameControllerConfig=serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert_eq!(reopened.active_action_set,drive);
+        assert_eq!(reopened.action_set_scope,Some(independent.clone()));
+        assert_eq!(observed.selected(&reopened),Some(walk));
+        assert_eq!(reopened.action_set_history,vec![independent.clone(),observed.identity(walk).unwrap()]);
+
+        let mut concurrent=before.clone();concurrent.active_action_set=0;
+        if concurrent.active_action_set==before.active_action_set {concurrent.active_action_set=usize::MAX;}
+        assert!(!finish_author_selection(&PrivateSetOperation::Author(rename.clone()),
+            || rename_selection_rebind(&old,&observed,&before,&concurrent).is_some(),
+            || panic!("stale selection cannot trigger fallback")));
+        let rows=action_set_editor::rows(&observed);
+        assert_eq!(rename.return_target(&rows),Some(rename.clone()));
+
+        let deletion=Operation::DeleteLayer{parent:"Walk".into(),key:layer.clone()};
+        let after=deletion.after_saved(&observed.document);
+        let mut deleted=observed.document.clone();
+        assert_eq!(deletion.edit(&mut deleted,"").unwrap(),layer);
+        let final_doc=base_rename_fixture(LayoutDocument::parse(&deleted.write()).unwrap(),9);
+        let (saved2,at,active)=rename_selection_rebind(&observed,&final_doc,&reopened,&reopened).unwrap();
+        assert!(!active);assert_eq!(at,walk);
+        assert_eq!(saved2.action_set_scope,Some(independent));
+        assert_eq!(final_doc.selected(&saved2),Some(walk));
+        assert_eq!(bind.draft(&final_doc.document),Some(binding));
+        assert_eq!(after.return_target(&action_set_editor::rows(&final_doc)),Some(Operation::AddLayer{parent:"Walk".into()}));
+    }
+
+    #[test]
+    fn m56c_author_selection_route_preserves_only_rename_and_refreshes_own_active_key() {
+        use action_set_editor::Operation;
+        let mut doc=LayoutDocument::parse(r#""controller_mappings" {
+            "preset" {"id" "0" "name" "Walk"} "preset" {"id" "1" "name" "Drive"}
+        }"#).unwrap();
+        let key=Operation::AddLayer{parent:"Walk".into()}.edit(&mut doc,"Aux").unwrap();
+        let old=base_rename_fixture(doc.clone(),11);
+        let at=old.sets.iter().position(|s|s.name=="Walk").unwrap();
+        let identity=old.identity(at).unwrap();
+        let mut before=GameControllerConfig::default();
+        before.active_action_set=at;
+        before.action_set_scope=Some(identity.clone());
+        before.action_set_history=vec![identity];
+        let rename=Operation::RenameLayer{parent:"Walk".into(),key:key.clone()};
+        rename.edit(&mut doc,"Later").unwrap();
+        let observed=base_rename_fixture(LayoutDocument::parse(&doc.write()).unwrap(),12);
+
+        assert!(!Request::author_readback_matches(&doc,&key,&observed,11,&observed.digest,&key));
+        assert!(!Request::author_readback_matches(&doc,&key,&observed,12,&old.digest,&key));
+        assert!(finish_author_selection(&PrivateSetOperation::Author(rename), || {
+            let (next,index,refresh_active)=rename_selection_rebind(&old,&observed,&before,&before).unwrap();
+            assert!(refresh_active);assert_eq!(index,at);
+            assert_eq!(next.action_set_scope,observed.identity(at));
+            assert_eq!(next.action_set_history,vec![observed.identity(at).unwrap()]);
+            assert_eq!(observed.selected(&next),Some(at));true
+        }, || panic!("title edit cannot be treated as explicit activation")));
+
+        for op in [Operation::CopyBase{parent:"Walk".into()},
+            Operation::Ordinary{parent:"Walk".into(),layer:Some(key),control:client::Control::A}] {
+            assert!(finish_author_selection(&PrivateSetOperation::Author(op),
+                || panic!("other author operations must not change routing"),||true));
         }
     }
 

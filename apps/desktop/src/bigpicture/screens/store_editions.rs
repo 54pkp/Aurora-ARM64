@@ -3558,3 +3558,68 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod m56d_projection_tests {
+    use super::*;
+
+    #[test]
+    fn unseen_discount_refresh_does_not_spend_visible_sibling_or_stale_scroll_contact() {
+        let ids = [Id::unique(("edition", 7)), Id::unique(("edition", 8)), Id::unique(("edition", 9))];
+        let name = "Language pack extended edition";
+        let apps = [(42, "Base".to_owned()), (77, "Extra language pack".to_owned())];
+        let terms = DisplayTerms { initial: 3999, discount: 25, apps: &apps, complete: true };
+        let repriced = DisplayTerms { discount: 30, ..terms };
+        let group = (Some("bundle"), Some("Editions"));
+        let q = |idx: usize, price, receipt| quote_witness(ids[idx], group, name, price, false, receipt);
+        let before_quote = [
+            q(0, RowPriceState::Quoted(1999), None),
+            q(1, RowPriceState::Missing, None),
+            q(2, RowPriceState::Quoted(2999), Some(DisplayReceipt::Ready(terms))),
+        ];
+        let after_quote = [
+            before_quote[0],
+            before_quote[1],
+            q(2, RowPriceState::Quoted(2799), Some(DisplayReceipt::Ready(repriced))),
+        ];
+        assert_ne!(before_quote[2], after_quote[2]);
+        let actions = [
+            PresentedAction::Read, PresentedAction::Unavailable,
+            PresentedAction::Members { offer: member_offer(ids[2], terms), next: None },
+        ];
+        let rect = |y| Rect::from_min_size(pos2(10.0, y), egui::vec2(280.0, 60.0));
+        let rects = [rect(20.0), rect(90.0), rect(160.0)];
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(300.0, 150.0));
+        let old = FocusMemo {
+            app: 42, visit: 9, ids: ids.to_vec(), actions: actions.to_vec(),
+            quotes: before_quote.to_vec(), rects: rects.to_vec(), clip,
+            height: 220.0, retired_contact: false, interrupted: false,
+        };
+        // A hidden discount refresh must not consume the visible base edition's
+        // independent confirm or ongoing contact, despite identical provider names.
+        assert!(!projection_changed(&old, &ids, &actions, &after_quote, &rects, clip));
+        assert!(!focused_action_changed(&old, &ids, &actions, &after_quote, &rects, clip, Some(ids[0])));
+        assert_eq!(visible_action_at(&actions, &rects, clip, 1), Some(PresentedAction::Unavailable));
+        assert_eq!(visible_action_at(&actions, &rects, clip, 2), None);
+        let hidden = FocusMemo { quotes: after_quote.to_vec(), ..old.clone() };
+        // Scroll moves the newly repriced edition onto the same screen position
+        // as another card: retire old touch, do not spend old A merely on reveal.
+        let scrolled = [rect(-120.0), rect(-50.0), rect(20.0)];
+        assert!(projection_changed(&hidden, &ids, &actions, &after_quote, &scrolled, clip));
+        assert!(focused_action_changed(&hidden, &ids, &actions, &after_quote, &scrolled, clip, Some(ids[2])));
+        assert_eq!(visible_action_at(&actions, &scrolled, clip, 2), Some(actions[2]));
+        assert_eq!(pointer_fence(false, true, true, false, false), (true, true));
+        assert_eq!(pointer_fence(true, false, false, false, true), (true, false));
+        assert_eq!(pointer_fence(false, false, true, true, false), (false, false));
+        let settled = FocusMemo { rects: scrolled.to_vec(), ..hidden };
+        assert!(!projection_changed(&settled, &ids, &actions, &after_quote, &scrolled, clip));
+        assert!(!focused_action_changed(&settled, &ids, &actions, &after_quote, &scrolled, clip, Some(ids[2])));
+        // A newly visible amount change, with exactly the same actions and
+        // geometry, must still fence the stale confirm and contact.
+        let mut new_quote = after_quote;
+        new_quote[2] = q(2, RowPriceState::Quoted(2599), Some(DisplayReceipt::Ready(repriced)));
+        assert!(projection_changed(&settled, &ids, &actions, &new_quote, &scrolled, clip));
+        assert!(focused_action_changed(&settled, &ids, &actions, &new_quote, &scrolled, clip, Some(ids[2])));
+        assert_eq!(previous_browse_row(ids[2], &ids, &ids[..2]), Some(ids[1]));
+    }
+}

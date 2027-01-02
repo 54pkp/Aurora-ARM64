@@ -296,4 +296,70 @@ mod tests {
         reopened.record(12, both.clone(), Some(first));
         assert!(reopened.select_detail(12, &both, second));
     }
+
+    #[test]
+    fn m56d_two_confirmed_categories_error_read_only_then_cancel_reopen() {
+        use super::super::{Choice, EntryGate, PickerFailure, Press, Scope,
+            WishlistCategoryEdit, confirmed_request, input_batch, project_values,
+            recovery_available, refresh_admission_failure};
+        use client::{WishlistCategoryError as Error, WishlistCategoryReadout};
+
+        let a = Choice::Category(7);
+        let b = Choice::Category(9);
+        let mut memory = ReadbackMemory::default();
+        let rows = |first, second| project_values([(7, 2, first), (9, 3, second)]).unwrap();
+        let initial = rows(false, false);
+        memory.record(40, initial.clone(), Some(a));
+        assert_eq!(a.edit(), Some(WishlistCategoryEdit::Flip(7)));
+        memory.suspend();
+        let after_a = rows(true, false);
+        assert!(confirmed_request(41, true, Some((41, true))));
+        assert_eq!(memory.returning(&after_a), Some(a));
+        memory.record(41, after_a.clone(), Some(b));
+        assert_eq!(b.edit(), Some(WishlistCategoryEdit::Flip(9)));
+
+        // The next edit failed: preserve only confirmed A, never invent a
+        // checked B from the requested flip. Recovery only offers a read.
+        memory.suspend();
+        let failure = Some(PickerFailure::WriteUnconfirmed);
+        let unavailable = WishlistCategoryReadout::Unavailable(Error::WriteUnconfirmed);
+        assert!(!recovery_available(failure, true, &unavailable));
+        assert!(recovery_available(failure, false, &unavailable));
+        assert_eq!(Choice::Refresh.edit(), None);
+        assert_eq!(refresh_admission_failure(failure), failure);
+        assert!(!confirmed_request(42, true, Some((41, true))));
+        assert!(memory.last.as_ref().unwrap().1 == after_a);
+        assert_eq!(memory.returning(&after_a), Some(b));
+        // A new authoritative read, even identical, is a new correlation.
+        assert!(memory.changed(43, &after_a));
+        assert!(!memory.select_detail(43, &after_a, a));
+        memory.record(43, after_a.clone(), Some(b));
+        assert!(memory.select_detail(43, &after_a, b));
+        assert!(!memory.select_detail(41, &after_a, a));
+
+        // The actual Back batch wins, and the next visit's new surface has
+        // no prior selection (even if it reads the same category IDs).
+        let (back, input) = input_batch(&[(Press::B,false),(Press::A,false)], false);
+        assert!(back && !input.confirm);
+        let scope = Scope {owner:42,epoch:5,login:6,connection:Some(7),generation:9,
+            page:11,entered_at:12,viewport:egui::ViewportId::ROOT};
+        let armed = EntryGate::observe(
+            Some(EntryGate::observe(None, scope, 50, false)), scope, 51, false);
+        assert!(armed.armed);
+        let other = Scope { page:12,entered_at:13,..scope };
+        let held = EntryGate::observe(Some(armed), other, 52, true);
+        assert!(!held.armed);
+        let releasing = EntryGate::observe(Some(held), other, 53, true);
+        assert!(!releasing.armed);
+        assert!(EntryGate::observe(Some(releasing), other, 54, false).armed);
+
+        let mut reopened = ReadbackMemory::default();
+        assert_eq!(reopened.returning(&after_a), None);
+        assert!(!reopened.select_detail(43, &after_a, b));
+        reopened.record(44, after_a, Some(a));
+        assert!(!reopened.select_detail(43, &rows(true, false), b));
+        assert_eq!(reopened.selected, Some(a));
+        assert_eq!(reopened.last.as_ref().unwrap().1.iter().filter(|row| row.checked)
+            .map(|row| row.choice).collect::<Vec<_>>(), vec![a]);
+    }
 }

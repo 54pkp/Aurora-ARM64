@@ -5267,4 +5267,165 @@ use crate::test_textures::FrameTextures;
         assert!(!bound.matches(&state));
     }
 
+
+    #[test]
+    fn m56c_last_tick_switch_cancel_retains_only_exact_navigation() {
+        use SelectionStep::*;
+        // Numeric metadata only. The synthetic IDs and names below are not
+        // files or media reads, and there is no decoder/export/save worker.
+        let axis = Rect::from_min_max(pos2(20.0, 6.0), pos2(420.0, 26.0));
+        let geometry = TimelineGeometry::new(axis, axis, 1.42, 1.5).unwrap();
+        let idle = TimelinePointerSample { live: true, ..Default::default() };
+        let old_contact = Some((egui::TouchDeviceId(4), egui::TouchId(6)));
+        let new_contact = Some((egui::TouchDeviceId(4), egui::TouchId(7)));
+        let press = |contact| TimelinePointerSample {
+            pressed: true, down: true, captured_press: true, drag_x: Some(axis.right()),
+            touch: contact, touch_start: true, ..idle
+        };
+        let hold = |contact| TimelinePointerSample {
+            down: true, drag_x: Some(axis.right()), touch: contact, ..idle
+        };
+        let release = |contact| TimelinePointerSample {
+            released_x: Some(axis.right()), touch: contact, touch_end: true, ..idle
+        };
+        for (start_a, start_b, length) in [(17_u64, 9000_u64, 1423_u64),
+            (29_999, 9_999, 1), (1, 123_456, 250)]
+        {
+            let range_a = ClipTrimRangeMs { start_ms: start_a, end_ms: start_a + length };
+            let range_b = ClipTrimRangeMs { start_ms: start_b, end_ms: start_b + length };
+            let start_us_a = start_a * 1000;
+            let end_us_a = range_a.end_ms * 1000;
+            let start_us_b = start_b * 1000;
+            let end_us_b = range_b.end_ms * 1000;
+            let sec = |us: u64| us as f64 / 1e6;
+            let a = FrameProof { ticket: 41, decode_epoch: 8, verified: Version(1, 2, 3, 4, 5) };
+            let b = FrameProof { ticket: 42, verified: Version(1, 2, 3, 4, 6), ..a };
+            let a2 = FrameProof { ticket: 43, ..a };
+            let mut tail = None;
+            let pts_a = sec(end_us_a - 400);
+            let terminal_a = sec(end_us_a - 200);
+            assert_eq!(selection_step(range_a, a.ticket, terminal_a, true,
+                Some((a.ticket, pts_a)), true, true), HoldEnd);
+            let rail_a = selection_readback(&mut tail, a.verified, range_a, pts_a, Some(terminal_a)).unwrap();
+            let view = |proof, rail: RailRange, transport| RailView {
+                proof, geometry, duration_bits: rail.duration.to_bits(),
+                seek_window: Some(SeekWindow::new(transport, sec(length * 1000), Some(rail))),
+            };
+            let va = view(a, rail_a, ButtonIntent::Replay);
+            let mut pointer = TimelinePointer::default();
+            pointer.observe(1, Some(va), idle);
+            assert!(pointer.observe(2, Some(va), press(old_contact)).started);
+            let held = pointer.observe(3, Some(va), hold(old_contact));
+            assert_eq!(held.preview_x, Some(axis.right()));
+            assert_eq!(held.committed_x, None, "dragging does not commit a seek");
+            let draft = RailDraft { view: va, input: RailInput::Pointer, target: rail_a.duration };
+            let (to_a, resume) = selection_position_request(
+                PlaybackAction::Seek(rail_a.duration), ButtonIntent::Replay, rail_a).unwrap();
+            assert!(!resume);
+            assert_eq!((selection_seek_target(range_a, to_a).unwrap() * 1e6).round() as u64,
+                end_us_a - 201);
+            assert_eq!((rail_a.position * 1e6).round() as u64, end_us_a - start_us_a - 400);
+            // The trim owner keeps its last committed cursor, not the held
+            // end preview. The parent drain primitive is the real B-drag path.
+            assert!(pointer.cancel_held());
+            assert_eq!(player_exit(Some(PlaybackAction::Back), Some(PlaybackNotice::DecodeFailed)),
+                Some(PlayerExit::Back));
+            assert!(draft.current(None).is_none());
+
+            // The same length, another absolute interval, and a newly proven
+            // picture. No old terminal, draft or touch release is admissible.
+            let pts_b = sec(start_us_b + 101);
+            let rb = selection_readback(&mut tail, b.verified, range_b, pts_b, None).unwrap();
+            assert!(tail.is_none());
+            assert_eq!((rb.position * 1e6).round() as u64, 101);
+            assert_eq!((rb.duration * 1e6).round() as u64, length * 1000);
+            assert_eq!(selection_step(range_b, b.ticket, sec(end_us_b), true,
+                Some((a.ticket, pts_b)), true, true), Close);
+            let vb = view(b, rb, ButtonIntent::Play);
+            assert!(draft.current(Some(vb)).is_none());
+            assert!(!PlaybackAction::Seek(draft.target).receipt_current(Some(a), Some(b),
+                va.seek_window.unwrap(), vb.seek_window));
+            let observed = pointer.observe(4, Some(vb), hold(old_contact));
+            assert!(observed.blocking && observed.preview_x.is_none());
+            assert_eq!(pointer.observe(5, Some(vb), release(old_contact)).committed_x, None);
+            assert_eq!(pointer.observe(5, Some(vb), release(old_contact)).committed_x, None);
+
+            // Fresh B end release is a legitimate position, never EOF or a
+            // new trim endpoint. A same-frame duplicate cannot be committed.
+            assert!(pointer.observe(6, Some(vb), press(new_contact)).started);
+            let x = pointer.observe(7, Some(vb), release(new_contact)).committed_x.unwrap();
+            let action = PlaybackAction::Seek(rb.pointer_target(axis, x).unwrap());
+            assert!(action.receipt_current(Some(b), Some(b), vb.seek_window.unwrap(), vb.seek_window));
+            let (request, resume) = selection_position_request(action, ButtonIntent::Play, rb).unwrap();
+            assert!(!resume);
+            assert_eq!((selection_seek_target(range_b, request).unwrap() * 1e6).round() as u64, end_us_b-1);
+            assert!(!selection_frame_allowed(range_b, b.ticket, b.ticket, true, sec(end_us_b)));
+            assert_eq!(pointer.observe(7, Some(vb), release(new_contact)).committed_x, None);
+            assert_eq!((rb.position * 1e6).round() as u64, 101);
+            assert_eq!(range_b.duration_ms(), length);
+            assert_eq!(trim_scrub_window(range_b.end_ms, range_b.end_ms),
+                Some((ClipTrimRangeMs { start_ms: range_b.end_ms-1, end_ms: range_b.end_ms }, true)));
+            assert!(trim_scrub_window(range_b.end_ms+1, range_b.end_ms).is_none());
+
+            // Reopening A with an identical source identity is still a new
+            // session ticket. B's release does not authorize A2.
+            let reopened = selection_readback(&mut tail, a2.verified, range_a,
+                sec(start_us_a + 101), None).unwrap();
+            let va2 = view(a2, reopened, ButtonIntent::Play);
+            assert!(!action.receipt_current(Some(b), Some(a2), vb.seek_window.unwrap(), va2.seek_window));
+            assert!(!action.receipt_current(Some(FrameProof { ticket:a.ticket, ..a2 }), Some(a2),
+                va2.seek_window.unwrap(), va2.seek_window), "identical-source A2 needs its own ticket even at the same window");
+            assert!(!PlaybackAction::Seek(draft.target).receipt_current(Some(a), Some(a2),
+                va.seek_window.unwrap(), va2.seek_window));
+            assert_eq!(pointer.observe(8, Some(va2), release(new_contact)).committed_x, None);
+            assert_eq!(range_a.duration_ms(), length);
+            assert_eq!((reopened.position * 1e6).round() as u64, 101);
+        }
+
+        // Navigation is identity-based: retain the old opener only when the
+        // original owner/app/visit/source stamp still matches, never select a
+        // replacement at the same name or the adjacent clip on cancel.
+        let scope = (7, 11, PathBuf::from("D:/synthetic-only-m56c"));
+        let path = scope.2.join("a");
+        let other = scope.2.join("b");
+        let stamp = FileStamp(1,2,3,4,5,(6,7));
+        let replacement = FileStamp(1,2,3,4,5,(6,8));
+        let anchor = MediaAssetReturn { scope: scope.clone(), path: path.clone(), stamp,
+            login: 13, visit: 17, index: 1, offset: 42.0, anchor_fraction: Some(0.25),
+            policy: super::super::MediaAssetReturnPolicy::ExactRecording };
+        assert!(matching_player_return(&anchor, &scope, 13, 17, &path, stamp));
+        assert!(!matching_player_return(&anchor, &scope, 13, 17, &other, stamp));
+        assert!(!matching_player_return(&anchor, &scope, 13, 17, &path, replacement));
+        assert!(!matching_player_return(&anchor, &scope, 13, 18, &path, stamp));
+        let resolve = |rows| media_asset_return_index_with_policy(&anchor.path, anchor.stamp,
+            anchor.index, anchor.policy, rows);
+        assert_eq!(resolve(vec![(0, other.clone(), stamp), (3, path.clone(), stamp)]), Some(3));
+        assert_eq!(resolve(vec![(0, other, stamp), (1, path, replacement)]), None);
+        assert_eq!((anchor.index, anchor.offset, anchor.anchor_fraction), (1, 42.0, Some(0.25)));
+
+        // A synthetic metadata stamp from the actual serde schema. No file
+        // is opened, hashed, created or probed; only the exact draft key is
+        // compared. The Unix change witness is included for the real target.
+        let source_stamp: recording::TrimSourceStamp = serde_json::from_value(serde_json::json!({
+            "len": 1200_u64, "modified": {"secs_since_epoch": 14_u64, "nanos_since_epoch": 7_u32},
+            "unix": [1, 2, 14, 7],
+        })).unwrap();
+        let key = TrimReviewKey {
+            source: scope.2.join("a"), stamp: source_stamp,
+            range: ClipTrimRangeMs {start_ms:17,end_ms:1440}, total:2000, header_ms:Some(2000),
+        };
+        let preview = SelectionPreview { key: key.clone(), launch_epoch: 13, draft_instance: 19 };
+        let edited = TrimReviewKey { range: ClipTrimRangeMs {start_ms:18,end_ms:1440}, ..key.clone() };
+        let other_key = TrimReviewKey { source: scope.2.join("b"), ..key.clone() };
+        assert!(preview.owns_draft(Some((19,&key))));
+        assert!(preview.matches(Some((19,&key)),13,||true));
+        assert!(!preview.owns_draft(Some((19,&edited))));
+        assert!(!preview.owns_draft(Some((19,&other_key))));
+        assert!(!preview.owns_draft(Some((20,&key))), "same asset reopened is a different draft");
+        assert!(!preview.matches(Some((20,&key)),13,||panic!("retired draft must not check a real source")));
+        assert!(!preview.matches(Some((19,&other_key)),13,||panic!("replacement must not be checked")));
+        assert!(!preview.matches(Some((19,&key)),14,||panic!("retired login must not check a source")));
+        assert_eq!((key.range.start_ms,key.range.end_ms), (17,1440));
+
+    }
 }

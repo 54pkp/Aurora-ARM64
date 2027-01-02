@@ -969,6 +969,24 @@ fn relative_pts(origin:u64,pts:u64,previous:Option<u64>)->Result<u64>{
     if origin==0||previous.is_some_and(|p|ms<=p){return Err(io::Error::other("packet timestamp did not advance"));}
     Ok(ms)
 }
+// Matroska's packet clock has millisecond resolution. Two distinct, strictly
+// ordered compositor nanosecond timestamps may quantize to the same tick.
+// A second packet at that tick is not admissible, but it is not a replaced
+// or non-monotonic source. Retire just that held frame before any read.
+fn video_packet_pts(origin: u64, completed: u64, pts: u64, previous_ms: Option<u64>) -> Result<Option<u64>> {
+    if let Some(previous) = previous_ms {
+        // Only the same completed timeline, with strictly advancing real
+        // source PTS and intact continuity, may discard a redundant tick.
+        // Never coalesce a replay, a backward timestamp, or a source gap.
+        if completed == 0 || !source_gap_valid(completed, pts)
+            || relative_pts(origin, completed, None)? != previous
+        { return Err(io::Error::other("source video timeline interrupted")); }
+        if relative_pts(origin, pts, None)? == previous {
+            return Ok(None);
+        }
+    }
+    relative_pts(origin, pts, previous_ms).map(Some)
+}
 fn ffmpeg_args(spec:Spec,encoder:VideoEncoder,plan:VideoPlan,target:&Target,audio:bool)
     ->Result<Vec<std::ffi::OsString>>{
     let mut args=Vec::new();
@@ -2639,6 +2657,21 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
                 result=>result?,
             }
             wake.ensure_current()?;
+            let start=match clock.origin(){0=>frame.pts_ns,v=>v};
+            let ms = match video_packet_pts(start, clock.completed(), frame.pts_ns, prior_ms) {
+                Ok(Some(ms)) => ms,
+                Ok(None) => {
+                    // No packet, frame count, audio watermark, replay credit
+                    // or last_frame deadline is advanced for this descriptor.
+                    pixels.retire();
+                    frame.recycle(grant, || game.can_recycle(&stop, wake));
+                    continue;
+                }
+                Err(e) => {
+                    pixels.retire();
+                    return retire_surface_fault(Err(e), ledger, ready, || game.lose_source());
+                }
+            };
             match pixels.read_current(size, clock.completed(), frame.pts_ns, || {
                 wake.ensure_current()?;
                 input_current(&game, grant, &stop, frame.pts_ns)
@@ -2660,8 +2693,6 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
                 result=>result?,
             }
             let captured_at=Instant::now();
-            let start=match clock.origin(){0=>frame.pts_ns,v=>v};
-            let ms=relative_pts(start,frame.pts_ns,prior_ms)?;
             let header=if frames==0{packet_header(Some(spec))?}else{Vec::new()};
             let row=spec.row()?;
             let prefix=packet_prefix(ms,row.checked_mul(spec.height as usize).ok_or(io::ErrorKind::InvalidData)?);
@@ -6208,5 +6239,129 @@ cat >/dev/null
         let listing = " V..... h264_v4l2m2m\n V..... libx264\n V..... libopenh264\n";
         assert_eq!(software_replay_candidate(VideoEncoder::candidates(listing)),Some(VideoEncoder::X264));
         assert_eq!(software_replay_candidate([VideoEncoder::V4l2]),None);
+    }
+}
+
+#[cfg(test)]
+mod m56c_capture_dma_tests {
+    use super::*;
+
+    #[test]
+    fn same_millisecond_advancing_descriptor_recycles_without_advancing_completed_timeline() -> Result<()> {
+        let origin = 9_000_000_000;
+        let tight = Spec { format: XR24, width: 2, height: 2, stride: 8 };
+        let padded = Spec { stride: 12, ..tight };
+        let mut order = FrameOrder::default();
+        let mut scratch = FrameScratch::default();
+        let mut completed = 0;
+        let mut previous_ms = None;
+        let mut reads = 0;
+        let mut recycled = 0;
+        let mut packets = Vec::new();
+        let mut writes = 0;
+        for (seq, offset, spec, tag, skip) in [
+            (1, 0, tight, 1, false),
+            (2, 33_333_333, padded, 2, false),
+            (3, 33_999_999, tight, 9, true),
+            // Seq 4 is absent; a subsequent valid source tick can progress.
+            (5, 67_000_000, padded, 3, false),
+        ] {
+            let pts = origin + offset;
+            let size = order.admitted_size(Some(tight), spec, (7, seq, seq, pts))?;
+            with_fresh_video(pts, || Ok(pts), || Ok(()))?;
+            let before = (completed, previous_ms, reads, writes);
+            let ms = video_packet_pts(origin, completed, pts, previous_ms)?;
+            if ms.is_none() {
+                assert!(skip);
+                scratch.retire();
+                recycled += 1;
+                assert_eq!(scratch.0.capacity(), 0);
+                assert_eq!((completed, previous_ms, reads, writes), before);
+                continue;
+            }
+            assert!(!skip, "an unrepresentable duplicate tick must never read its descriptor");
+            let ms = ms.unwrap();
+            scratch.read_current(size, completed, pts, || Ok(()), |dst| {
+                if seq == 5 { assert!(dst.iter().all(|&b| b == 0), "old retired scratch was reused"); }
+                reads += 1;
+                dst.fill(0xee);
+                dst[..8].fill(tag);
+                dst[spec.stride as usize..spec.stride as usize+8].fill(tag+10);
+                Ok(())
+            }).unwrap();
+            let prefix = packet_prefix(ms, spec.row()? * spec.height as usize);
+            let mut partial = false;
+            let accepted = write_packet_chunks(
+                [prefix.as_slice()].into_iter().chain(spec.payload(scratch.pixels())?),
+                &mut partial, |data, _| {
+                    let n=data.len().min(3);
+                    packets.extend_from_slice(&data[..n]);
+                    Ok(PipeWriteAttempt::Written(n))
+                },
+            )?;
+            assert!(accepted && partial);
+            writes += 1;
+            completed=pts; previous_ms=Some(ms);
+            recycled += 1;
+        }
+        assert_eq!((reads,writes,recycled),(3,3,4));
+        let mut stream = packets.as_slice();
+        for (ms,tag) in [(0,1),(33,2),(67,3)] {
+            let cluster=mkv_next(&mut stream)?.unwrap();
+            assert_eq!(cluster.id,0x1f43b675);
+            let mut body=cluster.body;
+            let tc=mkv_next(&mut body)?.unwrap();
+            assert_eq!((tc.id,mkv_uint(tc.body)?),(0xe7,ms));
+            let block=mkv_next(&mut body)?.unwrap();
+            assert_eq!(block.id,0xa3);
+            assert_eq!(&block.body[..4], &[0x81,0,0,0x80]);
+            assert_eq!(&block.body[4..],[vec![tag;8],vec![tag+10;8]].concat());
+            assert!(body.is_empty());
+        }
+        assert!(stream.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn coalescing_never_licenses_replayed_time_or_old_layout_and_new_capture_is_independent() -> Result<()> {
+        let origin=9_000_000_000;
+        let first=Spec { format: XR24, width:2, height:2, stride:8 };
+        let rotated=Spec { width:1,height:4,stride:4,..first };
+        assert_eq!(first.size()?,rotated.size()?);
+        let completed=origin+33_333_333;
+        for pts in [completed-1,completed,completed+FRESH_NS+1] {
+            assert!(video_packet_pts(origin,completed,pts,Some(33)).is_err());
+        }
+        assert!(video_packet_pts(origin,completed,completed+1,Some(32)).is_err());
+        assert!(video_packet_pts(origin,0,completed+1,Some(33)).is_err());
+        assert_eq!(video_packet_pts(origin,completed,completed+1,Some(33))?,None);
+        let mut old=FrameOrder::default();
+        let mut scratch=FrameScratch::default();
+        let n=old.admitted_size(None,first,(7,1,1,origin))?;
+        scratch.read_current(n,0,origin,||Ok(()),|b|{b.fill(9);Ok(())}).unwrap();
+        let n=old.admitted_size(Some(first),first,(7,2,2,completed))?;
+        let err=scratch.read_current(n,origin,completed,||Ok(()),|b|{
+            b[..4].fill(0xdd); Err(io::ErrorKind::UnexpectedEof.into())
+        });
+        assert!(matches!(err,Err(SnapshotReadError::Surface(e)) if e.kind()==io::ErrorKind::UnexpectedEof));
+        assert!(scratch.pixels().is_empty());
+        assert_eq!(scratch.0.capacity(),0);
+        let bad=old.admitted_size(Some(first),rotated,(7,3,3,completed+1));
+        assert!(bad.is_err());
+        assert!(old.admitted_size(Some(first),first,(7,4,4,completed+2)).is_err());
+        let mut fresh=FrameOrder::default();
+        let new_origin=origin+FRESH_NS;
+        let n=fresh.admitted_size(None,rotated,(8,1,1,new_origin))?;
+        assert_eq!(video_packet_pts(new_origin,0,new_origin,None)?,Some(0));
+        scratch.read_current(n,0,new_origin,||Ok(()),|dst|{
+            assert!(dst.iter().all(|&b|b==0));
+            dst.fill(4); Ok(())
+        }).unwrap();
+        assert_eq!(rotated.payload(scratch.pixels())?.flatten().copied().collect::<Vec<_>>(),vec![4;16]);
+        let late=fresh.admitted_size(Some(rotated),first,(7,5,5,new_origin+1));
+        assert!(late.is_err());
+        scratch.retire();
+        assert!(scratch.pixels().is_empty());
+        Ok(())
     }
 }

@@ -816,4 +816,45 @@ mod m42m_feed_tests {
             (2, Some((-hi, -lo)), None));
         assert_eq!(sample.calibration, Some(SelectedStickCalibration::SavedDeviceKey([0.50, 0.0])));
     }
+
+    #[test]
+    fn m56d_cancelled_visit_rejects_late_rebound_and_new_device_requires_own_sample() {
+        let at = Instant::now();
+        let mut first = ReadOnlyStickFeed::new(at, Some(ReadOnlyStickTarget::synthetic("old",7,21)));
+        let old = report("old", [0.75,-0.5,-0.25,0.375]);
+        let gen_a = |id: &str| (id == "old").then_some(7);
+        let proof_a = |pad: &client::DetectedController| (pad.id == "old").then_some(21u32);
+        first.ingest(&old, at, gen_a, proof_a);
+        assert_eq!(first.read(at,gen_a,proof_a).unwrap().left, Some((0.75,0.5)));
+        let cancelled = at+Duration::from_millis(1);
+        first.revoke();
+        // A late neutral report from the cancelled visit is not a fresh center
+        // for any later controller, even while the old proof still resolves.
+        first.permitted_at = cancelled;
+        first.ingest(&report("old",[0.0;4]),cancelled, gen_a, proof_a);
+        assert!(first.read_with_calibration(cancelled,gen_a,proof_a, |_| panic!("cancelled visit must not look up calibration")).is_none());
+        let mut next = ReadOnlyStickFeed::new(cancelled,Some(ReadOnlyStickTarget::synthetic("new",8,22)));
+        let gen_b = |id: &str| (id == "new").then_some(8);
+        let proof_b = |pad: &client::DetectedController| (pad.id == "new").then_some(22u32);
+        assert!(next.read(cancelled,gen_b,proof_b).is_none());
+        let mut same_model = report("new",[1.125,0.5,0.0,0.0]);
+        // Another model-identical live controller is present. Its axes
+        // cannot supply the invalid left pair; only the target right center is real.
+        same_model.controllers.push(old.controllers[0].clone());
+        next.ingest(&same_model,cancelled,gen_b,proof_b);
+        let sample = next.read_with_calibration(cancelled,gen_b,proof_b, |key| {
+            assert!(key.is_none());
+            Some(SelectedStickCalibration::SharedModel)
+        }).unwrap();
+        assert_eq!((sample.instance,sample.observation,sample.left,sample.right),
+            (8,1,None,Some((0.0,0.0))));
+        assert_eq!(sample.calibration,Some(SelectedStickCalibration::SharedModel));
+        let rebound = cancelled+Duration::from_millis(2);
+        let fresh = report("new",[0.0625,-0.125,0.75,-0.25]);
+        next.ingest(&fresh,rebound,gen_b,proof_b);
+        let sample = next.read(rebound,gen_b,proof_b).unwrap();
+        assert_eq!((sample.instance,sample.observation,sample.left,sample.right),
+            (8,2,Some((0.0625,0.125)),Some((0.75,0.25))));
+        assert!(first.retired && first.read(rebound,gen_a,proof_a).is_none());
+    }
 }

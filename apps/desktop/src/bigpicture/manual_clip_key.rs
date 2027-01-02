@@ -476,4 +476,122 @@ mod tests{
         }
     }
 
+
+    #[test]
+    fn m56d_clip_busy_disconnect_stop_switch_late_receipt_and_fresh_hold() {
+        use super::super::{ReplayQueueIntent, ReplayQueueOwner, ReplayQueueTarget,
+            quick_access::chord_bridge::ReplayGuardHold, recording_batch_entry_allowed};
+
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let expires = t0 + Duration::from_secs(20);
+        let a = ReplayQueueTarget {
+            scope: scope(), launch_epoch: 4, login_generation: 5, game_instance: 6,
+        };
+        let b = ReplayQueueTarget {
+            scope: RecordingScope { app_id: a.scope.app_id + 1, session: a.scope.session + 1, ..a.scope.clone() },
+            launch_epoch: a.launch_epoch + 1, game_instance: a.game_instance + 1, ..a.clone()
+        };
+        let mut key = ManualClipKey::default();
+        let mut q = ReplayQueueOwner::default();
+        let mut hold = ReplayGuardHold::default();
+
+        assert!(key.arm(a.scope.clone(), t0, expires));
+        let start_a = key.phase(&a.scope, t0, true, None).unwrap();
+        q.publish_intent(Some(a.clone()), ReplayQueueIntent::Manual(start_a));
+        let first = q.guard_publication().unwrap();
+        hold.taking(Some(first));
+        let pad = q.stamp_guard_hold(hold.take(true).unwrap(), t0).unwrap();
+        let echo = q.stamp_registered_key(first, true, t0).unwrap();
+        assert!(q.admit(&pad, Some(&a), t0));
+        assert!(key.spend(&a.scope, start_a, pad.queued_at, t0, true, None));
+        assert!(!q.admit(&echo, Some(&a), t0));
+        let Phase::Start { segment: seg_a } = start_a else { panic!() };
+        key.start_result(&a.scope, seg_a, Some(41));
+        let stop_a = key.phase(&a.scope, at(200), false, Some(41)).unwrap();
+        q.publish_intent(Some(a.clone()), ReplayQueueIntent::Manual(stop_a));
+        let pub_stop = q.guard_publication().unwrap();
+
+        // A typed pre-stop Busy consumed the old producer. A disconnected hold
+        // already begun on this same lease must not be donated when healthy.
+        hold.taking(Some(pub_stop));
+        let busy = q.stamp_registered_key(pub_stop, true, at(200)).unwrap();
+        assert!(q.admit(&busy, Some(&a), at(200)));
+        assert!(key.stop_busy(&a.scope, stop_a, busy.queued_at, at(200)));
+        assert_eq!(key.phase(&a.scope, at(201), false, None), None);
+        assert!(q.guard_publication().is_none());
+        assert!(hold.take(false).is_none());
+        q.publish_intent(Some(a.clone()), ReplayQueueIntent::Manual(stop_a));
+        assert_ne!(q.guard_publication(), Some(pub_stop));
+        assert!(hold.take(true).is_none());
+        assert!(!q.admit(&busy, Some(&a), at(400)));
+        assert!(q.stamp_registered_key(pub_stop, true, at(400)).is_none());
+        assert!(!key.spend(&a.scope, stop_a, at(200), at(400), false, Some(41)));
+
+        hold.taking(q.guard_publication());
+        let pub_retry = q.guard_publication().unwrap();
+        let retry = q.stamp_guard_hold(hold.take(true).unwrap(), at(400)).unwrap();
+        let retry_echo = q.stamp_registered_key(pub_retry, true, at(400)).unwrap();
+        assert!(q.admit(&retry, Some(&a), at(400)));
+        assert!(key.spend(&a.scope, stop_a, retry.queued_at, at(400), false, Some(41)));
+        assert!(!q.admit(&retry_echo, Some(&a), at(400)));
+        assert_eq!(key.phase(&a.scope, at(600), false, Some(41)), None);
+        assert!(!key.spend(&a.scope, stop_a, at(600), at(600), false, Some(41)));
+        let while_stopping = key.phase(&a.scope, at(600), false, Some(41));
+        // Same production publication choice: no Manual phase while stopping.
+        if let Some(phase) = while_stopping {
+            q.publish_intent(Some(a.clone()), ReplayQueueIntent::Manual(phase));
+        } else {
+            q.publish(None);
+        }
+        assert!(q.guard_publication().is_none());
+        hold.taking(q.guard_publication());
+
+        // Foreground replacement while Stop is outstanding, including a
+        // reused numeric attempt on the next app. No cross-game readback.
+        assert!(!recording_batch_entry_allowed(false, false, false));
+        q.publish(None);
+        key.retire_wrong_scope(&b.scope);
+        q.publish(Some(b.clone()));
+        assert!(hold.take(true).is_none());
+        assert!(!q.admit(&retry_echo, Some(&b), at(700)));
+        assert!(!q.admit(&retry, Some(&b), at(700)));
+        // A fresh background gesture may save B's recent clip only once.
+        // Neither the old Manual chord nor this Background stamp can become
+        // a permission for the next explicitly armed Manual segment.
+        hold.taking(q.guard_publication());
+        let pub_b = q.guard_publication().unwrap();
+        let recent = q.stamp_guard_hold(hold.take(true).unwrap(), at(700)).unwrap();
+        let recent_echo = q.stamp_registered_key(pub_b, false, at(700)).unwrap();
+        assert!(!recent.is_manual());
+        assert!(q.admit(&recent, Some(&b), at(700)));
+        assert!(!q.admit(&recent_echo, Some(&b), at(700)));
+        assert!(key.phase(&b.scope, at(700), true, None).is_none());
+        assert!(key.arm(b.scope.clone(), at(700), expires));
+        let start_b = key.phase(&b.scope, at(700), true, None).unwrap();
+        q.publish_intent(Some(b.clone()), ReplayQueueIntent::Manual(start_b));
+        assert!(q.stamp_registered_key(pub_retry, true, at(700)).is_none());
+        assert!(!q.admit(&recent_echo, Some(&b), at(700)));
+        hold.taking(q.guard_publication());
+        let fresh = q.stamp_guard_hold(hold.take(true).unwrap(), at(700)).unwrap();
+        assert!(recording_batch_entry_allowed(true, false, false));
+        assert!(q.admit(&fresh, Some(&b), at(700)));
+        assert!(key.spend(&b.scope, start_b, fresh.queued_at, at(700), true, None));
+        let Phase::Start { segment: seg_b } = start_b else { panic!() };
+        assert_ne!(seg_a, seg_b);
+        key.start_result(&b.scope, seg_b, Some(41));
+        assert!(!key.stop_busy(&a.scope, stop_a, retry.queued_at, at(700)));
+        key.retire_phase(&a.scope, stop_a);
+        key.start_result(&a.scope, seg_a, Some(41));
+        let stop_b = key.phase(&b.scope, at(900), false, Some(41)).unwrap();
+        assert_ne!(stop_a, stop_b);
+        q.publish_intent(Some(b.clone()), ReplayQueueIntent::Manual(stop_b));
+        hold.taking(q.guard_publication());
+        let fresh_stop = q.stamp_guard_hold(hold.take(true).unwrap(), at(900)).unwrap();
+        assert!(q.admit(&fresh_stop, Some(&b), at(900)));
+        assert!(key.spend(&b.scope, stop_b, fresh_stop.queued_at, at(900), false, Some(41)));
+        key.retire_phase(&b.scope, stop_b);
+        assert_eq!(key.phase(&b.scope, at(900), true, Some(41)), None);
+    }
+
 }

@@ -2312,4 +2312,68 @@ mod tests {
         assert_eq!(original.commands[0].subcommands,[T::Y,T::B]);
     }
 
+
+    #[test]
+    fn m56d_cancel_back_grip_timing_twice_then_remove_only_the_selected_command() {
+        use NativeActivator as A;
+        use NativeTarget as T;
+        use Row::*;
+        const UP: (u16, u16) = (0, 0);
+        const BACK_FACE: (u16, u16) = (0x2000, 0);
+        const CONFIRM_FACE: (u16, u16) = (0, 0x1000);
+        let removed = NativeCommand {
+            id: 5, target: T::X, activator: A::LongPress { hold_ms: 625 },
+            subcommands: vec![T::Lb, T::Up],
+        };
+        let survivor = NativeCommand {
+            id: 71, target: T::X, activator: A::LongPress { hold_ms: 875 },
+            subcommands: vec![T::Lb, T::Down],
+        };
+        let program = NativeCommandProgram { commands: vec![removed.clone(), survivor.clone()] };
+        let mut d = Draft::new(None, Some(&program)).unwrap();
+        let mut frames = CancelFrames::new();
+        let step = |d: &mut Draft, row| {
+            assert!(d.options().1.iter().any(|(r, _)| *r == row), "{row:?}");
+            assert_eq!(d.choose(row), Decision::Continue);
+        };
+        let selected = |d: &Draft| { let (_, rows, i) = d.options(); rows[i].0 };
+        step(&mut d, Main(5));
+        for _ in 0..2 {
+            step(&mut d, EditTiming(5));
+            assert_eq!(selected(&d), ChooseTiming(625));
+            assert!(!frames.frame(&mut d, true, UP, vec![]).0);
+            assert!(frames.frame(&mut d, true, BACK_FACE, vec![]).1);
+            assert_eq!(selected(&d), EditTiming(5));
+            // A replacement surface must drain held Back and old Confirm.
+            assert!(!frames.frame(&mut d, true, BACK_FACE, vec![]).0);
+            assert!(!frames.frame(&mut d, true, CONFIRM_FACE, vec![]).0);
+            assert!(!frames.frame(&mut d, true, UP, vec![]).0);
+            assert!(!d.changed());
+            assert_eq!(d.commands(), program.commands);
+        }
+        step(&mut d, OpenSub(5, 1));
+        step(&mut d, RemoveSub(5, 1));
+        assert_eq!(selected(&d), OpenSub(5, 0));
+        assert_eq!(d.command(5).unwrap().subcommands, [T::Lb]);
+        assert_eq!(d.command(71), Some(&survivor));
+        step(&mut d, RemoveMain(5));
+        assert_eq!(selected(&d), Main(71));
+        assert_eq!(d.commands(), [survivor.clone()]);
+        // A queued row from the old program cannot remove another command.
+        assert_eq!(d.choose(RemoveMain(5)), Decision::Continue);
+        let (_, rows, i) = d.options();
+        assert_eq!(rows[i], (Main(71), command_label(&survivor)));
+        assert!(rows[i].1.contains("875 ms") && rows[i].1.ends_with(" + LB + Down"));
+        let Decision::Save(NativeCommandEdit::Program(proposal)) = d.choose(Save) else {
+            panic!("expected an explicit typed proposal");
+        };
+        assert_eq!(proposal.commands, [survivor]);
+        assert!(proposal.valid());
+        assert!(d.back());
+        assert_eq!(selected(&d), Back);
+        assert_eq!(d.choose(Cancel), Decision::Cancel);
+        let mut reopened = Draft::new(None, Some(&program)).unwrap();
+        assert_eq!(reopened.commands(), [removed, program.commands[1].clone()]);
+        assert_eq!(reopened.choose(Save), Decision::Unchanged);
+    }
 }

@@ -3289,3 +3289,151 @@ mod w41_nm_readback_tests {
         assert!(decode_nm_object("o \"/org/freedesktop/NetworkManager/Devices/4\"", prefix).is_none());
     }
 }
+
+#[cfg(test)]
+mod m56c_wifi_latest_tests {
+    use super::*;
+    use default_network_details::{Wifi, project_bound};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn m56c_wired_default_and_same_name_reconnect_keep_current_signal_and_diagnosis_separate() {
+        const ACT: &str = "/org/freedesktop/NetworkManager/ActiveConnection/";
+        const DEVICE: &str = "wlan-fixture";
+        const WIFI: &str = concat!(
+            "GENERAL.DEVICE:wlan-fixture\nGENERAL.TYPE:wifi\nGENERAL.STATE:100\n",
+            "GENERAL.DBUS-PATH:/org/freedesktop/NetworkManager/Devices/7\n",
+            "GENERAL.CON-PATH:/org/freedesktop/NetworkManager/ActiveConnection/10\n",
+            "GENERAL.CONNECTION:Same profile\n",
+            "IP4.ADDRESS[1]:192.0.2.27/24\nIP4.GATEWAY:192.0.2.1\nIP4.DNS[1]:192.0.2.53\n",
+        );
+        const WIRED: &str = concat!(
+            "GENERAL.DEVICE:eth-fixture\nGENERAL.TYPE:ethernet\nGENERAL.STATE:100\n",
+            "GENERAL.DBUS-PATH:/org/freedesktop/NetworkManager/Devices/3\n",
+            "GENERAL.CON-PATH:/org/freedesktop/NetworkManager/ActiveConnection/3\n",
+            "IP4.ADDRESS[1]:203.0.113.8/24\nIP4.GATEWAY:203.0.113.1\n",
+        );
+        let old_raw = format!("{WIRED}{WIFI}");
+        let new_raw = format!(
+            "{WIRED}{}GENERAL.IP4-CONNECTIVITY:4\n",
+            WIFI.replace("ActiveConnection/10", "ActiveConnection/11")
+                .replace("192.0.2.", "198.51.100.")
+        );
+        let start = Instant::now();
+        let reconnect = start + Duration::from_millis(5);
+        let observed = reconnect + Duration::from_millis(1);
+        let old_path = format!("{ACT}10");
+        let new_path = format!("{ACT}11");
+        let protocol = |raw, activation, at, now| {
+            nmcli_wifi_readback_with_dns(
+                raw,
+                Some(WifiDnsFailure {
+                    device: DEVICE,
+                    activation_path: activation,
+                    observed_at: at,
+                }),
+                now,
+            )
+        };
+
+        // The previous lookup was a real scoped negative, and remains recent
+        // in wall time when it arrives after the same-name reconnect.
+        assert!(matches!(
+            protocol(&old_raw, &old_path, start, observed),
+            WifiLinkReadback::DnsLookupFailed(_)
+        ));
+        assert!(matches!(
+            protocol(&new_raw, &old_path, start, observed),
+            WifiLinkReadback::Full(_)
+        ));
+        assert!(matches!(
+            protocol(&new_raw, &new_path, start, start + Duration::from_secs(2)),
+            WifiLinkReadback::Full(_)
+        ));
+
+        let (old_id, old_detail, old_v6) = scoped_wifi_lease(&old_raw).unwrap();
+        let (new_id, new_detail, new_v6) = scoped_wifi_lease(&new_raw).unwrap();
+        assert_eq!(old_id.device, new_id.device);
+        assert_ne!(old_id, new_id);
+        let ap = |strength| decode_wifi_broadcast("ay 7 70 105 120 116 117 114 101", strength);
+        let previous = WifiRouteWitness {
+            ap: Some("/org/freedesktop/NetworkManager/AccessPoint/10".into()),
+            ip4: Some("/org/freedesktop/NetworkManager/IP4Config/10".into()),
+            ip6: None,
+            default4: true,
+            default6: false,
+            connectivity: [None; 2],
+        };
+        let old = (
+            previous.finish(
+                old_detail,
+                old_v6,
+                HttpProxyState::Unknown,
+                ap(Some("y 83")),
+            ),
+            start,
+        );
+        let admitted = project_bound(Wifi::Connected, false, Some(&old.0))
+            .1
+            .unwrap();
+        assert_eq!(admitted.ap.as_ref().unwrap().signal, Some(83));
+
+        // While the old diagnostics arrive with no current scoped receipt,
+        // report the live link as associated but don't borrow old AP quality.
+        let (gap, admitted) = project_bound(
+            Wifi::Connected,
+            false,
+            ScopedWifiReadback::for_visit(Some(&old), reconnect),
+        );
+        assert_eq!(
+            (gap.link, gap.ssid, gap.reachability),
+            (Wifi::Connected, None, WifiReachability::Unknown)
+        );
+        assert!(admitted.is_none());
+        let actual_disconnect = WIFI.replace("GENERAL.STATE:100", "GENERAL.STATE:30");
+        assert_eq!(
+            parse_nmcli_wifi_readback(&format!("{WIRED}{actual_disconnect}")),
+            WifiLinkReadback::Offline
+        );
+
+        let current = WifiRouteWitness {
+            ap: Some("/org/freedesktop/NetworkManager/AccessPoint/11".into()),
+            ip4: Some("/org/freedesktop/NetworkManager/IP4Config/11".into()),
+            connectivity: [Some(4), None],
+            ..previous
+        };
+        for (strength, expected) in [(Some("y 0"), Some(0)), (Some("y 101"), None), (None, None)] {
+            let mut group = current.finish(
+                new_detail.clone(),
+                new_v6.clone(),
+                HttpProxyState::NotConfigured,
+                ap(strength),
+            );
+            group.reachability =
+                current.stable_reachability(&current, &group.network.detail, &group.ipv6);
+            let receipt = (group, observed);
+            let new_group = ScopedWifiReadback::for_visit(Some(&receipt), reconnect);
+            // The same Wi-Fi readback remains usable as the system's default
+            // IPv4 route moves to wired, goes unknown, and returns to Wi-Fi.
+            for (default, gateway) in [
+                ((Some("eth-fixture"), false), None),
+                ((None, true), None),
+                ((None, false), Some("198.51.100.1")),
+                ((Some(DEVICE), false), Some("198.51.100.1")),
+            ] {
+                let (mut row, accepted) = project_bound(Wifi::Connected, false, new_group);
+                row.settle_default_interfaces([default, (None, false)]);
+                assert_eq!(
+                    (row.link, row.ssid, row.reachability),
+                    (Wifi::Connected, Some("Fixture"), WifiReachability::Full)
+                );
+                assert_eq!(row.gateway, gateway);
+                assert_eq!(row.dns, ["198.51.100.53"]);
+                assert_eq!(accepted.unwrap().ap.as_ref().unwrap().signal, expected);
+                let value = row.detail_value();
+                assert!(value.contains("198.51.100.27/24"));
+                assert!(!value.contains("192.0.2.") && !value.contains("203.0.113."));
+            }
+        }
+    }
+}
