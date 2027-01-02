@@ -2954,6 +2954,31 @@ impl std::fmt::Debug for Command {
     }
 }
 
+/// One process-local presentation receipt, minted by a real download worker
+/// and bound to its original login. Clones share the same one-shot claim.
+#[derive(Clone, Debug)]
+pub struct DownloadCompletionNotice {
+    consumed: Arc<std::sync::atomic::AtomicBool>,
+    login: std::sync::Weak<std::sync::RwLock<bool>>,
+}
+
+impl DownloadCompletionNotice {
+    pub(crate) fn new(
+        consumed: Arc<std::sync::atomic::AtomicBool>,
+        login: std::sync::Weak<std::sync::RwLock<bool>>,
+    ) -> Self {
+        Self { consumed, login }
+    }
+
+    /// Claim before evaluating presentation policy, even if both effects
+    /// will be muted. No download, inbox, or history state is changed.
+    pub fn claim(&self) -> bool {
+        let Some(login) = self.login.upgrade() else { return false };
+        let Ok(open) = login.read() else { return false };
+        *open && !self.consumed.swap(true, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// Only an explicit worker cancellation, never its diagnostic text, creates Cancelled.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DownloadFinishError {
@@ -3887,7 +3912,12 @@ pub enum Event {
     HeldDownloads { owner: SteamId, state: download::held::Queue },
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     HeldReconnectResult { issue: HeldReconnectAttempt, result: HeldReconnectOutcome },
-    DownloadFinished { app_id: AppId, result: Result<String, DownloadFinishError> },
+    DownloadFinished {
+        app_id: AppId,
+        result: Result<String, DownloadFinishError>,
+        /// Only a successful real worker terminal carries a presentation receipt.
+        notice: Option<DownloadCompletionNotice>,
+    },
     WorkshopUnsubscribed { file_id: u64, result: Result<(), String> },
     WorkshopMutationResult { ticket: WorkshopMutationTicket, result: Result<(), String> },
     WorkshopResults { request_id: u64, total: u64, items: Vec<model::WorkshopEntry> },

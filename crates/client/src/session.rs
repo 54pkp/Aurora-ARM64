@@ -4856,7 +4856,35 @@ mod w38_native_launch_terminals {
 }
 
 type LaunchTx = mpsc::UnboundedSender<(AppId, LaunchUpdate)>;
-type DownloadTerminal = (AppId, Option<std::sync::Arc<depot::Progress>>, Result<String, crate::download::Failure>);
+#[derive(Clone)]
+struct DownloadTerminalWorker {
+    progress: std::sync::Arc<depot::Progress>,
+    notice: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl DownloadTerminalWorker {
+    fn new(progress: std::sync::Arc<depot::Progress>) -> Self {
+        Self { progress, notice: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)) }
+    }
+}
+
+type DownloadTerminal = (AppId, Option<DownloadTerminalWorker>, Result<String, crate::download::Failure>);
+
+fn download_terminal_event(
+    login: &login_events::LoginEvents,
+    app_id: AppId,
+    worker: Option<DownloadTerminalWorker>,
+    result: Result<String, crate::download::Failure>,
+    accepted_cancel: bool,
+) -> Event {
+    let result = crate::download::Failure::finish_worker(result, accepted_cancel);
+    let notice = if result.is_ok() {
+        worker.map(|worker| login.download_completion_notice(worker.notice))
+    } else {
+        None
+    };
+    Event::DownloadFinished { app_id, result, notice }
+}
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn send_verified_stop(app_id: AppId, job: odin_stop::Request<StopScope>,
@@ -15655,7 +15683,7 @@ async fn online(
                 }
                 Some(Command::Install(req)) => {
                     if storage_busy(storage, req.app_id) {
-                        sink(Event::DownloadFinished { app_id: req.app_id, result: Err("Wait for the file operation to finish before updating this game.".into()) });
+                        sink(Event::DownloadFinished { app_id: req.app_id, notice: None, result: Err("Wait for the file operation to finish before updating this game.".into()) });
                     } else {
                         // A download being cancelled doesn't count: "Apply now" restarts it.
                         let running = st.active.as_ref().is_some_and(|(a, p)| *a == req.app_id && !p.cancel.load(std::sync::atomic::Ordering::Relaxed));
@@ -16427,7 +16455,7 @@ async fn online(
             Some((app_id, _worker, result)) = dl_rx.recv() => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if !st.active.as_ref().is_some_and(|(id, current)| *id == app_id
-                    && _worker.as_ref().is_some_and(|worker| std::sync::Arc::ptr_eq(current, worker)))
+                    && _worker.as_ref().is_some_and(|worker| std::sync::Arc::ptr_eq(current, &worker.progress)))
                 { continue; }
                 let mut result = result;
                 let frozen = st.frozen_dlc_active.take();
@@ -16457,10 +16485,10 @@ async fn online(
                 st.auto_paused = false;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let accepted = st.accepted_cancel.take().and_then(|w| w.upgrade())
-                    .zip(_worker.as_ref()).is_some_and(|(accepted, worker)| std::sync::Arc::ptr_eq(&accepted, worker));
+                    .zip(_worker.as_ref()).is_some_and(|(accepted, worker)| std::sync::Arc::ptr_eq(&accepted, &worker.progress));
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 let accepted = false;
-                sink(Event::DownloadFinished { app_id, result: crate::download::Failure::finish_worker(result, accepted) });
+                sink(download_terminal_event(&generation_events, app_id, _worker, result, accepted));
                 st.pump(sink, &dl_tx);
                 st.flush_cloud(sink);
                 st.save_downloads(sink);
@@ -18900,7 +18928,7 @@ impl Online {
                 #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
                 {
                     let _=req;
-                    sink(Event::DownloadFinished{app_id:id,result:Err(MANUAL_METADATA_FAILURE_MESSAGE.into())});
+                    sink(Event::DownloadFinished{app_id:id,notice: None, result:Err(MANUAL_METADATA_FAILURE_MESSAGE.into())});
                 }
                 self.save_downloads(sink);
                 // Explicit publication immediately, even if another worker is
@@ -18960,7 +18988,7 @@ impl Online {
                         "Could not confirm the free license request for this tool.",
                     _ => "This game is not in the current owned license inventory.",
                 };
-                sink(Event::DownloadFinished{app_id,result:Err(msg.into())});
+                sink(Event::DownloadFinished{app_id,notice: None, result:Err(msg.into())});
             }
         }
         self.save_downloads(sink);
@@ -19359,6 +19387,7 @@ impl Online {
                 }
             }
         });
+        let terminal = DownloadTerminalWorker::new(progress.clone());
         tokio::spawn(async move {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let _files = files; // the worker and actor each retain the exact reservation
@@ -19366,10 +19395,10 @@ impl Online {
             if !_files.matches(&dest) {
                 progress.ended.store(true, std::sync::atomic::Ordering::Release);
                 _ticker.abort();
-                let _ = done.send((app_id, Some(progress), Err(cloud_policy::COPY_BUSY.into())));
+                let _ = done.send((app_id, Some(terminal), Err(cloud_policy::COPY_BUSY.into())));
                 return;
             }
-            let ended = progress.clone();
+            let ended = terminal.progress.clone();
             let task = crate::download::run_tracked_frozen(conn_rx, app, owned, req, cell, host, me, progress, frozen);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let result = {
@@ -19417,7 +19446,7 @@ impl Online {
                 tracing::warn!("download {app_id} failed: {e}");
             }
             let _ = sink2;
-            let _ = done.send((app_id, Some(ended), msg));
+            let _ = done.send((app_id, Some(terminal), msg));
         });
     }
 

@@ -127,6 +127,13 @@ impl LoginEvents {
         Self { live, history: Default::default(), events, chat }
     }
 
+    pub(super) fn download_completion_notice(
+        &self,
+        consumed: Arc<std::sync::atomic::AtomicBool>,
+    ) -> crate::DownloadCompletionNotice {
+        crate::DownloadCompletionNotice::new(consumed, Arc::downgrade(&self.live))
+    }
+
     #[cfg(test)]
     fn group_history(
         &self, owner: model::SteamId, epoch: u64, group: model::GroupChatId,
@@ -955,10 +962,51 @@ mod tests {
         old(Event::SteamCollectionsSaved { save: vec![], delete: vec![], result: Ok(()) });
         old(Event::Download(Default::default()));
         old(Event::DownloadQueue(vec![17]));
-        old(Event::DownloadFinished { app_id: 17, result: Ok(String::new()) });
+        old(Event::DownloadFinished { app_id: 17, notice: None, result: Ok(String::new()) });
         (next.events)(Event::DownloadQueue(vec![18]));
         assert!(matches!(rx.try_recv(), Ok(Event::DownloadQueue(q)) if q == vec![18]));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn m51q_download_completion_notice_belongs_to_one_worker_and_original_login() {
+        use super::super::{DownloadTerminalWorker, download_terminal_event};
+
+        let (out, rx) = recorder();
+        let login = LoginEvents::new(&out);
+        let retired_sink = login.events.clone();
+        let new_worker = || DownloadTerminalWorker::new(Arc::new(depot::Progress::default()));
+        let first = new_worker();
+        let replay = first.clone();
+        let make = |login: &LoginEvents, worker| download_terminal_event(login, 17, Some(worker),
+            Ok("identical result".into()), false);
+        let claim = |event: &Event| match event {
+            Event::DownloadFinished { notice: Some(notice), result: Ok(_), .. } => notice.claim(),
+            _ => false,
+        };
+        let initial = make(&login, first);
+        retired_sink(initial.clone());
+        assert!(claim(&rx.try_recv().unwrap()));
+        assert!(!claim(&initial), "a cloned terminal must share its worker claim");
+        assert!(!claim(&make(&login, replay)), "re-emission must not mint a new claim");
+        assert!(claim(&make(&login, new_worker())), "a same-app successor is a different job");
+
+        let delayed = make(&login, new_worker());
+        retired_sink(delayed.clone());
+        drop(login);
+        assert!(!claim(&rx.try_recv().unwrap()), "a queued, unconsumed terminal cannot cross logout");
+
+        let next = LoginEvents::new(&out);
+        retired_sink(delayed);
+        (next.events)(make(&next, new_worker()));
+        assert!(claim(&rx.try_recv().unwrap()), "same-account relogin may complete a new job");
+        assert!(rx.try_recv().is_err(), "old producer must not enqueue into the new login");
+
+        assert!(!claim(&download_terminal_event(&next, 17, None, Ok(String::new()), false)));
+        let rejected = download_terminal_event(&next, 17, Some(new_worker()), Err("synthetic".into()), true);
+        assert!(matches!(rejected, Event::DownloadFinished {
+            result: Err(crate::DownloadFinishError::Cancelled), notice: None, ..
+        }));
     }
 
     #[test]

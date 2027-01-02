@@ -5169,7 +5169,6 @@ pub struct Library {
     menu_request: Option<(AppId, MenuAct)>,
     /// Games to put on the desktop once installed, with their library folder.
     shortcut_after_install: BTreeMap<AppId, std::path::PathBuf>,
-    seen_finished: BTreeSet<AppId>,
     storage_dialog: Option<super::storage_ui::StorageDialog>,
     /// "Change Preferred Copy" open for a family game, with the picked lender.
     preferred_copy: Option<(AppId, Option<SteamId>)>,
@@ -5876,15 +5875,18 @@ impl Extension for Library {
             }
             _ => {}
         }
-        if let client::Event::DownloadFinished { app_id, result } = event {
+        if let client::Event::DownloadFinished { app_id, result, notice } = event {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             self.invalidate_qa_check(*app_id);
             {
                 self.builds.remove(app_id);
-                self.seen_finished.insert(*app_id);
                 match result {
                     Ok(_) => {
-                        ctx.toast_download_complete(t!("{name} is ready to play", name = ctx.state.app_name(*app_id).unwrap_or_default()));
+                        // Consume the worker receipt before the host applies DND.
+                        // Reload and shortcut bookkeeping are not presentation.
+                        if notice.as_ref().is_some_and(client::DownloadCompletionNotice::claim) {
+                            ctx.toast_download_complete(t!("{name} is ready to play", name = ctx.state.app_name(*app_id).unwrap_or_default()));
+                        }
                         ctx.act(extensions::Action::ReloadLocal);
                         self.shortcut_for_finished(ctx, *app_id);
                     }
@@ -19435,7 +19437,7 @@ mod themed_library_tests {
         // DownloadFinished clears App 42's in-flight slot so sibling Copy B can now be explicitly queued.
         {
             let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
-            lib.on_event(&client::Event::DownloadFinished { app_id: 42, result: Ok(String::new()) }, &mut ctx);
+            lib.on_event(&client::Event::DownloadFinished { app_id: 42, notice: None, result: Ok(String::new()) }, &mut ctx);
             let retry_b = lib.try_queue_update_copy(&mut ctx, 42, PathBuf::from(sd1_lib));
             assert_eq!(retry_b, CopyUpdateOutcome::Queued { app_id: 42, library: PathBuf::from(sd1_lib) });
         }
@@ -19446,7 +19448,7 @@ mod themed_library_tests {
         // so the SECOND valid copy in the same UpdateAll batch still queues cleanly.
         {
             let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
-            lib.on_event(&client::Event::DownloadFinished { app_id: 42, result: Ok(String::new()) }, &mut ctx);
+            lib.on_event(&client::Event::DownloadFinished { app_id: 42, notice: None, result: Ok(String::new()) }, &mut ctx);
             let outcomes = lib.queue_update_all(
                 &mut ctx,
                 &[
@@ -19481,7 +19483,7 @@ mod themed_library_tests {
         );
         {
             let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
-            lib.on_event(&client::Event::DownloadFinished { app_id: 42, result: Ok(String::new()) }, &mut ctx);
+            lib.on_event(&client::Event::DownloadFinished { app_id: 42, notice: None, result: Ok(String::new()) }, &mut ctx);
             let blocked = lib.try_queue_update_copy(&mut ctx, 42, PathBuf::from(sd1_lib));
             assert_eq!(
                 blocked,

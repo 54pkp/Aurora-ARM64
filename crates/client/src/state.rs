@@ -3407,7 +3407,7 @@ impl State {
                 if self.restoring.as_ref().is_some_and(|r| self.archive_ticket(r.app_id, true).is_some()) { return; }
                 self.restoring = None;
             }
-            Event::DownloadFinished { app_id, result } => match result {
+            Event::DownloadFinished { app_id, result, .. } => match result {
                 Err(crate::DownloadFinishError::Cancelled) => {
                     // Retire only this download; a verify has its own terminal receipt.
                     if !self.downloads.get(app_id).is_some_and(model::DownloadStatus::verifying) {
@@ -5430,12 +5430,12 @@ fn w127_typed_cancel_retires_only_its_transfer_and_failure_stays_failed() {
     let tick = |app_id, phase| Event::Download(DownloadStatus { app_id, phase, ..Default::default() });
     state.apply(&tick(1, DownloadPhase::Downloading));
     state.apply(&tick(2, DownloadPhase::Verifying));
-    state.apply(&Event::DownloadFinished { app_id: 1, result: Err(Cancelled) });
+    state.apply(&Event::DownloadFinished { app_id: 1, notice: None, result: Err(Cancelled) });
     assert!(!state.downloads.contains_key(&1));
-    state.apply(&Event::DownloadFinished { app_id: 2, result: Err(Cancelled) });
+    state.apply(&Event::DownloadFinished { app_id: 2, notice: None, result: Err(Cancelled) });
     assert!(state.downloads[&2].verifying());
     state.apply(&tick(1, DownloadPhase::Downloading));
-    state.apply(&Event::DownloadFinished { app_id: 1, result: Err(Failed("cancelled".into())) });
+    state.apply(&Event::DownloadFinished { app_id: 1, notice: None, result: Err(Failed("cancelled".into())) });
     assert_eq!(state.downloads[&1].phase, DownloadPhase::Failed);
     assert_eq!(state.downloads[&1].error.as_deref(), Some("cancelled"));
 }
@@ -8291,7 +8291,7 @@ fn download_consent_revision_observes_intermediate_pause_and_not_progress_noise(
     s.apply(&Event::DownloadQueue(vec![7, 42]));
     assert_ne!(s.download_consent_revision(), queued);
     let reordered = s.download_consent_revision();
-    s.apply(&Event::DownloadFinished { app_id: 42, result: Err(crate::DownloadFinishError::Cancelled) });
+    s.apply(&Event::DownloadFinished { app_id: 42, notice: None, result: Err(crate::DownloadFinishError::Cancelled) });
     assert_ne!(s.download_consent_revision(), reordered);
     let terminal = s.download_consent_revision();
     s.apply(&Event::LoggedOut { reason: "fixture".into() });

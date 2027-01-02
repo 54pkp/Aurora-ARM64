@@ -219,6 +219,233 @@ fn m29yr_other_back_release_does_not_depend_on_selected_readback_freshness() {
 }
 
 #[test]
+fn m51l_back_release_witness_never_borrows_neutral_from_unknown_duplicate_or_replug() {
+    let now = Instant::now();
+    for back in [0x1000, 0x2000] {
+        let before = pad("m51l-return-source", back);
+        let same_caption = pad("m51l-other-source", 0);
+        assert_eq!(before.name, same_caption.name);
+        let mut source = ButtonExitSource {
+            address: Arc::new(ProbeAddress {
+                pad: Device::from(&before),
+                transport: before.connection,
+                generation: Some(7),
+            }),
+            back,
+            release: BackRelease::Pending,
+            last_observed_at: now,
+        };
+        let neutral = pad(&before.id, 0);
+        let after = now + Duration::from_millis(10);
+        assert!(!source.observe(&[neutral.clone(), same_caption.clone()], after, &|_| None));
+        assert!(matches!(source.release, BackRelease::Pending));
+        assert_eq!(source.last_observed_at, now);
+        // Even an apparently neutral source is not addressable when the
+        // same recycled descriptor occurs twice in the inventory.
+        assert!(!source.observe(&[neutral.clone(), before.clone()], after, &|_| Some(7)));
+        assert!(matches!(source.release, BackRelease::Pending));
+        assert_eq!(source.last_observed_at, now);
+        let mut chord = before.clone();
+        chord.live.raw_buttons |= 0x0400;
+        assert!(!source.observe(&[chord, same_caption.clone()], after, &|_| Some(7)));
+        assert!(matches!(source.release, BackRelease::Pending));
+        assert_eq!(source.last_observed_at, after);
+        assert!(source.observe(&[neutral, same_caption], after, &|_| Some(7)));
+        assert!(matches!(source.release, BackRelease::Observed(at) if at == after));
+        assert!(source.release.is_current(after + details::MAX_SAMPLE_AGE - Duration::from_millis(1)));
+        assert!(!source.release.is_current(after + details::MAX_SAMPLE_AGE));
+        // A new generation, even same caption, same ID and held Back, is
+        // evidence of loss of the old source, not its physical release.
+        let replace = after + details::MAX_SAMPLE_AGE;
+        assert!(source.observe(std::slice::from_ref(&before), replace, &|_| Some(8)));
+        assert!(matches!(source.release, BackRelease::Disconnected));
+        assert_eq!(source.last_observed_at, after);
+        assert!(!source.observe(std::slice::from_ref(&before), replace, &|_| Some(7)));
+        assert!(matches!(source.release, BackRelease::Disconnected));
+        assert!(source.release.is_current(replace));
+    }
+}
+
+#[test]
+fn m51l_same_name_other_back_replug_never_reopens_old_selected_test_or_steals_focus() {
+    let now = Instant::now();
+    let at = |ms| now + Duration::from_millis(ms);
+    for (swap, back) in [(false, 0x2000), (true, 0x1000)] {
+        for selected_lost in [false, true] {
+            let ctx = context();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.0, 761.0));
+            let mut bp = BigPicture::default();
+            bp.open_settings_at(CONTROLLER, 0.0);
+            let chosen = pad("m51l-selected", 0);
+            let device = Device::from(&chosen);
+            let other = |buttons| pad("m51l-other", buttons);
+            assert_eq!(chosen.name, other(0).name);
+            let entry = TestRequest::for_pad(&chosen, TestOrigin::ExistingRoot, None).row_id;
+            bp.focus.current = Some(entry);
+            bp.settings.last_focus = Some(entry);
+            let mut test = example();
+            test.pad = device.clone();
+            let shared = test.shared.clone();
+            *shared.lock().unwrap() = View { host: Some(TestOrigin::ExistingRoot),
+                transport: Some(chosen.connection), ..View::default() };
+            let publish = |pads: &[DetectedController], ms, other_generation| {
+                shared.lock().unwrap().ingest_pads_with_generation(
+                    &device, pads, swap, at(ms), |id|
+                        if id == "m51l-other" { other_generation } else { None });
+            };
+            publish(&[chosen.clone(), other(0)], 0, Some(7));
+            let mut selected_press = chosen.clone();
+            selected_press.live.raw_buttons = 0x4000;
+            publish(&[selected_press.clone(), other(back)], 10, Some(7));
+            for ms in [210, 410, 610, 759] {
+                publish(&[selected_press.clone(), other(back)], ms, Some(7));
+                let v = shared.lock().unwrap();
+                assert!(!v.exit);
+                assert_eq!(v.live.as_ref().unwrap().raw_buttons, 0x4000);
+                assert_eq!(v.seen.0 & u32::from(back), 0);
+            }
+            publish(&[chosen.clone(), other(back)], 760, Some(7));
+            assert!(shared.lock().unwrap().exit);
+            bp.settings.input_test = Some(test);
+            let theme = Theme::default();
+            let draw = |bp: &mut BigPicture, at, queued_press| {
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    bp.focus.begin(ui, None, queued_press);
+                    assert!(input_test_at(bp, ui, &theme, 1.42, &[], swap, at));
+                });
+                finish_frame(&ctx, &mut out);
+                assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(text) if text.galley.job.text == t!("Controller input test"))),
+                    "finite viewport must reach the real input-test painter");
+            };
+            draw(&mut bp, at(761), false);
+            if selected_lost {
+                publish(&[other(back)], 780, Some(7));
+                let v = shared.lock().unwrap();
+                assert!(v.disconnected && v.live.is_none() && v.bound.is_none());
+                assert_eq!(v.seen.0, 0);
+            }
+            // Same-name selected row (possibly recycled), neutral other row
+            // but absent generation proof: not the accepted Back release.
+            publish(&[selected_press.clone(), other(0)], 790, None);
+            draw(&mut bp, at(790), false);
+            draw(&mut bp, at(790) + QUIET, false);
+            assert!(bp.settings.input_test.is_some());
+            publish(&[chosen.clone(), other(0), other(back)], 950, Some(7));
+            draw(&mut bp, at(950), false);
+            draw(&mut bp, at(950) + QUIET, false);
+            assert!(bp.settings.input_test.is_some());
+            publish(&[chosen.clone(), other(back)], 1110, Some(7));
+            draw(&mut bp, at(1110), false);
+            assert!(bp.settings.input_test.is_some());
+            // Only exact generation change retires the older held source.
+            // The replacement remains held and gets no old readout/credit.
+            publish(&[chosen.clone(), other(back)], 1120, Some(8));
+            assert!(matches!(shared.lock().unwrap().button_exit_source.as_ref().unwrap().release,
+                BackRelease::Disconnected));
+            draw(&mut bp, at(1120), false);
+            draw(&mut bp, at(1120) + QUIET - Duration::from_millis(1), false);
+            assert!(bp.settings.input_test.is_some());
+            draw(&mut bp, at(1120) + QUIET, true);
+            assert!(bp.settings.input_test.is_none());
+            let retired = shared.lock().unwrap().clone();
+            assert!(retired.retired && retired.live.is_none() && retired.bound.is_none());
+            assert_eq!(bp.focus.current, Some(if selected_lost {
+                Id::unique(("bp-set-row", CONTROLLER, "ctrl-refresh".to_string()))
+            } else { entry }));
+            assert!(!bp.focus.take_press());
+            publish(&[selected_press.clone(), other(0)], 1300, Some(8));
+            assert!(shared.lock().unwrap().retired && shared.lock().unwrap().live.is_none());
+        }
+    }
+}
+
+#[test]
+fn m51r_root_return_distinguishes_release_from_same_caption_new_id() {
+    let now = Instant::now();
+    let at = |ms| now + Duration::from_millis(ms);
+    for (swap, back) in [(false, 0x2000), (true, 0x1000)] {
+        for new_id in [false, true] {
+            let ctx = context();
+            let mut bp = BigPicture::default();
+            bp.open_settings_at(CONTROLLER, 0.0);
+            let selected = pad("m51l-selected-return", 0);
+            let entry = TestRequest::for_pad(&selected, TestOrigin::ExistingRoot, None).row_id;
+            bp.focus.current = Some(entry);
+            bp.settings.last_focus = Some(entry);
+            let other = |buttons| pad("m51l-physical-return", buttons);
+            let replacement = pad("m51l-same-caption-new-id", back);
+            assert_eq!(replacement.name, other(back).name);
+            assert_ne!(replacement.id, other(back).id);
+            let device = Device::from(&selected);
+            let mut test = example();
+            test.pad = device.clone();
+            let reader = test.shared.clone();
+            *reader.lock().unwrap() = View { host: Some(TestOrigin::ExistingRoot),
+                transport: Some(selected.connection), ..View::default() };
+            let publish = |items: &[DetectedController], ms| {
+                reader.lock().unwrap().ingest_pads_with_generation(
+                    &device, items, swap, at(ms), |id| match id {
+                        "m51l-physical-return" => Some(7),
+                        "m51l-same-caption-new-id" => Some(8),
+                        _ => None,
+                    });
+            };
+            bp.settings.input_test = Some(test);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.0, 761.0));
+            let draw = |bp: &mut BigPicture, when, presses: &[(Press, bool)]| {
+                let mut out = ctx.run_ui(RawInput {
+                    screen_rect: Some(screen), ..Default::default()
+                }, |ui| {
+                    assert!(input_test_at(bp, ui, &Theme::default(), 1.42, presses, swap, when));
+                });
+                finish_frame(&ctx, &mut out);
+                assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(text) if text.galley.job.text == t!("Controller input test"))),
+                    "finite viewport must reach the real input-test painter");
+            };
+            publish(&[selected.clone(), other(0)], 0);
+            draw(&mut bp, at(0), &[]);
+            for ms in [10, 210, 410, 610, 760] {
+                publish(&[selected.clone(), other(back)], ms);
+            }
+            draw(&mut bp, at(760), &[]);
+            assert!(bp.settings.input_test.as_ref().unwrap().leaving);
+            assert!(matches!(reader.lock().unwrap().button_exit_source.as_ref().unwrap().release,
+                BackRelease::Pending));
+            // One exact neutral report may release the accepted old source.
+            // An absent old ID and held same-caption replacement instead
+            // retire that source, without borrowing the replacement's Back.
+            let after = if new_id { replacement } else { other(0) };
+            publish(&[selected.clone(), after.clone()], 770);
+            let witness = reader.lock().unwrap().button_exit_source.as_ref().unwrap().release;
+            if new_id {
+                assert!(matches!(witness, BackRelease::Disconnected));
+            } else {
+                assert!(matches!(witness, BackRelease::Observed(ts) if ts == at(770)));
+            }
+            draw(&mut bp, at(770), &[]);
+            // A real launcher queue item arriving at the would-be finish
+            // boundary must still be drained by this visit, not its successor.
+            draw(&mut bp, at(770) + QUIET, &[(Press::B, false)]);
+            assert!(bp.settings.input_test.is_some());
+            let clean = at(771) + QUIET;
+            draw(&mut bp, clean, &[]);
+            draw(&mut bp, clean + QUIET - Duration::from_millis(1), &[]);
+            assert!(bp.settings.input_test.is_some());
+            draw(&mut bp, clean + QUIET, &[]);
+            assert!(bp.settings.input_test.is_none());
+            assert_eq!(bp.focus.current, Some(entry));
+            assert_eq!(bp.settings.last_focus, Some(entry));
+            assert!(!bp.focus.take_press());
+            publish(&[selected, after], 1120);
+            let retired = reader.lock().unwrap();
+            assert!(retired.retired && retired.live.is_none() && retired.bound.is_none());
+        }
+    }
+}
+
+#[test]
 fn back_requires_a_release_on_each_attached_controller() {
     let now = Instant::now();
     let device = Device::from(&pad("a", 0));

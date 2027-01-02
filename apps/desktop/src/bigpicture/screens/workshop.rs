@@ -1962,6 +1962,43 @@ impl History {
         true
     }
 
+    /// An exact success settles membership even when the bounded metadata
+    /// record no longer exists. Retire this app's subscribed catalogue
+    /// independently of the optional record; never resurrect hidden text.
+    fn apply_subscription_result(&mut self, ticket: WorkshopMutationTicket, success: bool) {
+        if !success {
+            // An untyped error can be a lost reply after acceptance. Only
+            // an exact read may reconcile it, never an automatic retry.
+            self.mark_subscription_unconfirmed(ticket);
+            return;
+        }
+        if ticket.owner != self.owner || !self.settle_subscription_barrier(ticket) {
+            return;
+        }
+        if !self.blocked.contains_key(&(ticket.app_id, ticket.file_id))
+            && let Some(row) = self.items.get_mut(&ticket.file_id)
+            && row.app == ticket.app_id && row.pending == Some(ticket)
+        {
+            row.pending = None;
+            if ticket.subscribe { row.download = None; }
+            row.auto_parent = ticket.subscribe.then_some(ticket);
+            row.auto_latest = 0;
+            row.auto_notice = None;
+            row.kept_files = !ticket.subscribe; // the only reviewed removal here is Keep
+            row.change = Some(ticket.subscribe);
+            row.change_error = None;
+        }
+        // The actual membership changed; a missing/hidden Record is not a
+        // license to leave the older subscribed count or page authorized.
+        if self.catalog_app == ticket.app_id {
+            self.retire_subscribed_for_mutation(ticket);
+        }
+        if self.confirm_unsubscribe.is_some_and(|review| review.target.owner == ticket.owner
+            && review.target.app == ticket.app_id && review.target.item == ticket.file_id) {
+            self.confirm_unsubscribe = None;
+        }
+    }
+
     fn unconfirmed(&self, app: AppId, item: u64) -> Option<Unconfirmed> {
         self.subscription_barriers.get(&(app, item)).and_then(|b| b.unconfirmed)
             .filter(|receipt| receipt.request.owner == self.owner && !self.blocked.contains_key(&(app, item)))
@@ -2034,6 +2071,15 @@ impl History {
         row.positive_subscribed = verified;
         row.change_error = None;
         row.kept_files = !verified && original.prior.subscription == Some(false) && original.prior.kept_files;
+        // This is only present membership evidence, not retrospective write
+        // success or a Keep-files receipt. It can still invalidate a paged
+        // subscribed catalog whose membership may have changed, or whose
+        // accepted rows contradict a verified negative.
+        if original.prior.subscription != Some(verified)
+            || (!verified && self.sub_items.iter().any(|entry| entry.id == key.1))
+        {
+            self.retire_subscribed_for_mutation(original.request);
+        }
         true
     }
 
@@ -2566,37 +2612,7 @@ impl History {
                 self.queue_detail_reply(ticket, result, Instant::now());
             }
             Event::WorkshopMutationResult { ticket, result } => {
-                if result.is_err() {
-                    // Untyped errors also represent a lost reply after Steam
-                    // accepted a request. Only an exact read can reconcile it.
-                    self.mark_subscription_unconfirmed(*ticket);
-                    return;
-                }
-                if ticket.owner != self.owner || !self.settle_subscription_barrier(*ticket) {
-                    return;
-                }
-                // A reply can settle its barrier even if the bounded row was
-                // evicted or hidden, but it cannot recreate private metadata.
-                if self.blocked.contains_key(&(ticket.app_id, ticket.file_id)) { return; }
-                let Some(row) = self.items.get_mut(&ticket.file_id) else { return };
-                if row.app != ticket.app_id || row.pending != Some(*ticket) { return; }
-                // Only this exact attempt can consume this row, once. The unscoped
-                // legacy notifications are not evidence about this operation.
-                row.pending = None;
-                if ticket.subscribe { row.download = None; }
-                row.auto_parent = ticket.subscribe.then_some(*ticket);
-                row.auto_latest = 0;
-                row.auto_notice = None;
-                row.kept_files = !ticket.subscribe; // the only reviewed removal here is Keep
-                row.change = Some(ticket.subscribe);
-                row.change_error = None;
-                if self.catalog_app == ticket.app_id {
-                    self.retire_subscribed_for_mutation(*ticket);
-                }
-                if self.confirm_unsubscribe.is_some_and(|review| review.target.owner == ticket.owner
-                    && review.target.app == ticket.app_id && review.target.item == ticket.file_id) {
-                    self.confirm_unsubscribe = None;
-                }
+                self.apply_subscription_result(*ticket, result.is_ok());
             }
             Event::WorkshopResults { request_id, total, items } if *request_id != 0 => {
                 if self.browse_receipt.finish(*request_id, true) {
@@ -11273,4 +11289,184 @@ fn ui_w15_workshop_closed_field_cannot_claim_an_unsubmitted_draft() {
     assert_eq!(h.displayed_search(), "beta");
     assert!(matches!(h.build_query_command(73, WorkshopTab::Browse, "english"),
         Some(Command::QueryNativeWorkshop { search, .. }) if search == "beta"));
+}
+
+
+#[cfg(test)]
+mod m51o_management_regression {
+    use super::*;
+
+    fn key(app: AppId, page: u32) -> QueryKey {
+        QueryKey { owner: 41, app, subscribed: true, page, query_type: 0,
+            days: 0, search: String::new(), language: "english" }
+    }
+
+    fn fixture() -> History {
+        let mut h = History { owner:41, catalog_app:11, active_tab:WorkshopTab::Subscribed,
+            language:"english", detail_launch_epoch:3, sub_page:2, ..Default::default() };
+        let accepted = h.allocate_req();
+        assert!(h.sub_receipt.begin(accepted,key(11,2)));
+        results(&mut h,accepted,75,&[7,8]);
+        assert_eq!(h.sub_receipt.shown_page(),Some(2));
+        assert_eq!(h.sub_revision,accepted);
+        let row=h.items.get_or_default(7);
+        row.app=11;row.detail_cached=true;row.positive_subscribed=true;
+        let anchor=ListAnchor {owner:41,app:11,item:8,neighbor:Some(7)};
+        h.catalog_focus=Some(CatalogFocus {tab:WorkshopTab::Subscribed,page:2,revision:accepted,index:1,anchor});
+        h
+    }
+
+    fn results(h: &mut History, request_id: u64, total: u64, ids: &[u64]) {
+        h.event(&Event::WorkshopResults {request_id,total,
+            items:ids.iter().map(|&id| WorkshopEntry {id,..Default::default()}).collect()});
+    }
+
+    fn unsubscribe(h: &mut History) -> WorkshopMutationTicket {
+        let Some(Command::WorkshopMutation(ticket))=h.track_command(
+            UnsubscribeTarget {owner:41,app:11,item:7},
+            Command::UnsubscribeWorkshop {app_id:11,file_id:7})
+            else {panic!("synthetic unsubscribe must use the real admission path")};
+        ticket
+    }
+
+    fn put_current_item(h: &mut History) {
+        let row=h.items.get_or_default(8);
+        row.app=11;row.detail_cached=true;row.positive_subscribed=true;
+        row.title="new item".into();row.download=Some(true);
+    }
+
+    #[test]
+    fn m51o_exact_success_without_record_retires_only_matching_catalog() {
+        for hidden in [false,true] {
+            let mut h=fixture();
+            let ticket=unsubscribe(&mut h);
+            if hidden {
+                h.blocked.insert((11,7),WorkshopItemFailure::Hidden);
+                h.items.retain(|id,_|*id!=7);
+                h.sub_items.retain(|row|row.id!=7);
+            } else {
+                // Use the actual bounded ReadCache rather than synthesizing a miss.
+                for id in 100..(100+96) {h.items.get_or_default(id).app=11;}
+            }
+            assert!(h.items.get(&7).is_none());
+            put_current_item(&mut h);
+            let anchor=h.catalog_focus.unwrap().anchor;
+            let stale=h.allocate_req();
+            assert!(h.sub_receipt.begin(stale,key(11,2)));
+            h.event(&Event::WorkshopMutationResult {ticket,result:Ok(())});
+            assert!(h.sub_receipt.needs_initial_load(), "successful receipt must retire old count/page even without metadata");
+            assert_eq!((h.sub_total,h.sub_revision,h.sub_page),(0,0,2));
+            assert!(h.sub_items.is_empty());
+            assert_eq!(h.catalog_return,Some((WorkshopTab::Subscribed,2,anchor)));
+            assert!(h.items.get(&7).is_none(),"never resurrect hidden or evicted metadata");
+            assert_eq!(h.detail(11,8).unwrap().title,"new item");
+            assert_eq!(h.detail(11,8).unwrap().download,Some(true));
+            results(&mut h,stale,75,&[7,8]);
+            assert!(h.sub_receipt.needs_initial_load() && h.sub_items.is_empty());
+            let fresh=h.allocate_req();
+            assert!(h.sub_receipt.begin(fresh,key(11,2)));
+            for result in [Ok(()),Err("late".into())] {
+                h.event(&Event::WorkshopMutationResult {ticket,result});
+                assert!(h.sub_receipt.loading(),"duplicate result cannot retire replacement");
+            }
+            results(&mut h,fresh,74,&[8]);
+            assert_eq!((h.sub_receipt.shown_page(),h.sub_revision,h.sub_total),(Some(2),fresh,74));
+            assert_eq!(h.sub_items.iter().map(|row|row.id).collect::<Vec<_>>(),vec![8]);
+        }
+    }
+
+    #[test]
+    fn m51o_evicted_success_preserves_explicit_page_turn_and_foreign_game() {
+        let mut h=fixture();
+        let ticket=unsubscribe(&mut h);
+        h.items.retain(|id,_|*id!=7);
+        h.sub_page=3;
+        let old=h.allocate_req();
+        assert!(h.sub_receipt.begin(old,key(11,3)));
+        h.event(&Event::WorkshopMutationResult {ticket,result:Ok(())});
+        assert_eq!(h.sub_page,3,"explicit destination must not revert to outgoing page");
+        assert!(h.sub_receipt.needs_initial_load());
+        results(&mut h,old,75,&[7,8]);
+        assert!(h.sub_receipt.needs_initial_load() && h.sub_items.is_empty());
+
+        let mut h=fixture();
+        let ticket=unsubscribe(&mut h);
+        h.items.retain(|id,_|*id!=7);
+        h.catalog_app=12;
+        h.sub_receipt=CatalogReceipt::default();
+        let next=h.allocate_req();
+        assert!(h.sub_receipt.begin(next,key(12,1)));
+        h.event(&Event::WorkshopMutationResult {ticket,result:Ok(())});
+        assert!(h.sub_receipt.loading());
+        results(&mut h,next,1,&[99]);
+        assert_eq!(h.sub_receipt.shown_page(),Some(1));
+        assert_eq!(h.sub_items[0].id,99);
+    }
+
+    #[test]
+    fn m51o_exact_readback_retires_contradictory_page_without_assigning_a_write_success() {
+        for verified in [false,true] {
+            let mut h=fixture();
+            let ticket=unsubscribe(&mut h);
+            h.event(&Event::WorkshopMutationResult {ticket,result:Err("lost reply".into())});
+            let original=h.unconfirmed(11,7).unwrap();
+            put_current_item(&mut h);
+            let anchor=h.catalog_focus.unwrap().anchor;
+            let old=h.allocate_req();
+            assert!(h.sub_receipt.begin(old,key(11,2)));
+            assert!(!h.apply_verified_membership(Unconfirmed {request:WorkshopMutationTicket::new(41,11,7,false).unwrap(),..original},verified));
+            assert!(h.sub_receipt.loading());
+            assert!(h.apply_verified_membership(original,verified));
+            assert_eq!(h.is_subscribed_in_view(11,7),Some(verified));
+            assert!(!h.detail(11,7).unwrap().kept_files,"membership read does not confirm prior Keep");
+            assert_eq!(h.detail(11,8).unwrap().download,Some(true));
+            if verified {
+                assert!(h.sub_receipt.loading(),"unchanged prior membership is not a mutation success");
+                assert!(h.sub_receipt.finish(old,true));
+            } else {
+                assert!(h.sub_receipt.needs_initial_load(),"verified removal cannot leave stale subscribed rows");
+                assert_eq!(h.catalog_return,Some((WorkshopTab::Subscribed,2,anchor)));
+                assert!(h.sub_items.is_empty());
+                assert_eq!((h.sub_revision,h.sub_total),(0,0));
+                assert!(!h.sub_receipt.finish(old,true));
+            }
+            assert!(!h.apply_verified_membership(original,verified));
+        }
+    }
+
+    #[test]
+    fn m51o_evicted_old_receipt_preserves_new_review_or_requires_fresh_membership() {
+        for success in [true,false] {
+            let mut h=fixture();
+            let ticket=unsubscribe(&mut h);
+            h.items.retain(|id,_|*id!=7 && *id!=8);
+            let target=UnsubscribeTarget {owner:41,app:11,item:8};
+            let review=UnsubscribeReview {target,
+                visit:DetailVisit {owner:41,launch_epoch:3,app:11,item:8,
+                    language:"english",page_epoch:21,parent:None},
+                rechecking:false,recheck_positive:None};
+            h.confirm_unsubscribe=Some(review);
+            assert_eq!(h.unsubscribe_review_available(target),Some(true));
+            h.event(&Event::WorkshopMutationResult {ticket,
+                result:if success {Ok(())} else {Err("lost reply".into())}});
+            if success {
+                assert_eq!(h.unsubscribe_review_available(target),Some(false));
+                assert_eq!(h.confirm_unsubscribe.unwrap().target,target);
+                assert!(h.confirm_unsubscribe.unwrap().rechecking);
+                assert!(h.track_command(target,Command::UnsubscribeWorkshop {app_id:11,file_id:8}).is_none());
+            } else {
+                assert_eq!(h.confirm_unsubscribe,Some(review));
+                assert_eq!(h.unsubscribe_review_available(target),Some(true));
+                assert!(h.unconfirmed(11,7).is_some());
+                assert!(h.sub_receipt.shown_page().is_some());
+            }
+            // Duplicate/opposite outcome from this old receipt cannot
+            // change B's independently scoped review, focus, or progress.
+            let before=h.confirm_unsubscribe;
+            h.event(&Event::WorkshopMutationResult {ticket,
+                result:if success {Err("late".into())} else {Ok(())}});
+            assert_eq!(h.confirm_unsubscribe,before);
+            assert!(h.items.get(&8).is_none());
+        }
+    }
 }

@@ -1055,7 +1055,7 @@ impl CapsuleEvidence {
                     }
                 }
             }
-            Event::DownloadFinished{app_id,result} => {
+            Event::DownloadFinished{app_id,result,..} => {
                 if let Some(w)=worker.filter(|w|w.app==*app_id) {
                     let outcome=match result {
                         Ok(_)=>NativeTransferOutcome::Completed,
@@ -1320,7 +1320,7 @@ fn cancelled_observation_replay() -> (client::State,CapsuleEvidence,NativeQueueF
     // live command is sent. The actor stops/joins it before typed completion
     // (session.rs), then State applies Cancelled and removes the live row.
     apply(&mut e,&mut state,a,sample(a,96,32));
-    apply(&mut e,&mut state,a,Event::DownloadFinished{app_id:a.app,result:Err(client::DownloadFinishError::Cancelled)});
+    apply(&mut e,&mut state,a,Event::DownloadFinished{app_id:a.app,notice: None, result:Err(client::DownloadFinishError::Cancelled)});
     assert!(!state.downloads.contains_key(&a.app));
     assert!(e.queue_frame(&state,scope,Some(a),None,true).unwrap().current.is_none());
     assert!(e.retained_result(scope,&state,Some(a),a.app).is_none());
@@ -1337,7 +1337,7 @@ fn cancelled_observation_replay() -> (client::State,CapsuleEvidence,NativeQueueF
     e.sample(&stale);
     e.observe_cancel_progress(a,&stale,client::download::transfer_readback(&stale,true,None));
     assert!(!e.ready(a));
-    apply(&mut e,&mut state,a,Event::DownloadFinished{app_id:a.app,result:Err(client::DownloadFinishError::Cancelled)});
+    apply(&mut e,&mut state,a,Event::DownloadFinished{app_id:a.app,notice: None, result:Err(client::DownloadFinishError::Cancelled)});
     assert_eq!(e.cancelled_history(scope,&state,Some(a)),vec![observation]);
     e.announce(Some(b));
     apply(&mut e,&mut state,b,sample(b,11,2));
@@ -1393,7 +1393,7 @@ fn w53_m47r_native_queue_pause_continue_cancel_keeps_only_current_worker_amounts
     evidence.announce(Some(c));
     receipt(&mut evidence, &mut state, c, sample(c, 128, 50, false), 0);
     receipt(&mut evidence, &mut state, c,
-        Event::DownloadFinished { app_id: c.app, result: Ok("synthetic-success".into()) }, 1);
+        Event::DownloadFinished { app_id: c.app, notice: None, result: Ok("synthetic-success".into()) }, 1);
     assert!(evidence.retained_result(scope, &state, None, c.app)
         .is_some_and(|r| r.outcome == NativeTransferOutcome::Completed));
 
@@ -1432,7 +1432,7 @@ fn w53_m47r_native_queue_pause_continue_cancel_keeps_only_current_worker_amounts
         (Activity::Downloading, true, false, true));
 
     receipt(&mut evidence, &mut state, a,
-        Event::DownloadFinished { app_id: a.app, result: Err(client::DownloadFinishError::Cancelled) }, 5);
+        Event::DownloadFinished { app_id: a.app, notice: None, result: Err(client::DownloadFinishError::Cancelled) }, 5);
     let cancelled = frame(&evidence, &state, Some(a), None);
     assert!(cancelled.current.is_none());
     assert_eq!(cancelled.upcoming, vec![b.app]);
@@ -1539,7 +1539,7 @@ fn m49r_queue_reorder_after_resume_keeps_hold_rate_and_worker_evidence_separate(
     assert!(offline.last_result.is_none(), "byte equality offline is not a terminal receipt");
 
     publish(&mut evidence, &mut state, previous,
-        Event::DownloadFinished { app_id: previous.app, result: Err(DownloadFinishError::Cancelled) }, None, 6);
+        Event::DownloadFinished { app_id: previous.app, notice: None, result: Err(DownloadFinishError::Cancelled) }, None, 6);
     assert!(read(&evidence, &state, previous, None).last_result.is_none());
     let cancelled = evidence.cancelled_history(scope, &state, Some(previous));
     assert_eq!(cancelled.len(), 1);
@@ -1613,7 +1613,7 @@ fn downloads_typed_cancel_retains_only_same_worker_observed_progress() {
     let (mut state,mut evidence,_,_)=cancelled_observation_replay();
     state.apply(&Event::Download(DownloadStatus {app_id:a.app,phase:Phase::Verifying,..Default::default()}));
     evidence.prune_results(scope,&state,Some(b));
-    state.apply(&Event::DownloadFinished{app_id:a.app,result:Err(client::DownloadFinishError::Cancelled)});
+    state.apply(&Event::DownloadFinished{app_id:a.app,notice: None, result:Err(client::DownloadFinishError::Cancelled)});
     assert!(state.downloads[&a.app].verifying());
     assert!(evidence.cancelled_history(scope,&state,Some(b)).is_empty());
 
@@ -1637,7 +1637,7 @@ fn downloads_typed_cancel_retains_only_same_worker_observed_progress() {
     apply(&mut evidence,&mut state,Some(a),Event::Download(DownloadStatus {
         app_id:a.app,phase:Phase::Downloading,downloaded:64,download_total:256,..Default::default()
     }));
-    apply(&mut evidence,&mut state,Some(a),Event::DownloadFinished{app_id:a.app,result:Err(client::DownloadFinishError::Failed("cancelled".into()))});
+    apply(&mut evidence,&mut state,Some(a),Event::DownloadFinished{app_id:a.app,notice: None, result:Err(client::DownloadFinishError::Failed("cancelled".into()))});
     assert!(evidence.cancelled_history(scope,&state,Some(a)).is_empty());
     assert_eq!(evidence.retained_result(scope,&state,Some(a),a.app).unwrap().outcome,NativeTransferOutcome::Failed);
 
@@ -1654,7 +1654,7 @@ fn downloads_typed_cancel_retains_only_same_worker_observed_progress() {
         app_id:a.app,phase:Phase::Downloading,downloaded:0,download_total:0,
         disk_done:20,disk_total:80,..Default::default()
     }));
-    apply(&mut evidence,&mut state,Some(next),Event::DownloadFinished{app_id:a.app,result:Err(client::DownloadFinishError::Cancelled)});
+    apply(&mut evidence,&mut state,Some(next),Event::DownloadFinished{app_id:a.app,notice: None, result:Err(client::DownloadFinishError::Cancelled)});
     let h=evidence.cancelled_history(scope,&state,Some(next))[0];
     assert_eq!(h.network,Some(NativeCancelledAmount {done:64,total:Some(256)}));
     assert_eq!(h.disk,Some(NativeCancelledAmount {done:20,total:Some(80)}));
@@ -1665,7 +1665,7 @@ fn downloads_typed_cancel_retains_only_same_worker_observed_progress() {
     apply(&mut evidence,&mut state,Some(empty),Event::Download(DownloadStatus {
         app_id:a.app,phase:Phase::Preparing,..Default::default()
     }));
-    apply(&mut evidence,&mut state,Some(empty),Event::DownloadFinished{app_id:a.app,result:Err(client::DownloadFinishError::Cancelled)});
+    apply(&mut evidence,&mut state,Some(empty),Event::DownloadFinished{app_id:a.app,notice: None, result:Err(client::DownloadFinishError::Cancelled)});
     let h=evidence.cancelled_history(scope,&state,Some(empty))[0];
     assert_eq!((h.network,h.disk),(None,None));
     assert_eq!(h.label(),t!("Download canceled."));
@@ -1677,7 +1677,7 @@ fn downloads_typed_cancel_retains_only_same_worker_observed_progress() {
         apply(&mut evidence,&mut state,Some(w),Event::Download(DownloadStatus {
             app_id:w.app,phase:Phase::Downloading,downloaded:1,download_total:2,..Default::default()
         }));
-        apply(&mut evidence,&mut state,Some(w),Event::DownloadFinished{app_id:w.app,result:Err(client::DownloadFinishError::Cancelled)});
+        apply(&mut evidence,&mut state,Some(w),Event::DownloadFinished{app_id:w.app,notice: None, result:Err(client::DownloadFinishError::Cancelled)});
     }
     let history=evidence.cancelled_history(scope,&state,None);
     assert_eq!(history.len(),16);

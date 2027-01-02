@@ -1690,6 +1690,7 @@ impl PinLockModal {
                 if outcome != PinModalOutcome::Pending {
                     bp.retire_pin_input();
                     ui.ctx().stop_dragging();
+                    PinPointerAim::retire_modal(ui);
                 }
                 return outcome;
             }
@@ -1702,6 +1703,7 @@ impl PinLockModal {
             self.status_notice = None;
             bp.retire_pin_input();
             ui.ctx().stop_dragging();
+            PinPointerAim::retire_modal(ui);
             ui.ctx().request_repaint();
             bp.pin_pending_toast = None;
             bp.focus.current = None;
@@ -1717,6 +1719,7 @@ impl PinLockModal {
             self.status_notice = None;
             bp.retire_pin_input();
             ui.ctx().stop_dragging();
+            PinPointerAim::retire_modal(ui);
             ui.ctx().request_repaint();
             if self.mandatory.is_none() {
                 bp.pin_pending_toast = None;
@@ -1748,6 +1751,7 @@ impl PinLockModal {
             // or a newly installed prompt. This does not alter return focus.
             bp.retire_pin_input();
             ui.ctx().stop_dragging();
+            PinPointerAim::retire_modal(ui);
         }
         // The host already consumes status_notice for ConfigureNew. Its Disabled
         // branch uses a generic title, so deliver the failure via its toast queue.
@@ -1794,8 +1798,7 @@ impl PinLockModal {
         let outcome = self.back_batch(frame_nr, primary_down);
         bp.retire_pin_input();
         ui.ctx().stop_dragging();
-        PinPointerAim::clear(ui, "bp-pin-steam-contact");
-        PinPointerAim::clear(ui, "bp-pin-host-contact");
+        PinPointerAim::retire_modal(ui);
         outcome
     }
 
@@ -1825,10 +1828,17 @@ impl PinLockModal {
             f.app.launch_popup.is_some(),
             f.app.overlay.is_visible(),
         );
-        let visible = scope_valid && ctx.viewport_id() == egui::ViewportId::ROOT
-            && !bp.chat_input_blocked && !covered_by_app_overlay
-            && super::handoff::focused(&ctx)
-            && ui.is_visible() && ui.is_enabled() && surface.is_some();
+        // Final focus alone can hide a loss-and-regain in one input batch.
+        // Observe the ownership edge before any host or PIN action is consumed.
+        let (keyboard, controls_up) = ctx.input(|i| (
+            PinKeyboardFrame::from_events(&i.events),
+            i.keys_down.is_empty() && !i.pointer.any_down(),
+        ));
+        let visible = keyboard.presentation_visible(
+            scope_valid && ctx.viewport_id() == egui::ViewportId::ROOT
+                && !bp.chat_input_blocked && !covered_by_app_overlay
+                && super::handoff::focused(&ctx)
+                && ui.is_visible() && ui.is_enabled() && surface.is_some());
         let visibility_retired = self.observe_entry_visibility(frame_nr, visible);
         let surface_retired = surface.filter(|_| visible)
             .is_some_and(|surface| self.observe_entry_surface(frame_nr, surface));
@@ -1838,13 +1848,10 @@ impl PinLockModal {
         if retired {
             bp.retire_pin_input();
             ctx.stop_dragging();
+            PinPointerAim::retire_modal(ui);
             ctx.request_repaint();
         }
         let mut armed = visible && !retired && frame_nr > opened_frame && ctx.current_pass_index() == 0;
-        let (keyboard, controls_up) = ctx.input(|i| (
-            PinKeyboardFrame::from_events(&i.events),
-            i.keys_down.is_empty() && !i.pointer.any_down(),
-        ));
         let neutral = self.entry_neutral(frame_nr, keyboard.is_neutral(controls_up));
         let (current_armed, released) = self.mandatory_frame_armed(frame_nr, armed, neutral);
         armed = current_armed;
@@ -2059,8 +2066,7 @@ impl PinLockModal {
             if outcome != PinModalOutcome::Pending {
                 bp.retire_pin_input();
                 ctx.stop_dragging();
-                PinPointerAim::clear(ui, "bp-pin-steam-contact");
-                PinPointerAim::clear(ui, "bp-pin-host-contact");
+                PinPointerAim::retire_modal(ui);
                 ctx.request_repaint();
                 return outcome;
             }
@@ -2143,8 +2149,7 @@ impl PinLockModal {
             {
                 bp.retire_pin_input();
                 ctx.stop_dragging();
-                PinPointerAim::clear(ui, "bp-pin-steam-contact");
-                PinPointerAim::clear(ui, "bp-pin-host-contact");
+                PinPointerAim::retire_modal(ui);
                 ctx.request_repaint();
             }
             if let Some(cue) = cue {
@@ -2505,8 +2510,7 @@ impl PinLockModal {
             {
                 bp.retire_pin_input();
                 ctx.stop_dragging();
-                PinPointerAim::clear(ui, "bp-pin-steam-contact");
-                PinPointerAim::clear(ui, "bp-pin-host-contact");
+                PinPointerAim::retire_modal(ui);
             }
             if let Some(c) = cue {
                 nav_sound::play_with_policy(c, nav_policy);
@@ -2634,6 +2638,7 @@ struct PinKeyboardFrame {
     fresh_escape: bool,
     foreign_text: bool,
     entry_edge: bool,
+    focus_lost: bool,
 }
 
 impl PinKeyboardFrame {
@@ -2649,9 +2654,15 @@ impl PinKeyboardFrame {
             // separate a retired draft from its successor.
             frame.entry_edge |= matches!(event,
                 egui::Event::Key { .. } | egui::Event::PointerButton { .. }
-                    | egui::Event::Touch { .. } | egui::Event::Text(_));
+                    | egui::Event::Touch { .. } | egui::Event::Text(_)
+                    | egui::Event::PointerGone | egui::Event::WindowFocused(_));
+            frame.focus_lost |= matches!(event, egui::Event::WindowFocused(false));
         }
         frame
+    }
+
+    fn presentation_visible(&self, current_visible: bool) -> bool {
+        current_visible && !self.focus_lost
     }
 
     fn is_neutral(&self, controls_up: bool) -> bool {
@@ -2893,6 +2904,11 @@ impl PinPointerAim {
         let key = Id::new((domain, ctx.viewport_id(), ui.layer_id()));
         type Hold = (u64, Id, PinPrimaryContact);
         ctx.data_mut(|d| d.remove::<Hold>(key));
+    }
+
+    fn retire_modal(ui: &Ui) {
+        Self::clear(ui, "bp-pin-steam-contact");
+        Self::clear(ui, "bp-pin-host-contact");
     }
 
     fn released_outside(self, screen: Rect, card: Rect) -> bool {
@@ -6511,5 +6527,110 @@ mod tests {
         textures.finish(&mut out);
         assert!(!post_dragged && !post_stopped, "stop_dragging on Cancelled must cancel active drag");
         assert!(!post_aim_clicked, "cleared PinPointerAim must not click after Cancelled release");
+    }
+}
+
+
+#[cfg(test)]
+mod m51o_pin_boundary_regression {
+    use super::*;
+
+    #[test]
+    fn m51o_transient_focus_loss_retires_entry_while_final_focus_is_restored() {
+        for purpose in [PinModalPurpose::Unlock, PinModalPurpose::ConfigureNew, PinModalPurpose::VerifyToDisable] {
+            let ctx=egui::Context::default();
+            let mut textures=crate::test_textures::FrameTextures::default();
+            let mut modal=PinLockModal::open(purpose,0);
+            assert!(!modal.observe_entry_visibility(10,true));
+            modal.feed_presses(&[],10);
+            assert_eq!(modal.mandatory_frame_armed(11,true,true),(false,true));
+            // Synthetic single-symbol draft markers only; no PIN or controller verification.
+            modal.digits.push(PinInputKey::Digit(1));
+            if purpose==PinModalPurpose::ConfigureNew {
+                modal.stage=ConfigureStage::ConfirmSecond {first_digits:vec![PinInputKey::Digit(2)]};
+            }
+            modal.feedback=Some(PinFeedback::WrongAttempts {remaining:2});
+            modal.feed_presses(&[(Press::A,false),(Press::B,false)],12);
+            let mut out=ctx.run_ui(egui::RawInput {focused:true,
+                events:vec![egui::Event::WindowFocused(false),egui::Event::WindowFocused(true)],
+                ..Default::default()}, |ui| {
+                let keyboard=ui.input(|i| {assert!(i.focused);PinKeyboardFrame::from_events(&i.events)});
+                let visible=keyboard.presentation_visible(true);
+                assert!(!visible,"a focus loss within the batch must retire the draft despite final focus");
+                assert!(modal.observe_entry_visibility(12,visible));
+                assert!(modal.digits.is_empty() && matches!(modal.stage,ConfigureStage::EnterFirst));
+                assert!(modal.pending_presses.is_empty() && modal.feedback.is_none());
+                assert_eq!(modal.mandatory_frame_armed(12,false,false),(false,false));
+            });
+            textures.finish(&mut out);
+            assert!(!modal.observe_entry_visibility(13,true));
+            modal.feed_presses(&[(Press::A,false),(Press::B,false)],13);
+            assert!(modal.pending_presses.is_empty());
+            assert_eq!(modal.mandatory_frame_armed(13,true,modal.entry_neutral(13,true)),(false,false));
+            assert_eq!(modal.mandatory_frame_armed(14,true,true),(false,true));
+            modal.feed_presses(&[(Press::A,false)],14);
+            assert!(modal.pending_presses.is_empty(),"release/rearm plane cannot spend the first new action");
+            modal.feed_presses(&[(Press::B,false)],15);
+            assert_eq!(modal.pending_presses,vec![(Press::B,false)]);
+        }
+    }
+
+    #[test]
+    fn m51o_pointer_gone_and_focus_gain_are_not_neutral_reentry_frames() {
+        let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let mut modal=PinLockModal::open(PinModalPurpose::Unlock,0);
+        // Old failure is local to the retired prompt, but policy copy remains.
+        modal.feedback=Some(PinFeedback::Cooldown {remaining_secs:5});
+        modal.retire_entry();
+        assert_eq!(modal.feedback,Some(PinFeedback::Cooldown {remaining_secs:5}));
+        for (frame,event) in [(20,egui::Event::PointerGone),(21,egui::Event::WindowFocused(true))] {
+            let mut out=ctx.run_ui(egui::RawInput {focused:true,events:vec![event],..Default::default()}, |ui| {
+                let (keyboard,controls_up)=ui.input(|i| (PinKeyboardFrame::from_events(&i.events),
+                    i.keys_down.is_empty()&&!i.pointer.any_down()));
+                assert!(controls_up);
+                assert!(!keyboard.is_neutral(controls_up),"release/ownership tail is not a quiet new visit");
+                assert_eq!(modal.mandatory_frame_armed(frame,true,keyboard.is_neutral(controls_up)),(false,false));
+            });
+            textures.finish(&mut out);
+        }
+        assert_eq!(modal.mandatory_frame_armed(22,true,true),(false,true));
+        assert_eq!(modal.mandatory_frame_armed(23,true,true),(true,false));
+    }
+
+    #[test]
+    fn m51o_pin_pointer_clear_preserves_no_contact_for_a_reopened_prompt() {
+        use egui::{Event,Modifiers,PointerButton};
+        let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let at=pos2(48.0,48.0);
+        let rect=Rect::from_min_size(pos2(16.0,16.0),vec2(80.0,70.0));
+        let surface=Id::new("synthetic same painted geometry");
+        let click=|pressed| Event::PointerButton {pos:at,button:PointerButton::Primary,
+            pressed,modifiers:Modifiers::NONE};
+        for (domain,touch) in [("bp-pin-steam-contact",true),("bp-pin-host-contact",false)] {
+            let contact=|pressed| {
+                let mut events=Vec::new();
+                if touch { events.push(Event::Touch {device_id:egui::TouchDeviceId(1),
+                    id:egui::TouchId(2),phase:if pressed {egui::TouchPhase::Start} else {egui::TouchPhase::End},
+                    pos:at,force:None}); }
+                events.push(click(pressed));
+                events
+            };
+            let mut frame=|events: Vec<Event>,clear:bool,armed:bool| {
+                let mut released=false;
+                let mut out=ctx.run_ui(egui::RawInput {events,..Default::default()}, |ui| {
+                    let aim=PinPointerAim::sample(ui,domain,surface,armed);
+                    released=aim.release.is_some_and(|path|rect.contains_rect(path));
+                    if clear { PinPointerAim::retire_modal(ui); }
+                });
+                textures.finish(&mut out);
+                released
+            };
+            assert!(!frame(contact(true),true,true)); // old prompt terminal retires contact
+            assert!(!frame(contact(false),false,true)); // no old release belongs to reopened prompt
+            assert!(!frame(contact(true),false,true));
+            assert!(frame(contact(false),false,true)); // fresh exact same target still works
+        }
     }
 }

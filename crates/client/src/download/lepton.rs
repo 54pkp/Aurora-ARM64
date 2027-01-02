@@ -297,7 +297,7 @@ mod tests {
         };
         let completed = |state: &mut State, result: Result<(u32,u64), Failure>, accepted|
             state.apply(&Event::DownloadFinished {
-                app_id: APP, result: Failure::finish_worker(result.map(|_| String::new()), accepted),
+                app_id: APP, notice: None, result: Failure::finish_worker(result.map(|_| String::new()), accepted),
             });
         // Older successful publication and independent proof, not a reusable
         // terminal for a new same-AppID download.
@@ -322,7 +322,7 @@ mod tests {
         assert!(!cancel_transfer(&paused_worker));
         let cancelled = Failure::finish_worker::<String>(Err(Failure::storage_message("interrupted while paused".into())), accepted);
         assert_eq!(cancelled, Err(DownloadFinishError::Cancelled));
-        state.apply(&Event::DownloadFinished { app_id: APP, result: cancelled });
+        state.apply(&Event::DownloadFinished { app_id: APP, notice: None, result: cancelled });
         assert!(!state.downloads.contains_key(&APP));
 
         // A new attempt has its own counters and a fresh required cache

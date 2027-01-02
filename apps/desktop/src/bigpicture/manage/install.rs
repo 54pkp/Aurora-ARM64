@@ -415,6 +415,21 @@ fn install_input_allowed(active: bool, pass: usize, discarding: bool) -> bool {
 }
 
 impl Seen {
+    // Loan the preceding presentation to this paint. An early return or
+    // a non-interactive pass must not retain an older ready footer.
+    fn take_steam_presentation(&mut self) -> Option<Id> {
+        self.presented.take()
+    }
+
+    fn finish_steam_presentation(
+        &mut self, previous: Option<Id>, current: Option<Id>, painted: Option<Id>,
+    ) {
+        // Scrolling can hide a previously read line in this same layout.
+        // A different (or missing) layout retires it even if the new layout
+        // could not be read yet: A → B → A must not resurrect A's review.
+        self.presented = current.filter(|key| painted == Some(*key) || previous == Some(*key));
+    }
+
     fn follow(&mut self, old: &Self) {
         if self.owner == old.owner
             && self.app == old.app
@@ -899,12 +914,13 @@ fn reviewed_footer_target(
 // The full catalog/request identity is independently retained by Seen::follow;
 // equal-size changes must still retire the old selection there.
 fn install_readable_presentation(
-    key: Id, title: &str, status: &str, row_width: f32, ms: f32,
+    key: Id, title: &str, status: &str, row_width: f32, ms: f32, pixels_per_point: f32,
     estimate: &CurrentInstallEstimate, long: bool,
 ) -> Id {
     let bytes = estimate.bytes();
     key.with(("install-readable", title, status,
-        row_width.to_bits(), ms.to_bits(), bytes.lower_bound, bytes.total, long))
+        row_width.to_bits(), ms.to_bits(), pixels_per_point.to_bits(),
+        bytes.lower_bound, bytes.total, long))
 }
 
 type InstallVisit = (model::SteamId, u64, u64, AppId);
@@ -1505,7 +1521,8 @@ pub(crate) fn locations(
             now.presented = None;
         }
         let previous_rows = std::mem::take(&mut now.target_rows);
-        let result = (now.first, now.presented,
+        let presented = if steam_skin { now.take_steam_presentation() } else { now.presented };
+        let result = (now.first, presented,
             if active { previous_rows } else { Arc::default() });
         data.insert_temp(seen_key, now);
         result
@@ -1761,7 +1778,7 @@ pub(crate) fn locations(
                 let long = steam_skin && (status_spills || status_clips
                     || paint::text_width(ui.painter(), &title, title_font.clone()) > title_w);
                 let presentation = install_readable_presentation(
-                    key, &title, &status, row_width, ms, &estimate, long);
+                    key, &title, &status, row_width, ms, if steam_skin { ui.ctx().pixels_per_point() } else { 1.0 }, &estimate, long);
                 if selected { current_presentation = Some(presentation); }
                 let mut want_read_line = restore_read_line.as_ref()
                     .filter(|(root, _)| !missing && root.as_path() == path)
@@ -2150,7 +2167,11 @@ pub(crate) fn locations(
                 if changed {
                     seen.presented = None;
                 } else {
-                    if let Some(presented) = presented_now { seen.presented = Some(presented); }
+                    if steam_skin {
+                        seen.finish_steam_presentation(previously_presented, current_presentation, presented_now);
+                    } else if let Some(presented) = presented_now {
+                        seen.presented = Some(presented);
+                    }
                     seen.target_rows = revealed_now.into();
                 }
                 data.insert_temp(seen_key, seen);
@@ -4428,7 +4449,7 @@ mod tests {
     fn w52_install_readable_witness_uses_current_estimate_size_projection() {
         let row = Id::unique("synthetic install readable row");
         let presented = |estimate: &CurrentInstallEstimate| install_readable_presentation(
-            row, "Synthetic storage", "Synthetic status", 580.0, 1.42, estimate, true);
+            row, "Synthetic storage", "Synthetic status", 580.0, 1.42, 1.0, estimate, true);
         let mut known = CurrentInstallEstimate { owner: 7, login: 11, app: 42, ..Default::default() };
         known.request.lower_bound = 64;
         known.request.total = Some(64);
@@ -5084,7 +5105,8 @@ mod tests {
                                         let title_font = w::font_medium(16.0 * ms);
                                         let title_w = install_compact_title_width(ui.painter(), row_width, ms, &status, false);
                                         let long = paint::text_width(ui.painter(), &title, title_font.clone()) > title_w;
-                                        let presentation = install_readable_presentation(key, &title, &status, row_width, ms, &estimate, long);
+                                        let presentation = install_readable_presentation(
+                                            key, &title, &status, row_width, ms, ui.ctx().pixels_per_point(), &estimate, long);
                                         if path == &long_path {
                                             observed_pres_b = Some(presentation);
                                         }
@@ -5644,7 +5666,7 @@ mod m46q_install_space_regression {
             let row = Id::unique(("bp-install-lib", estimate.owner, estimate.app, frame, path));
             let title = install_target_title(path, a, probe, number);
             let (_, status) = preflight_target_status(false, probe, estimate.bytes().lower_bound);
-            install_readable_presentation(row, &title, &status, 580.0, 1.0, &estimate, false)
+            install_readable_presentation(row, &title, &status, 580.0, 1.0, 1.0, &estimate, false)
         };
         let old_batch = picker.rows.clone();
         let old_a = presentation(20_u64, a, &pa, 1);
@@ -5691,5 +5713,141 @@ mod m46q_install_space_regression {
         assert_eq!(&chosen, a);
         assert!(!removed.ready);
         assert_eq!(confirmation(Some(new_b), removed.ready, false, "windows"), Location::Review);
+    }
+}
+
+#[cfg(test)]
+mod m51u_steam_readable_tests {
+    use super::*;
+
+    // This fixture uses Steam's actual long-row shaping, clipping, review
+    // state and footer key. It never dispatches an Install or a disk probe.
+    #[test]
+    fn clipped_intervening_steam_layout_retires_old_review_until_fresh_read() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let cell = Arc::new(Results::new());
+        let next_cell = Arc::new(Results::new());
+        let drive = Id::unique("fixture long Steam destination");
+        let alternate = drive.with("same-volume different target");
+        let estimate = CurrentInstallEstimate::default();
+        let mut next_estimate = estimate.clone();
+        next_estimate.request.lower_bound = 144 << 20;
+        next_estimate.request.total = Some(144 << 20);
+        let title = format!("/run/media/fixture/{}/SteamLibrary", "Long-test-path_".repeat(11));
+        let status = "Storage checked. 28.5 GB free.";
+        let mut old: Option<Seen> = None;
+        let mut old_lines: Option<InstallReadableProof> = None;
+        let mut step = |frame, visit, batch: &Arc<Results>, drive: Id, width: f32, scale: f32, ppp: f32,
+                        estimate: &CurrentInstallEstimate, clip_kind, paint_footer| {
+            ctx.set_pixels_per_point(ppp);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 560.0));
+            let mut result = Location::Review;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut seen = Seen { owner: 7, app: 42, review: (11, visit, "windows", estimate.bytes().lower_bound),
+                    estimate: estimate.clone(), frame, first: frame, batch: Arc::downgrade(batch),
+                    presented: None, target_rows: Arc::default() };
+                if let Some(old) = old.as_ref() { seen.follow(old); }
+                let previous = seen.take_steam_presentation();
+                let pad = (12.0_f32 * scale).min(width * 0.1);
+                let galley = install_readable_galley(ui.painter(), &title, status, width - pad * 2.0, scale);
+                assert!(!galley.elided && galley.rows.len() >= 4);
+                let origin = pos2(24.0 + pad, 40.0);
+                let lines = install_line_bounds(&galley, origin);
+                assert_eq!(lines.len(), galley.rows.len());
+                let last = *lines.last().unwrap();
+                let clip = Rect::from_min_max(
+                    pos2(0.0, if clip_kind == 2 { last.top() - 0.1 } else { 0.0 }),
+                    pos2(600.0, if clip_kind == 1 { last.center().y } else { 560.0 }),
+                );
+                if clip_kind == 1 {
+                    assert!(last.intersect(clip).is_positive() && !install_row_fully_visible(last, clip));
+                    assert!(lines[..lines.len() - 1].iter().all(|line| install_row_fully_visible(*line, clip)));
+                }
+                let key = install_readable_presentation(
+                    drive.with(seen.first), &title, status, width, scale, ui.ctx().pixels_per_point(), estimate, true,
+                );
+                ui.painter().with_clip_rect(clip).galley(origin, galley, egui::Color32::WHITE);
+                if paint_footer {
+                    let proof = InstallReadableProof::observe(old_lines.as_ref(), key, batch, frame, &lines, clip);
+                    let painted = proof.complete().then_some(key);
+                    seen.finish_steam_presentation(previous, Some(key), painted);
+                    result = confirmation(reviewed_footer_target(Some(key), previous, true, false),
+                        frame != seen.first, false, "windows");
+                    old_lines = Some(proof);
+                }
+                old = Some(seen);
+            });
+            textures.finish(&mut out);
+            result
+        };
+
+        let withheld = Location::Review;
+        let stable = |x| assert!(matches!(x, Location::Stable(_)));
+        assert_eq!(step(10, 3, &cell, drive, 324.0, 1.25, 1.0, &estimate, 0, true), withheld);
+        stable(step(11, 3, &cell, drive, 324.0, 1.25, 1.0, &estimate, 1, true));
+        assert_eq!(step(12, 3, &cell, drive, 374.0, 1.5, 1.0, &estimate, 1, true), withheld);
+        assert_eq!(step(13, 3, &cell, drive, 324.0, 1.25, 1.0, &estimate, 1, true), withheld,
+            "a half-clipped final line cannot inherit the first layout's old proof after B");
+        assert_eq!(step(14, 3, &cell, drive, 324.0, 1.25, 1.0, &estimate, 2, true), withheld);
+        stable(step(15, 3, &cell, drive, 324.0, 1.25, 1.0, &estimate, 1, true));
+
+        // A physical density change alone also exchanges the rendered text proof.
+        assert_eq!(step(16, 3, &cell, drive, 324.0, 1.25, 1.5, &estimate, 1, true), withheld);
+        assert_eq!(step(17, 3, &cell, drive, 324.0, 1.25, 1.5, &estimate, 0, true), withheld);
+        stable(step(18, 3, &cell, drive, 324.0, 1.25, 1.5, &estimate, 1, true));
+
+        // Recheck/estimate, target, and the new visit created by B/reopen each need their own read.
+        assert_eq!(step(19, 3, &next_cell, alternate, 324.0, 1.25, 1.5, &next_estimate, 1, true), withheld);
+        assert_eq!(step(20, 3, &next_cell, alternate, 324.0, 1.25, 1.5, &next_estimate, 0, true), withheld);
+        stable(step(21, 3, &next_cell, alternate, 324.0, 1.25, 1.5, &next_estimate, 1, true));
+        assert_eq!(step(22, 4, &next_cell, alternate, 324.0, 1.25, 1.5, &next_estimate, 1, true), withheld);
+        assert_eq!(step(23, 4, &next_cell, alternate, 324.0, 1.25, 1.5, &next_estimate, 0, true), withheld);
+        stable(step(24, 4, &next_cell, alternate, 324.0, 1.25, 1.5, &next_estimate, 1, true));
+
+        // Simulates the production short-card early exit before footer paint.
+        assert_eq!(step(25, 4, &next_cell, alternate, 324.0, 1.25, 1.5, &next_estimate, 1, false), withheld);
+        assert_eq!(step(26, 4, &next_cell, alternate, 324.0, 1.25, 1.5, &next_estimate, 1, true), withheld);
+    }
+
+
+    #[test]
+    fn clipped_and_reopened_steam_destinations_reject_old_touch_release() {
+        use egui::{Event, TouchDeviceId, TouchId, TouchPhase};
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let row = Rect::from_min_size(pos2(24.0, 40.0), vec2(320.0, 70.0));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 560.0));
+        let clipped = screen.intersect(Rect::from_min_max(pos2(0.0, 0.0), pos2(600.0, row.bottom() - 1.0)));
+        let old_key = Id::unique(("bp-install-lib", 7, 42, 10, "fixture B"));
+        let new_key = Id::unique(("bp-install-lib", 7, 42, 12, "fixture B"));
+        let ev = |id, phase| Event::Touch { device_id: TouchDeviceId(1), id: TouchId(id),
+            phase, pos: row.center(), force: None };
+        let mut last: Option<InstallTargetRow> = None;
+        let mut step = |key, clip, events| {
+            let mut accepted = false;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                let mut state = InstallTargetRow { key, rect: row, clip, usable: true, contact: None };
+                let paint_response = ui.interact(row.intersect(clip), key, egui::Sense::click());
+                let current_full = install_row_fully_visible(row, clip)
+                    && paint_response.enabled() && paint_response.interact_rect == row;
+                let same = last.filter(|old| state.same_presentation(*old));
+                let (down, released) = ui.input(|input| crate::bigpicture::recording_contact_edges(
+                    &input.events, row, same.and_then(|previous| previous.contact), current_full && same.is_some(),
+                ));
+                state.contact = down;
+                last = current_full.then_some(state);
+                accepted = released;
+            });
+            textures.finish(&mut out);
+            accepted
+        };
+        assert!(!step(old_key, screen, vec![]));
+        assert!(!step(old_key, screen, vec![ev(9, TouchPhase::Start)]));
+        assert!(!step(old_key, clipped, vec![ev(9, TouchPhase::Move)]));
+        assert!(!step(new_key, screen, vec![ev(9, TouchPhase::End)]),
+            "old touch cannot land on the rechecked/reopened destination");
+        assert!(!step(new_key, screen, vec![ev(10, TouchPhase::Start)]));
+        assert!(step(new_key, screen, vec![ev(10, TouchPhase::End)]));
     }
 }

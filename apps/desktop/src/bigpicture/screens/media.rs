@@ -2275,7 +2275,25 @@ fn entry_stamp(name: &std::ffi::OsStr, meta: &std::fs::Metadata) -> Option<FileS
     }
 }
 
+fn selected_recording_duration_ms(
+    matched_listing_ms: Option<u64>, measured_header_ms: Option<u64>,
+) -> Option<u64> {
+    match (matched_listing_ms, measured_header_ms) {
+        (Some(listed), Some(header)) => Some(listed.min(header)),
+        (listed, measured) => measured.or(listed),
+    }
+}
+
 impl Album {
+    fn keep_selected_duration(&mut self, index: usize, decoded: FileStamp, measured: Option<u64>) {
+        // Only this identical owned-recording row can carry the listed bound
+        // across decode. A different same-name file never borrows its duration.
+        let matched_listing = (self.sources.get(index) == Some(&EntrySource::Recordings)
+            && self.thumb_stamps.get(index).copied().flatten() == Some(decoded))
+            .then(|| self.durations.get(index).copied().flatten()).flatten();
+        self.durations[index] = selected_recording_duration_ms(matched_listing, measured);
+    }
+
     fn lost_selection_in_partial_game_shots(
         &self, had_previous_path: bool, previous_index: Option<usize>,
         was_inspected: bool, origin: Option<&MediaD01Origin>,
@@ -2638,7 +2656,7 @@ impl Album {
         self.selected_id = file_id;
         self.label = display_name(&self.names, index);
         self.sizes[index] = expected.2;
-        self.durations[index] = duration;
+        self.keep_selected_duration(index, expected, duration);
         Ok(image)
     }
 
@@ -2720,9 +2738,9 @@ impl Album {
         self.label = display_name(&self.names, self.at);
         match outcome {
             Some(Ok((image, file_stamp, duration))) => {
+                self.keep_selected_duration(self.at, file_stamp, duration);
                 self.thumb_stamps[self.at] = Some(file_stamp);
                 self.sizes[self.at] = file_stamp.2;
-                self.durations[self.at] = duration;
                 self.inspected = Some(file_stamp);
                 Some(Ok(image))
             }
@@ -4081,7 +4099,7 @@ struct TrimModalState {
     size_bytes: u64,
     // The physical header is rechecked on the pinned decoder input. The editor
     // timeline may be shorter: never extend it past the owned publication.
-    header_duration_ms: u64,
+    header_duration_ms: Option<u64>,
     total_duration_ms: u64,
     range: ClipTrimRangeMs,
     return_focus: Id,
@@ -4115,7 +4133,7 @@ impl TrimModalState {
             source_stamp: None,
             label,
             size_bytes,
-            header_duration_ms: total_duration_ms,
+            header_duration_ms: Some(total_duration_ms),
             total_duration_ms,
             range,
             return_focus,
@@ -4160,13 +4178,29 @@ impl TrimModalState {
         if asset.scope.account != owner || asset.scope.app_id != app || asset.path != path {
             return None;
         }
-        let measured = trim_offer(Some(album))?;
+        let offered = trim_offer(Some(album))?;
+        let visible = album.inspected?;
         let mut state = Self::open_bound(path, album.label.clone(), album.current_size_bytes()?,
-            measured, return_focus, album.inspected?)?;
+            offered, return_focus, visible)?;
         if state.source_stamp != Some(asset.publication_stamp()) { return None; }
-        let limit = measured.min(asset.duration_ms);
-        state.range = checked_trim_range_ms(0, limit, measured)?;
-        state.total_duration_ms = limit;
+
+        // The offered number can be a shorter owned receipt, including for an
+        // MKV with no Info.Duration. Probe the exact already-selected file only
+        // on the opening edge; neither a pathname nor the row's displayed
+        // duration is the physical-header witness.
+        let (dir, parent) = album.entry_dir(album.at)?;
+        let name = album.names.get(album.at)?;
+        if parent != root { return None; }
+        let mut file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(fd(dir).join(name)).ok()?;
+        if entry_stamp(name, &file.metadata().ok()?) != Some(visible)
+            || !recording::owned_recording_file_current(&asset, &file) { return None; }
+        let header = local::media_manager::clip_trim_limit_ms(&mut file);
+        if !recording::owned_recording_file_current(&asset, &file) { return None; }
+        let range = owned_trim_open_range(offered, header, asset.duration_ms, asset.container)?;
+        state.header_duration_ms = header;
+        state.range = range;
+        state.total_duration_ms = range.end_ms;
         Some(state)
     }
 
@@ -4336,6 +4370,18 @@ fn checked_trim_range_ms(start: u64, end: u64, total: u64) -> Option<ClipTrimRan
     // Bound both ends before the signed backend constructor. No truncation.
     i64::try_from(total).ok()?;
     ClipTrimRangeMs::checked(i64::try_from(start).ok()?,i64::try_from(end).ok()?,total)
+}
+
+fn owned_trim_open_range(
+    offered: u64, header: Option<u64>, published: u64, container: recording::RecordingAssetContainer,
+) -> Option<ClipTrimRangeMs> {
+    let physical_bound = match header {
+        Some(bound) => bound,
+        None if container == recording::RecordingAssetContainer::Matroska => published,
+        None => return None,
+    };
+    let limit = offered.min(physical_bound).min(published);
+    checked_trim_range_ms(0, limit, limit)
 }
 
 fn trim_coarse_step_ms(total: u64) -> i64 {
@@ -4625,7 +4671,7 @@ struct TrimReviewKey {
     stamp: recording::TrimSourceStamp,
     range: ClipTrimRangeMs,
     total: u64,      // editable end: min(measured header, owned publication)
-    header_ms: u64,  // exact source header witness, not the selectable end
+    header_ms: Option<u64>, // exact source header, absent only for an owned Matroska timeline
 }
 impl TrimReviewKey {
     fn same_source_timeline(&self, other: &Self) -> bool {
@@ -4635,9 +4681,13 @@ impl TrimReviewKey {
 
     fn current(&self) -> bool {
         recording::TrimSourceStamp::read(&self.source).ok() == Some(self.stamp)
-            && self.total <= self.header_ms
+            && self.header_ms.is_none_or(|header| self.total <= header)
             && checked_trim_range_ms(self.range.start_ms,self.range.end_ms,self.total).is_some()
     }
+    fn matches_header(&self, observed: Option<u64>) -> bool {
+        self.header_ms == observed && observed.is_none_or(|header| self.total <= header)
+    }
+
     #[cfg(test)]
     fn bounds_ms(&self) -> (u64,u64) {
         (self.range.start_ms,self.range.end_ms)
@@ -4729,7 +4779,7 @@ fn seek_trim_frame(key:&TrimReviewKey, ffmpeg:&Path, frame:usize, cancel:&Atomic
     use std::io::{Seek,SeekFrom};
     if cancel.load(Ordering::Acquire) { return Err(t!("This video can't be played")); }
     let mut source=pinned_trim_source(key)?;
-    if local::media_manager::clip_trim_limit_ms(&mut source)!=Some(key.header_ms)
+    if !key.matches_header(local::media_manager::clip_trim_limit_ms(&mut source))
         || source.seek(SeekFrom::Start(0)).is_err()
     {return Err(t!("Clip source changed before export"));}
     let mut output=tempfile::tempfile().map_err(|_|t!("This video can't be played"))?;
@@ -4800,7 +4850,7 @@ struct VerifiedTrimCompletion {
 // The publication index records the measured duration of the output video,
 // not the requested rail position or the container's possible audio tail.
 fn trim_output_duration_matches(key: &TrimReviewKey, measured_ms: u64) -> bool {
-    key.total <= key.header_ms
+    key.header_ms.is_none_or(|header| key.total <= header)
         && checked_trim_range_ms(key.range.start_ms, key.range.end_ms, key.total) == Some(key.range)
         && key.range.duration_ms() == measured_ms
 }
@@ -8705,7 +8755,7 @@ impl Gallery {
                 album.inspected = Some(stamp);
                 album.selected_id = Some(FileIdentity(stamp.0, stamp.1));
                 album.sizes[album.at] = stamp.2;
-                album.durations[album.at] = duration;
+                album.keep_selected_duration(album.at, stamp, duration);
                 self.shot_error = None;
                 self.texture = image;
             }
@@ -18697,7 +18747,7 @@ mod tests {
             .stderr(std::process::Stdio::null()).status().unwrap();
         assert!(ok.success());
         let key=TrimReviewKey{source:source.clone(),stamp:recording::TrimSourceStamp::read(&source).unwrap(),
-            range:ClipTrimRangeMs{start_ms:0,end_ms:4_000},total:4_000,header_ms:4_000};
+            range:ClipTrimRangeMs{start_ms:0,end_ms:4_000},total:4_000,header_ms:Some(4_000)};
         let cancel=AtomicBool::new(false);
         let [(a,start),(b,end)]=recording::trim_preview_endpoints(&pinned_trim_source(&key).unwrap(),
             key.range,&||true).expect("decoded presentation bounds");
@@ -19639,7 +19689,7 @@ mod tests {
         // The original timeline may have a nonzero trim start and the final
         // segment may be less than one second. Keep integral milliseconds.
         key.total = 29_973;
-        key.header_ms = 30_000;
+        key.header_ms = Some(30_000);
         key.range = ClipTrimRangeMs { start_ms: 29_850, end_ms: 29_973 };
         assert!(trim_output_duration_matches(&key, 123));
         let other = dir.path().join("synthetic-stamp-only");
@@ -19655,7 +19705,7 @@ mod tests {
         invalid.range.end_ms = 30_000;
         assert!(!trim_output_duration_matches(&invalid, 150));
         invalid = key.clone();
-        invalid.header_ms = key.total - 1;
+        invalid.header_ms = Some(key.total - 1);
         assert!(!trim_output_duration_matches(&invalid, 123));
 
         let scope = recording::RecordingScope { account: 7, app_id: 42, session: 6, output: "synthetic".into() };
@@ -20187,7 +20237,7 @@ mod tests {
             let mut draft = open(7,0).unwrap();
             let limit = published.min(u64::from(header));
             let full = draft.review_key().unwrap();
-            assert_eq!((full.header_ms,full.total,full.bounds_ms()),(u64::from(header),limit,(0,limit)));
+            assert_eq!((full.header_ms,full.total,full.bounds_ms()),(Some(u64::from(header)),limit,(0,limit)));
             assert_eq!(open(7,42).unwrap().review_key().unwrap(),full);
             draft.step_start(i64::MAX);  // controller "+" clamps at the last legal 1ms
             draft.step_end(i64::MAX);
@@ -20208,6 +20258,58 @@ mod tests {
             assert_eq!(reopened.cursor_ms,limit-1);
             assert!(!reopened.reviewed);
             assert_eq!(std::fs::read(&source).unwrap(),bytes);
+        }
+    }
+
+    #[test]
+    fn m51q_selected_mkv_retains_bound_without_inventing_a_physical_header() {
+        for (header, published, expected) in [(None, 431, 431), (Some(493), 431, 431), (Some(431), 493, 431)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let rec = root.join("recordings");
+            std::fs::create_dir(&rec).unwrap();
+            let source = rec.join("aurora_clip_42_100.mkv");
+            let bytes = synthetic_mkv(header);
+            std::fs::write(&source, &bytes).unwrap();
+            let scope = recording::RecordingScope { account: 7, app_id: 42, session: 3, output: "fixture".into() };
+            let receipt = recording::persist_fixture_recording_asset(&rec, &scope, 1, &source, published).unwrap();
+            let assets = recording::owned_recording_assets(&rec, 7);
+            let scan = || scan_filtered_impl(&root.join("steam"), 7, 42, false, SortOrder::Name,
+                MediaTab::Clips, Some(&rec), Some(&assets)).unwrap().unwrap();
+            let arrival = RecordingArrival { scope, job_id: 1, path: source.clone(), duration_ms: published };
+            let mut album = scan();
+            // Catch the exact selected-decoder overwrite, not just the listing.
+            assert!(album.load_current_with(|_, _| None).unwrap().is_ok());
+            assert_eq!(trim_offer(Some(&album)), Some(expected));
+            assert!(arrival.load_into_verified(&mut album, Some(&receipt), || true, |_, _| None).is_some());
+            assert_eq!(trim_offer(Some(&album)), Some(expected));
+
+            let open = |owner, game| TrimModalState::open_owned(&album, owner, game, clip_trim_action_id());
+            assert!(open(8, 42).is_none() && open(7, 43).is_none());
+            let mut draft = open(7, 42).unwrap();
+            let key = draft.review_key().unwrap();
+            assert_eq!(key.bounds_ms(), (0, expected));
+            assert_eq!(key.header_ms, header.map(u64::from));
+            assert!(key.matches_header(header.map(u64::from)));
+            assert!(!key.matches_header(if header.is_none() { Some(expected) } else { None }));
+            assert!(key.current());
+            assert!(draft.replace_range(expected - 1, expected));
+            let tail = draft.review_key().unwrap();
+            assert!(draft.place_cursor(expected));
+            assert_eq!(draft.scrub_key((7, 3, 2)).unwrap().source.range, tail.range);
+            let job = TrimJob { root: rec.clone(), key: tail.clone(), job_id: 2, trace: Arc::default() };
+            let reopened = take_trim_recheck_draft(open(7, 42).unwrap(), &job).unwrap();
+            assert_eq!(reopened.review_key(), Some(tail));
+            assert_eq!(reopened.cursor_ms, expected - 1);
+            assert!(!reopened.reviewed);
+            assert_eq!(std::fs::read(&source).unwrap(), bytes);
+
+            let mut stale = scan();
+            // Same name with a different selected stamp is not this receipt.
+            let original = stale.thumb_stamps[0].unwrap();
+            stale.keep_selected_duration(0, FileStamp(original.0, original.1 + 1, original.2,
+                original.3, original.4, original.5), None);
+            assert!(trim_offer(Some(&stale)).is_none());
         }
     }
 

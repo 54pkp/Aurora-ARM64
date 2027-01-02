@@ -5033,7 +5033,7 @@ mod dlc_tests {
         let client = client::Client::from_sender(tx);
         let mut actions = Vec::new();
         bp.on_event(
-            &client::Event::DownloadFinished { app_id: 9999, result: Ok(String::new()) },
+            &client::Event::DownloadFinished { app_id: 9999, notice: None, result: Ok(String::new()) },
             &client,
             7,
             &mut actions,
@@ -5048,7 +5048,7 @@ mod dlc_tests {
             (102, 22, 4_096, Some(5002)),
         ]);
         bp.on_event(
-            &client::Event::DownloadFinished { app_id: 4242, result: Ok(String::new()) },
+            &client::Event::DownloadFinished { app_id: 4242, notice: None, result: Ok(String::new()) },
             &client,
             7,
             &mut actions,
@@ -5072,7 +5072,7 @@ mod dlc_tests {
         assert!(bp.manage.installed_depots.iter().any(|d| d.dlc_app == Some(5001) && d.size == 3_072));
         // Same bytes, explicit completion for this app: invalidate and re-probe.
         bp.on_event(
-            &client::Event::DownloadFinished { app_id: 4242, result: Ok(String::new()) },
+            &client::Event::DownloadFinished { app_id: 4242, notice: None, result: Ok(String::new()) },
             &client, 7, &mut actions,
         );
         bp.manage.refresh_if_needed(4242, Some(&game), &libraries, false);

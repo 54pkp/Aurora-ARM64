@@ -111,7 +111,7 @@ mod tests {
         tick.paused = true;
         state.apply(&Event::Download(last(tick, 0)));
         assert_eq!(state.downloads[&7].phase, DownloadPhase::Finishing);
-        state.apply(&Event::DownloadFinished { app_id: 7, result: Err("no space".into()) });
+        state.apply(&Event::DownloadFinished { app_id: 7, notice: None, result: Err("no space".into()) });
         let failed = &state.downloads[&7];
         assert_eq!(failed.phase, DownloadPhase::Failed);
         assert_eq!(failed.error.as_deref(), Some("no space"));
@@ -122,7 +122,7 @@ mod tests {
         retry.download_total = 0;
         state.apply(&Event::Download(last(retry, 23)));
         assert_eq!(state.downloads[&7].phase, DownloadPhase::Finishing);
-        state.apply(&Event::DownloadFinished { app_id: 7, result: Ok(String::new()) });
+        state.apply(&Event::DownloadFinished { app_id: 7, notice: None, result: Ok(String::new()) });
         let done = &state.downloads[&7];
         assert_eq!(done.phase, DownloadPhase::Done);
         assert_eq!((done.downloaded, done.reused, done.disk_done), (0, 23, 23));
@@ -168,7 +168,7 @@ mod tests {
         assert!(cancel_transfer(&download));
         assert!(download.cancel.load(Ordering::Acquire));
         state.apply(&Event::Download(last(tick, 0)));
-        state.apply(&Event::DownloadFinished { app_id: LEPTON, result: Err("cancelled".into()) });
+        state.apply(&Event::DownloadFinished { app_id: LEPTON, notice: None, result: Err("cancelled".into()) });
         assert_eq!(state.downloads[&LEPTON].phase, DownloadPhase::Failed);
         assert_eq!(state.downloads[&LEPTON].downloaded, 3);
 
@@ -182,14 +182,14 @@ mod tests {
         finished_depot.app_id = LEPTON;
         state.apply(&Event::Download(last(finished_depot.clone(), 23)));
         assert_eq!(state.downloads[&LEPTON].phase, DownloadPhase::Finishing);
-        state.apply(&Event::DownloadFinished { app_id: LEPTON, result: Err("Lepton cache not verified".into()) });
+        state.apply(&Event::DownloadFinished { app_id: LEPTON, notice: None, result: Err("Lepton cache not verified".into()) });
         assert_eq!(state.downloads[&LEPTON].phase, DownloadPhase::Failed);
         assert_eq!(state.downloads[&LEPTON].error.as_deref(), Some("Lepton cache not verified"));
         finished_depot.downloaded = 0;
         finished_depot.download_total = 0;
         state.apply(&Event::Download(last(finished_depot, 23)));
         assert_eq!(state.downloads[&LEPTON].phase, DownloadPhase::Finishing);
-        state.apply(&Event::DownloadFinished { app_id: LEPTON, result: Ok(String::new()) });
+        state.apply(&Event::DownloadFinished { app_id: LEPTON, notice: None, result: Ok(String::new()) });
         let published = &state.downloads[&LEPTON];
         assert_eq!(published.phase, DownloadPhase::Done);
         assert_eq!((published.downloaded, published.reused), (0, 23));
@@ -203,7 +203,7 @@ mod tests {
         tick.downloaded = 3;
         tick.paused = true;
         state.apply(&Event::Download(last(tick, 0)));
-        state.apply(&Event::DownloadFinished { app_id: 7, result: Err("cancelled".into()) });
+        state.apply(&Event::DownloadFinished { app_id: 7, notice: None, result: Err("cancelled".into()) });
         let d = &state.downloads[&7];
         assert_eq!(d.phase, DownloadPhase::Failed);
         assert_eq!((d.downloaded, d.speed, d.disk_speed), (3, 0, 0));
@@ -262,13 +262,13 @@ mod tests {
 
             // Exact typed cancel retires only the download. A late verify
             // cannot recreate it, nor stand in for a later worker result.
-            state.apply(&Event::DownloadFinished { app_id: 7, result: Err(DownloadFinishError::Cancelled) });
+            state.apply(&Event::DownloadFinished { app_id: 7, notice: None, result: Err(DownloadFinishError::Cancelled) });
             state.apply(&late(cancelled));
             assert!(!state.downloads.contains_key(&7));
             state.apply(&Event::Download(last(sample(DownloadPhase::Done), 11)));
             state.apply(&late(cancelled));
             assert_eq!(state.downloads[&7].phase, DownloadPhase::Finishing);
-            state.apply(&Event::DownloadFinished { app_id: 7, result: Ok(String::new()) });
+            state.apply(&Event::DownloadFinished { app_id: 7, notice: None, result: Ok(String::new()) });
             assert_eq!(state.downloads[&7].phase, DownloadPhase::Done);
             assert_eq!(state.downloads[&7].reused, 11);
             state.apply(&late(cancelled));
@@ -280,11 +280,11 @@ mod tests {
     fn duplicate_terminal_after_typed_cancel_does_not_resurrect_entry() {
         let mut state = State::default();
         state.apply(&Event::Download(last(sample(DownloadPhase::Downloading), 0)));
-        state.apply(&Event::DownloadFinished { app_id: 7, result: Err(crate::DownloadFinishError::Cancelled) });
+        state.apply(&Event::DownloadFinished { app_id: 7, notice: None, result: Err(crate::DownloadFinishError::Cancelled) });
         assert!(!state.downloads.contains_key(&7));
-        state.apply(&Event::DownloadFinished { app_id: 7, result: Ok(String::new()) });
+        state.apply(&Event::DownloadFinished { app_id: 7, notice: None, result: Ok(String::new()) });
         assert!(!state.downloads.contains_key(&7));
-        state.apply(&Event::DownloadFinished { app_id: 7, result: Err("disk unavailable".into()) });
+        state.apply(&Event::DownloadFinished { app_id: 7, notice: None, result: Err("disk unavailable".into()) });
         assert!(!state.downloads.contains_key(&7));
     }
 
@@ -314,7 +314,7 @@ mod tests {
         assert_eq!(state.downloads[&7].phase, DownloadPhase::Finishing);
         let result = Failure::finish_worker(Ok("published".to_owned()), accepted);
         assert_eq!(result.as_deref(), Ok("published"));
-        state.apply(&Event::DownloadFinished { app_id: 7, result });
+        state.apply(&Event::DownloadFinished { app_id: 7, notice: None, result });
         let done = &state.downloads[&7];
         assert_eq!(done.phase, DownloadPhase::Done);
         assert_eq!((done.downloaded, done.reused, done.disk_done), (4, 19, 23));
@@ -360,7 +360,7 @@ mod tests {
         assert_eq!(state.downloads[&7].phase, DownloadPhase::Finishing);
         state.apply(&Event::DownloadFinished {
             app_id: 7,
-            result: Err("synthetic destination unavailable".into()),
+            notice: None, result: Err("synthetic destination unavailable".into()),
         });
         assert_eq!(state.downloads[&7].phase, DownloadPhase::Failed);
         assert_eq!(state.downloads[&7].install_dir.as_ref(), Some(&failed_install));
@@ -401,7 +401,7 @@ mod tests {
         assert_eq!(during.0[0].install_dir, sibling_install);
         assert_eq!(state.downloads[&7].phase, DownloadPhase::Finishing);
 
-        state.apply(&Event::DownloadFinished { app_id: 7, result: Ok(String::new()) });
+        state.apply(&Event::DownloadFinished { app_id: 7, notice: None, result: Ok(String::new()) });
         let published = &state.downloads[&7];
         assert_eq!(published.phase, DownloadPhase::Done);
         assert_eq!(published.install_dir.as_ref(), Some(&sibling_install));

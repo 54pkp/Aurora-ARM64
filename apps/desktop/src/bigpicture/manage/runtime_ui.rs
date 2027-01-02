@@ -1052,6 +1052,37 @@ fn paint_unavailable_tool_rows(
     layouts
 }
 
+
+#[cfg(any(target_os = "linux", test))]
+fn paint_long_tool_label(ui: &Ui, rect: Rect, scale: f32, label: &str, status: &str) -> f32 {
+    // The Steam action row uses a single elided line. Keep the full
+    // sanitized version name visible below a clipped label, at a stable
+    // position independent of focus. It is text only, never a second action.
+    let pad = crate::bigpicture::steam_ui::modals::zoo::CONTEXT_MENU_PAD_CSS * scale;
+    let status_w = if status.is_empty() { 0.0 } else {
+        paint::text_width(ui.painter(), status, w::font(15.0 * scale))
+            .min(((rect.width() - 2.0 * pad) * 0.42).max(1.0)) + 12.0 * scale
+    };
+    let available = (rect.width() - 2.0 * pad - 28.0 * scale - status_w).max(1.0);
+    let label_w = paint::text_width(ui.painter(), label, w::font_medium(16.0 * scale))
+        .max(paint::text_width(ui.painter(), label, w::font(16.0 * scale)));
+    if label_w <= available { return 0.0; }
+    let width = (rect.width() - 2.0 * pad).max(1.0);
+    let fg = ui.visuals().widgets.noninteractive.fg_stroke.color;
+    let mut job = egui::text::LayoutJob::simple(label.to_owned(), w::font(16.0 * scale), fg, width);
+    job.wrap.break_anywhere = true;
+    // Bounded input (the catalogue's 96-character sanitized display label)
+    // and no one-line cap: retain the differentiating version suffix.
+    let galley = ui.painter().layout_job(job);
+    let margin = 4.0 * scale;
+    let pos = pos2(rect.left() + pad, rect.bottom() + margin);
+    let height = galley.size().y + 2.0 * margin;
+    let detail = Rect::from_min_size(pos2(rect.left(), rect.bottom()), vec2(rect.width(), height));
+    ui.painter().with_clip_rect(ui.clip_rect().intersect(detail)).galley(pos, galley, fg);
+    height
+}
+
+
 #[cfg(any(target_os = "linux", test))]
 struct PickerRenderReport {
     #[cfg(test)]
@@ -1209,6 +1240,9 @@ fn show_tool_picker_for_arch(
             #[cfg(test)]
             choice_rects.push((opt.value, rect));
             *y += sub_step;
+            if steam_skin {
+                *y += paint_long_tool_label(ui, rect, s, &opt.label, &status);
+            }
         }
         let rows = unavailable_tool_rows(
             snap.has_native_build,
@@ -3569,6 +3603,136 @@ mod tests {
             confirmation.commit_if_current(&returned,true, |_| {writes+=1;Ok(())}).unwrap();
             assert_eq!(writes,1);
             assert_eq!(returned.config.compat_tool.as_deref(),Some("WC-Proton-10"));
+        }
+    }
+
+
+    #[test]
+    fn m51u_steam_picker_long_version_keeps_suffix_and_retired_input_separate() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        use egui::{Event, Modifiers, PointerButton};
+        use client::runtime_config::inline_picker_fixture::{catalog, compare_and_set};
+        const APP: AppId = 553420;
+        const KEY: &str = "m51u-real-a";
+        const OTHER: &str = "m51u-real-b";
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = "Compatibility Runtime Extended Stable Distribution Experimental";
+        let a_label = format!("{prefix} VERSION-A");
+        let b_label = format!("{prefix} VERSION-B");
+        let snap = |folder: &str, include_a: bool, arm64: bool| {
+            let mut rows = vec![picker_candidate(tmp.path(), "other", OTHER, &b_label, "entry", 183)];
+            if include_a {
+                rows.push(picker_candidate(tmp.path(), folder, KEY, &a_label, "entry", if arm64 {183} else {62}));
+            }
+            let (tools, registrations) = catalog(rows);
+            let mut snap = snapshot_with(config_with_tool(Some("absent-pin")), tools, None,
+                EffectiveRuntime::NativeArm64, BinaryKind::WindowsX64ViaProtonFex);
+            snap.tool_registrations = registrations;
+            snap.resolution.selected_tool_valid = false;
+            snap
+        };
+        let first = snap("old", true, true);
+        let changed = snap("replacement", true, true);
+        let vanished = snap("replacement", false, true);
+        let unsupported = snap("x86", true, false);
+        let edge = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        for touch in [false, true] {
+            for refreshed in [&changed, &vanished, &unsupported] {
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut bp = BigPicture::default();
+                bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                bp.sync_skin_with_ctx(&ctx);
+                bp.focus.current = Some(tool_opener_id(APP));
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 1400.0));
+                let mut frame = |bp: &mut BigPicture, snap: &GameRuntimeSnapshot, press, events| {
+                    let mut report = None;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                        bp.focus.begin(ui, None, press);
+                        let mut y = 24.0;
+                        let s = 1.42;
+                        let h = paint::row_height(58.0, s);
+                        report = Some(show_tool_picker_for_arch(bp, ui, APP, snap, "Tool", "",
+                            false, true, false, ui.visuals().weak_text_color(), true,
+                            &mut y, 24.0, 340.0, s, h, h+8.0,
+                            |bp, ui, id, rect, icon, label, status| headless_render_row(bp, ui, screen, s, id, rect, icon, label, status)));
+                        bp.focus.end(&[tool_opener_id(APP)], tool_opener_id(APP));
+                    });
+                    textures.finish(&mut out);
+                    // Glyphs are the painted text (not LayoutJob's full input).
+                    let ink: Vec<String> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) => Some(text.galley.rows.iter().flat_map(|r|
+                            r.glyphs.iter().map(|g| g.chr)).collect::<String>()),
+                        _ => None,
+                    }).collect();
+                    (report.unwrap(), ink)
+                };
+                let (open, ink) = frame(&mut bp, &first, true, vec![]);
+                assert!(open.confirmed_choice.is_none() && bp.manage.runtime.tools_open);
+                assert!(ink.iter().any(|s| s.contains("VERSION-A")), "{ink:?}");
+                assert!(ink.iter().any(|s| s.contains("VERSION-B")), "{ink:?}");
+                let old_id = bp.manage.runtime.choice_id(Some(KEY)).unwrap();
+                let at = open.choice_rects.iter().find(|(k,_)| k.as_deref()==Some(KEY)).unwrap().1.center();
+                bp.focus.current = Some(old_id);
+                if touch {
+                    assert!(frame(&mut bp, &first, false, vec![Event::PointerMoved(at),edge(at,true)]).0.confirmed_choice.is_none());
+                }
+                assert!(frame(&mut bp, refreshed, !touch, vec![]).0.confirmed_choice.is_none());
+                assert_ne!(bp.manage.runtime.choice_id(Some(KEY)), Some(old_id));
+                assert_eq!(bp.manage.runtime.choice_id(Some(KEY)).is_some(), std::ptr::eq(refreshed,&changed));
+                if !touch { assert_eq!(bp.focus.current, bp.manage.runtime.choice_id(None)); }
+                // B retires all action IDs. Release from a closed visit owns
+                // neither the opener nor a new same-name tool.
+                #[cfg(target_os = "linux")]
+                {
+                    bp.manage.app_id = Some(APP);
+                    assert!(bp.manage.cancel_inline_confirm(&mut bp.focus));
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    assert!(bp.manage.runtime.dismiss_tools());
+                    bp.focus.redirect_direction(tool_opener_id(APP));
+                }
+                assert_eq!(bp.focus.current,Some(tool_opener_id(APP)));
+                assert!(bp.manage.runtime.painted_choices.is_empty());
+                let events = if touch {vec![edge(at,false)]} else {vec![]};
+                assert!(frame(&mut bp, refreshed, false, events).0.confirmed_choice.is_none());
+                assert!(!bp.manage.runtime.tools_open);
+                let (new_open,_) = frame(&mut bp, &changed, true, vec![]);
+                assert!(new_open.confirmed_choice.is_none());
+                assert_ne!(bp.manage.runtime.choice_id(Some(KEY)),Some(old_id));
+                let point = new_open.choice_rects.iter().find(|(k,_)| k.as_deref()==Some(KEY)).unwrap().1.center();
+                let current = if touch {
+                    assert!(frame(&mut bp, &changed, false, vec![Event::PointerMoved(point),edge(point,true)]).0.confirmed_choice.is_none());
+                    frame(&mut bp, &changed, false, vec![edge(point,false)]).0
+                } else {
+                    bp.focus.current = bp.manage.runtime.choice_id(Some(KEY));
+                    frame(&mut bp, &changed, true, vec![]).0
+                };
+                let choice = current.confirmed_choice.expect("fresh explicit reselect");
+                assert_eq!(choice.key.as_deref(),Some(KEY));
+                let mut saved = first.config.compat_tool.clone();
+                assert!(choice.commit_if_current::<()>(&first,true, |_| panic!("replacement must never write")).is_err());
+                assert!(choice.commit_if_current::<()>(&unsupported,true, |_| panic!("wrong architecture")).is_err());
+                // The game's exact current source/scope is checked again
+                // by the real CAS even for a still-valid catalogue row.
+                assert!(choice.commit_if_current(&changed,true, |row| {
+                    compare_and_set(&mut saved,row.expected.as_deref(),row.key.as_deref(),
+                        row.registration.as_ref(),&changed,true,false)
+                }).is_err());
+                assert_eq!(saved, first.config.compat_tool);
+                choice.commit_if_current(&changed,true, |row| {
+                    let accepts = row.accepts_catalog(&changed.tools, &changed.tool_registrations,
+                        None,None,true,true);
+                    compare_and_set(&mut saved,row.expected.as_deref(),row.key.as_deref(),row.registration.as_ref(),&changed,true, accepts)
+                }).unwrap();
+                assert_eq!(saved.as_deref(),Some(KEY));
+                assert!(choice.commit_if_current(&changed,true, |row| {
+                    compare_and_set(&mut saved,row.expected.as_deref(),row.key.as_deref(),
+                        row.registration.as_ref(),&changed,true,true)
+                }).is_err(), "old saved-value witness cannot be used twice");
+                assert_eq!(saved.as_deref(),Some(KEY));
+            }
         }
     }
 

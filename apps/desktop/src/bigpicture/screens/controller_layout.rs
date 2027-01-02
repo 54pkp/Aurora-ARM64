@@ -7624,33 +7624,58 @@ fn calibration_slider_pointer(
         *contact = None;
         return None;
     };
-    let clip = rail.hit_rect(raw, max).intersect(card).intersect(ui.clip_rect());
+    // The painter clips the whole card to this current viewport. Only a
+    // real visible rail/thumb can begin the gesture; an owned drag can move
+    // within the visible card, including the rail's clamped endpoints.
+    let aperture = card.intersect(ui.clip_rect());
+    let clip = rail.hit_rect(raw, max).intersect(aperture);
     let drag = ui.interact(clip, id, egui::Sense::click_and_drag());
-    let (press, down, cancelled) = ui.input(|i| (
-        i.events.iter().rev().find_map(|ev| match ev {
-            Event::PointerButton { pos, button: Primary, pressed: true, .. } => Some(*pos),
+    // Compare raw pointer events in displayed coordinates. Inverting a
+    // fractional transform can round an exact painted endpoint outside.
+    let display = ui.ctx().layer_transform_to_global(ui.layer_id()).unwrap_or(egui::emath::TSTransform::IDENTITY);
+    let shown = display * aperture;
+    let (press, down, cancelled, departed, position) = ui.input(|i| {
+        let press_index = i.events.iter().rposition(|ev| matches!(ev,
+            Event::PointerButton { button: Primary, pressed: true, .. }));
+        let press = press_index.and_then(|index| match &i.events[index] {
+            Event::PointerButton { pos, .. } => Some(*pos),
             _ => None,
-        }),
-        i.pointer.button_down(Primary),
-        !i.focused || i.events.iter().any(|ev| matches!(ev,
-            Event::Touch { phase: egui::TouchPhase::Cancel, .. } | Event::WindowFocused(false))),
-    ));
-    if !ready || !clip.is_positive() || cancelled {
+        });
+        // Only a fresh down can rearm after an occluded excursion. Preserve
+        // every physical move and terminal up in the current contact batch,
+        // not just egui's last retained response coordinate.
+        let positions = i.events[press_index.unwrap_or(0)..].iter().filter_map(|event| match event {
+            Event::PointerMoved(pos) | Event::PointerButton { pos, button: Primary, .. } => Some(*pos),
+            _ => None,
+        });
+        let departed = positions.clone().any(|pos| !shown.contains(pos));
+        let position = positions.last().or_else(|| i.pointer.latest_pos());
+        let cancelled = !i.focused || i.events.iter().any(|ev| matches!(ev,
+            Event::Touch { phase: egui::TouchPhase::Cancel, .. } | Event::WindowFocused(false)));
+        (press, i.pointer.button_down(Primary), cancelled, departed, position)
+    });
+    if !ready || !clip.is_positive() || !shown.is_finite() || !shown.is_positive()
+        || !ui.is_enabled() || !ui.is_visible() || ui.is_sizing_pass() || ui.ctx().will_discard() || cancelled
+    {
         *contact = None;
         return None;
     }
     if let Some(pos) = press {
-        // Compare in displayed coordinates. Inverting a fractional layer transform
-        // can round a pixel exactly on the painted endpoint outside the rail.
-        let display = ui.ctx().layer_transform_to_global(ui.layer_id()).unwrap_or(egui::emath::TSTransform::IDENTITY);
         *contact = ((display * clip).contains(pos) && rail.contains(pos, raw, max, display)
             && (drag.is_pointer_button_down_on() || drag.clicked_by(Primary) || drag.dragged_by(Primary)))
             .then_some(id);
     }
+    // Re-check on every held/terminal frame, even when a stationary contact
+    // becomes hidden after scrolling, clipping or a different overlay paint.
+    // Never let the same held contact recover merely by becoming visible.
+    if *contact == Some(id) && (departed || position.is_none_or(|pos| !shown.contains(pos))) {
+        *contact = None;
+        return None;
+    }
     let action = *contact == Some(id) && (drag.clicked_by(Primary) || drag.dragged_by(Primary)
         || drag.drag_stopped_by(Primary));
     if !down || *contact != Some(id) { *contact = None; }
-    action.then(|| drag.interact_pointer_pos().map(|pos| rail.raw_at(pos.x, max))).flatten()
+    action.then(|| position.map(|pos| rail.raw_at((display.inverse() * pos).x, max))).flatten()
 }
 
 // Keep the official left/right rail and deadzone card; only a fresh bound
@@ -23996,4 +24021,224 @@ fn w53_per_set_preview_legacy_modes_layer_inheritance_locales_and_scales() {
             }
         });
     }
+}
+
+#[cfg(test)]
+mod m51r_calibration_clip_regressions {
+ use super::*;
+ use super::cal_paint::*;
+ use crate::bigpicture::steam_skin::SpPalette;
+ use egui::{Context,Event,Id,Modifiers,PointerButton,RawInput,Rect,Pos2,pos2,vec2};
+ const MAX:u16=CALIBRATION_SLIDER_MAX_RAW;
+ struct Replay {ctx:Context, raw:u16, contact:Option<Id>, screen:Rect, card:Rect, scale:f32, time:f64, id:Id}
+ impl Replay {
+  fn new(scale:f32,width:f32)->Self {
+   let screen=Rect::from_min_size(Pos2::ZERO,vec2(width,480.0));
+   let content=Rect::from_min_size(pos2(0.0,-390.0*scale),vec2(width,900.0*scale));
+   let card=CalibrationPageLayout::compute_for_side(content,StickCalibrationSide::Left,scale).slider_card;
+   let mut fonts=egui::FontDefinitions::default();
+   let fallback=fonts.families[&egui::FontFamily::Proportional].clone();
+   for f in [w::font(1.0).family,w::font_medium(1.0).family,w::font_bold(1.0).family] {fonts.families.insert(f,fallback.clone());}
+   let ctx=Context::default();ctx.set_fonts(fonts);
+   Self{ctx,raw:6144,contact:None,screen,card,scale,time:0.0,id:Id::unique(("m51l-cal-contact",width.to_bits(),scale.to_bits()))}
+  }
+  fn rail(&self)->CalibrationSliderRail {CalibrationSliderRail::new(self.card,self.scale).unwrap()}
+  fn frame(&mut self,clip:Rect,ready:bool,events:Vec<Event>,focused:bool)->(Option<u16>,egui::FullOutput){
+   self.time+=1.0/60.0;
+   let mut result=None;
+   let mut out=self.ctx.run_ui(RawInput{screen_rect:Some(self.screen),time:Some(self.time),focused,events,..Default::default()},|ui|{
+    ui.set_clip_rect(clip.intersect(self.screen));
+    result=calibration_slider_pointer(ui,self.id,self.card,self.scale,self.raw,ready,&mut self.contact);
+    if let Some(v)=result {self.raw=v;}
+    paint_calibration_slider_card(ui.painter(),self.card,self.scale,"Joystick Deadzone","Adjust then save. Back discards unsaved changes.",self.raw,4915,MAX,true);
+   });
+   crate::test_textures::finish_frame(&self.ctx,&mut out);
+   (result,out)
+  }
+ }
+ fn press(pos:Pos2)->Event{Event::PointerButton{pos,button:PointerButton::Primary,pressed:true,modifiers:Modifiers::NONE}}
+ fn release(pos:Pos2)->Event{Event::PointerButton{pos,button:PointerButton::Primary,pressed:false,modifiers:Modifiers::NONE}}
+ #[test] fn obscured_segment_after_valid_origin_does_not_edit_local_draft(){
+  let mut r=Replay::new(1.5,640.0);
+  let rail=r.rail();let vis=Rect::from_min_max(r.screen.min,pos2(rail.track.center().x,r.screen.bottom()));
+  let origin=pos2(rail.track.left()+rail.track.width()*0.15,rail.track.center().y);
+  let outside=pos2(rail.track.right()-2.0,rail.track.center().y);
+  assert!(vis.contains(origin)&&!vis.contains(outside));assert!(r.screen.contains(outside));
+  r.frame(vis,true,vec![],true);r.frame(vis,true,vec![Event::PointerMoved(origin)],true);
+  r.frame(vis,true,vec![press(origin)],true);
+  let moved=pos2(rail.track.left()+rail.track.width()*0.30,rail.track.center().y);
+  let (v,_)=r.frame(vis,true,vec![Event::PointerMoved(moved)],true);assert!(v.is_some(),"visible drag is active");
+  let last=r.raw;
+  let (hidden,_)=r.frame(vis,true,vec![Event::PointerMoved(outside)],true);
+  eprintln!("visible={} hidden={:?} contact={:?} clip={:?}",last,hidden,r.contact,vis);
+  assert_eq!(hidden,None,"occluded portion may not stage a hidden value");
+  assert_eq!(r.raw,last);
+  assert_eq!(r.frame(vis,true,vec![release(outside)],true).0,None);
+ }
+ #[test] fn focus_loss_cancel_and_retirement_prevent_late_drag(){
+  for (cancel_ready,cancel_focus) in [(true,false),(false,true)] {
+   let mut r=Replay::new(1.5,640.0);let screen=r.screen;
+   let rail=r.rail();let origin=rail.track.left_center();let dest=rail.track.right_center();
+   assert!(screen.contains(origin));r.frame(screen,true,vec![],true);
+   r.frame(screen,true,vec![Event::PointerMoved(origin)],true);r.frame(screen,true,vec![press(origin)],true);
+   r.frame(screen,true,vec![Event::PointerMoved(rail.track.center())],true);assert!(r.contact.is_some());
+   let before=r.raw;
+   assert_eq!(r.frame(screen,cancel_ready,vec![Event::PointerMoved(dest)],cancel_focus).0,None);
+   assert!(r.contact.is_none());assert_eq!(r.raw,before);
+   assert_eq!(r.frame(screen,true,vec![release(dest)],true).0,None);
+   assert_eq!(r.raw,before);
+   // Fresh new press is accepted after the retired release, independent of old contact.
+   r.frame(screen,true,vec![Event::PointerMoved(dest)],true);r.frame(screen,true,vec![press(dest)],true);
+   assert_eq!(r.frame(screen,true,vec![release(dest)],true).0,Some(MAX));
+  }
+ }
+ #[test] fn shifted_compact_geometry_and_action_tail_are_separate(){
+   for (width,s) in [(456.0,1.5),(640.0,1.5),(480.0,2.0)] {
+    let view=Rect::from_min_size(pos2(23.0,-120.0),vec2(width,480.0));
+    for side in [StickCalibrationSide::Left,StickCalibrationSide::Right] {
+     let layout=CalibrationPageLayout::compute_for_side(view,side,s);let rail=CalibrationSliderRail::new(layout.slider_card,s).unwrap();
+     let (select,save,status,height)=calibration_action_tail(view,layout.slider_card,s,94.0*s);
+     let page=Rect::from_min_size(view.min,vec2(width,height));
+     let g=StickDeadzoneGaugeLayout::compute(layout.stage,side,s);
+     assert!(layout.pane.contains_rect(Rect::from_center_size(g.center,vec2(g.outer_radius*2.0,g.outer_radius*2.0))));
+     assert!(!layout.tab_rect(0).intersects(layout.tab_rect(1).shrink(0.01)));
+     for raw in [0,6144,MAX] {
+      let hit=rail.hit_rect(raw,MAX);
+      assert!(layout.slider_card.contains_rect(hit));
+      assert!(hit.bottom()<select.top()&&select.bottom()<save.top()&&save.bottom()<status.top());
+      assert!(status.bottom()+CALIBRATION_FOOTER_H_CSS*s<page.bottom());
+      assert!(!hit.intersects(layout.tab_rect(0))&&!hit.intersects(layout.tab_rect(1)));
+      assert!(rail.contains(rail.thumb(raw,MAX),raw,MAX,egui::emath::TSTransform::IDENTITY));
+      assert!((i32::from(rail.raw_at(rail.thumb(raw,MAX).x,MAX))-i32::from(raw)).abs()<=1);
+     }
+    }
+   }
+ }
+ #[test] fn compact_slider_paint_and_contact_share_same_clipped_rail(){
+   let mut r=Replay::new(1.5,640.0);let rail=r.rail();
+   let clip=Rect::from_min_max(r.screen.min,pos2(rail.track.center().x,r.screen.bottom()));
+   let outside=pos2(rail.track.right()-2.0,rail.track.center().y);
+   let (_,out)=r.frame(clip,true,vec![],true);
+   let thumb=out.shapes.iter().find_map(|sh|match &sh.shape {
+    egui::Shape::Circle(c) if c.fill==SpPalette::FOCUS_BG=>Some((c,sh.clip_rect)),_=>None
+   }).expect("painted thumb");
+   assert!(thumb.0.center.distance(rail.thumb(r.raw,MAX))<0.01);
+   assert!(thumb.1.contains(thumb.0.center)&&!thumb.1.contains(outside));
+   r.frame(clip,true,vec![Event::PointerMoved(outside)],true);r.frame(clip,true,vec![press(outside)],true);
+   assert!(r.contact.is_none());assert_eq!(r.frame(clip,true,vec![release(outside)],true).0,None);
+ }
+ #[test] fn newly_obscured_release_cannot_finalize_a_hidden_local_draft_value(){
+  let mut r=Replay::new(1.5,640.0);
+  let rail=r.rail();let full=r.screen;let vis=Rect::from_min_max(full.min,pos2(rail.track.center().x,full.bottom()));
+  let origin=pos2(rail.track.left()+rail.track.width()*0.15,rail.track.center().y);
+  let outside=pos2(rail.track.right()-2.0,rail.track.center().y);
+  let moved=pos2(rail.track.left()+rail.track.width()*0.30,rail.track.center().y);
+  r.frame(full,true,vec![],true);r.frame(full,true,vec![Event::PointerMoved(origin)],true);
+  r.frame(full,true,vec![press(origin)],true);
+  assert!(r.frame(full,true,vec![Event::PointerMoved(moved)],true).0.is_some());
+  let last=r.raw;assert!(r.contact.is_some());
+  let released=r.frame(vis,true,vec![Event::PointerMoved(outside),release(outside)],true).0;
+  eprintln!("newly covered release: prior={} result={:?} after={} contact={:?}",last,released,r.raw,r.contact);
+  assert!(r.contact.is_none(),"terminal release clears contact");
+  assert_eq!((released,r.raw),(None,last),"covered release must not stage hidden coordinate");
+ }
+ #[test] fn stationary_contact_hidden_by_tighter_clip_never_rearms_on_expansion() {
+  for (scale,width) in [(1.0,780.0),(1.5,640.0),(2.0,1000.0)] {
+   let mut r=Replay::new(scale,width); let initial=r.rail(); r.card=r.card.translate(vec2(0.0,120.0-initial.track.center().y)); let rail=r.rail();let full=r.screen;
+   let at=|frac:f32|pos2(rail.track.left()+frac*rail.track.width(),rail.track.center().y);
+   let origin=at(0.2);let inside=at(0.7);
+   let narrowed=Rect::from_min_max(full.min,pos2(at(0.5).x,full.bottom()));
+   assert!(full.contains(inside)&&!narrowed.contains(inside), "scale={scale}, width={width}, rail={:?}, inside={inside:?}, full={full:?}",rail.track);
+   r.frame(full,true,vec![],true);r.frame(full,true,vec![Event::PointerMoved(origin)],true);
+   r.frame(full,true,vec![press(origin)],true);
+   assert!(r.frame(full,true,vec![Event::PointerMoved(inside)],true).0.is_some());
+   let last=r.raw;
+   assert_eq!(r.frame(narrowed,true,vec![],true).0,None);
+   assert!(r.contact.is_none(),"stationary hidden contact retired");
+   assert_eq!(r.raw,last);
+   assert_eq!(r.frame(full,true,vec![Event::PointerMoved(at(0.9))],true).0,None);
+   assert_eq!(r.frame(full,true,vec![release(at(0.9))],true).0,None);
+   assert_eq!(r.raw,last);
+   // A new visible contact can deliberately reach either endpoint.
+   for (p,expected) in [(rail.track.left_center(),0),(rail.track.right_center(),MAX)]{
+    r.frame(full,true,vec![Event::PointerMoved(p)],true);
+    r.frame(full,true,vec![press(p)],true);
+    assert_eq!(r.frame(full,true,vec![release(p)],true).0,Some(expected));
+   }
+  }
+ }
+ #[test] fn visible_clip_change_keeps_valid_drag_and_same_batch_excursion_retires() {
+  let mut r=Replay::new(1.5,640.0);let rail=r.rail();let full=r.screen;
+  let at=|frac:f32|pos2(rail.track.left()+frac*rail.track.width(),rail.track.center().y);
+  let narrowed=Rect::from_min_max(full.min,pos2(at(0.6).x,full.bottom()));
+  let origin=at(0.2);let inside=at(0.4);let hidden=at(0.95);
+  r.frame(full,true,vec![],true);r.frame(full,true,vec![Event::PointerMoved(origin)],true);
+  r.frame(full,true,vec![press(origin)],true);
+  let (moved,_)=r.frame(narrowed,true,vec![Event::PointerMoved(inside)],true);
+  assert_eq!(moved,Some(rail.raw_at(inside.x,MAX)),"shrink preserving contact may still edit");
+  assert!(r.contact.is_some());
+  let last=r.raw;
+  assert_eq!(r.frame(narrowed,true,vec![Event::PointerMoved(hidden),Event::PointerMoved(at(0.5))],true).0,None);
+  assert!(r.contact.is_none(),"same-frame return cannot rearm a retired contact");
+  assert_eq!(r.frame(full,true,vec![release(at(0.5))],true).0,None);
+  assert_eq!(r.raw,last);
+  // The original horizontal capture may clamp a deliberate drag inside
+  // the currently visible card beyond the endpoint, without a new press.
+  let right=pos2((rail.track.right()+3.0).min(r.card.right()),rail.track.center().y);
+  r.frame(full,true,vec![Event::PointerMoved(origin)],true);
+  r.frame(full,true,vec![press(origin)],true);
+  assert_eq!(r.frame(full,true,vec![Event::PointerMoved(right)],true).0,Some(MAX));
+  assert_eq!(r.frame(full,true,vec![release(right)],true).0,Some(MAX));
+ }
+ #[test] fn native_cancel_and_focus_loss_then_visible_touch_require_new_down() {
+  for native in [true,false] {
+   let mut r=Replay::new(1.5,640.0);let rail=r.rail();let full=r.screen;
+   let lo=rail.track.left_center();let hi=rail.track.right_center();
+   r.frame(full,true,vec![],true);r.frame(full,true,vec![Event::PointerMoved(lo)],true);
+   r.frame(full,true,vec![press(lo)],true);
+   assert!(r.frame(full,true,vec![Event::PointerMoved(rail.track.center())],true).0.is_some());
+   let last=r.raw;
+   let event=if native {Event::Touch{device_id:egui::TouchDeviceId(2),id:egui::TouchId(9),phase:egui::TouchPhase::Cancel,pos:hi,force:None}}
+      else {Event::WindowFocused(false)};
+   assert_eq!(r.frame(full,true,vec![event,Event::PointerMoved(hi)],true).0,None);
+   assert!(r.contact.is_none());
+   assert_eq!(r.frame(full,true,vec![release(hi)],true).0,None);
+   assert_eq!(r.raw,last);
+   r.frame(full,true,vec![Event::PointerMoved(hi)],true);r.frame(full,true,vec![press(hi)],true);
+   assert_eq!(r.frame(full,true,vec![release(hi)],true).0,Some(MAX));
+  }
+ }
+ #[test] fn layer_scaled_translated_contact_obeys_displayed_clip_and_endpoint() {
+  let mut r=Replay::new(1.5,640.0);let rail=r.rail();let full=r.screen;
+  let transform=egui::emath::TSTransform{scaling:0.875,translation:vec2(31.25,17.5)};
+  let screen=full; let card=r.card; let scale=r.scale; let id=r.id;
+  let ctx=&r.ctx; let mut raw=r.raw; let mut contact=None; let mut now=0.0;
+  let narrowed=Rect::from_min_max(full.min,pos2(rail.track.center().x,full.bottom()));
+  let mut frame=|clip:Rect,events:Vec<Event>| {
+   now+=0.1;
+   let mut result=None;
+   let mut out=ctx.run_ui(RawInput{screen_rect:Some(screen),time:Some(now),focused:true,events,..Default::default()},|ui|{
+    ui.set_clip_rect(clip);
+    ui.ctx().set_transform_layer(ui.layer_id(),transform);
+    result=calibration_slider_pointer(ui,id,card,scale,raw,true,&mut contact);
+    if let Some(v)=result{raw=v;}
+    paint_calibration_slider_card(ui.painter(),card,scale,"Deadzone","Adjust then save",raw,4915,MAX,false);
+   });
+   crate::test_textures::finish_frame(ctx,&mut out);
+   (result,raw,contact)
+  };
+  let lo=transform*rail.track.left_center();let hi=transform*rail.track.right_center();
+  let middle=transform*pos2(rail.track.left()+rail.track.width()*0.3,rail.track.center().y);
+  assert!(screen.contains(lo)&&screen.contains(hi));
+  frame(full,vec![]);frame(full,vec![Event::PointerMoved(lo)]);frame(full,vec![press(lo)]);
+  assert_eq!(frame(narrowed,vec![Event::PointerMoved(middle)]).0,Some(rail.raw_at((transform.inverse()*middle).x,MAX)));
+  let hidden=frame(narrowed,vec![Event::PointerMoved(hi)]);
+  assert_eq!((hidden.0,hidden.2),(None,None));
+  assert_eq!(frame(full,vec![release(hi)]).0,None);
+  frame(full,vec![Event::PointerMoved(hi)]);frame(full,vec![press(hi)]);
+  assert_eq!(frame(full,vec![release(hi)]).0,Some(MAX));
+  frame(full,vec![Event::PointerMoved(lo)]);frame(full,vec![press(lo)]);
+  assert_eq!(frame(full,vec![release(lo)]).0,Some(0));
+ }
+
 }

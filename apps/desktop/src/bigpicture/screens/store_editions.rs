@@ -649,6 +649,25 @@ pub(super) fn fresh_browse_input(bp:&BigPicture,ui:&Ui)->bool {
             ||i.pointer.primary_released()||i.smooth_scroll_delta!=egui::Vec2::ZERO)
 }
 
+
+// An already retired contact cannot voluntarily abandon the exact edition
+// that was parked during a temporary reload. New downs, directions, scrolls
+// and controller confirmations remain deliberate, including on fallback rows.
+fn edition_return_input(bp: &BigPicture, ui: &Ui, app: AppId, interrupting: bool) -> bool {
+    if bp.focus.last_dir.is_some()
+        || bp.focus.current.is_some_and(|id| bp.focus.controller_press_on(id))
+    {
+        return true;
+    }
+    let previous = ui.ctx().data(|d| d.get_temp::<FocusMemo>(focus_memo_key()));
+    let retires_old_contact = previous.is_some_and(|memo| memo.app == app
+        && memo.visit == bp.page_focus_epoch
+        && (memo.retired_contact || (interrupting && !memo.interrupted)));
+    ui.input(|i| i.smooth_scroll_delta != egui::Vec2::ZERO
+        || i.pointer.primary_pressed()
+        || (!retires_old_contact && (i.pointer.primary_down() || i.pointer.primary_released())))
+}
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct EditionReturn {
     reload_domain: Id,
@@ -708,7 +727,7 @@ fn recover_edition(bp:&mut BigPicture,ui:&Ui,scope:Option<&Scope>,choices:&[(u32
     let previous=ui.ctx().data(|d|d.get_temp::<EditionReturn>(key));
     let (next,focus)=match(previous,scope){
         (Some(anchor),Some(scope))=>resolve_edition_return(anchor,scope.return_domain(),bp.page_focus_epoch,
-            bp.focus.current,fresh_browse_input(bp,ui),choices),
+            bp.focus.current,edition_return_input(bp,ui,scope.app,false),choices),
         _=>(None,None),
     };
     save_edition_return(ui, next);
@@ -999,7 +1018,7 @@ pub(super) fn suspend(bp: &mut BigPicture, ui: &Ui, f: &Frame, app: AppId, can_r
     };
     let anchor = ui.ctx().data(|d| d.get_temp::<EditionReturn>(edition_return_key()));
     let parked = anchor.zip(domain).and_then(|(anchor, domain)|
-        anchor.park(domain, bp.page_focus_epoch, bp.focus.current, fresh_browse_input(bp, ui)));
+        anchor.park(domain, bp.page_focus_epoch, bp.focus.current, edition_return_input(bp, ui, app, true)));
     save_edition_return(ui, parked);
     interrupt_layout(bp, ui, app);
 }
@@ -1277,6 +1296,112 @@ mod tests {
         EditionPackage { package_id: id, name: name.map(str::to_owned),
             price: price.map(|(amount, currency)| EditionPrice { final_in_minor_units: amount,
                 currency: currency.into() }) }
+    }
+
+
+    #[test]
+    fn m51o_interrupted_edition_keeps_exact_return_through_retired_contact() {
+        use egui::{Event, Modifiers, PointerButton, TouchPhase, TouchDeviceId, TouchId};
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0., 0.), egui::vec2(330., 900.));
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let st = state();
+        let d = details(42, "USD");
+        use crate::bigpicture::Page;
+        use crate::builtin::store::NativeShelf;
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        let shelf = Page::StoreShelf(NativeShelf::Specials,7);
+        let opener = Id::unique("m51o exact shelf opener");
+        bp.open(shelf.clone(),0.0);
+        bp.focus.current = Some(opener);
+        bp.open(Page::StoreApp(42),0.1);
+        let visit = bp.page_focus_epoch;
+        let scope = Scope::current(&st, &d, 42, false, 9, visit, "english").unwrap();
+        let sku = scope.row_id(7);
+        let neighbor = scope.row_id(8);
+        let fallback = Id::new("M51O fallback");
+        let title = "Same long provider offer title with many repeated additional expansion words ".repeat(4);
+        let before = [EditionGroup { key: None, title: None, packages: vec![
+            package(7, Some(&title), Some((1499, "USD"))),
+            package(8, Some(&title), Some((1499, "USD"))),
+        ] }];
+        let after = [EditionGroup { key: None, title: None, packages: vec![
+            package(8, Some(&title), None),
+            package(7, Some(&title), Some((1499, "USD"))),
+        ] }];
+        bp.focus.current = Some(sku);
+        let mut tap = pos2(25., 25.);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |u| {
+            bp.focus.begin(u, None, false);
+            let cmp = Comparison::from_scoped_reader(scope.clone(), |_,_,_| Some(&before[..])).unwrap();
+            let mut y = 8.;
+            let (rows, _) = layout_rows(u.painter(), &cmp, Some(sku), None,
+                12., 306., 1., 1.5, &mut y, None);
+            let ids = rows.iter().map(|r| r.0).collect::<Vec<_>>();
+            assert_eq!(ids, [sku, neighbor]);
+            tap = rows[0].2.rect.center();
+            let clip = screen;
+            remember_layout(&mut bp,u,None,ids,rows.iter().map(|r|r.4).collect(),
+                rows.iter().map(|r|r.5).collect(),rows.iter().map(|r|r.2.rect).collect(),clip,42,y,fallback);
+            save_edition_return(u,Some(EditionReturn::focused(&scope,7,sku)));
+            for (id,_,row,_,a,_) in rows {
+                assert!(!bp.focus.item(u,id,row.rect,screen,Place::Page).activated);
+                card::paint(u.painter(),&row,id==sku,a.quoted(),1.);
+            }
+        });
+        textures.finish(&mut out);
+        let edge = |down| Event::PointerButton { pos:tap, button:PointerButton::Primary, pressed:down,modifiers:Modifiers::NONE };
+        let touch = |phase| Event::Touch{ device_id:TouchDeviceId(51), id:TouchId(7),phase,pos:tap,force:None };
+        for (step, events) in [
+            (0, vec![touch(TouchPhase::Start), Event::PointerMoved(tap), edge(true)]),
+            (1, vec![]),
+            (2, vec![touch(TouchPhase::End),edge(false)]),
+            (3, vec![]),
+        ] {
+            let mut out = ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:true,events,..Default::default()},|u|{
+                bp.focus.begin(u,None,false);
+                if step==0 {
+                    let old=u.ctx().data(|m|m.get_temp::<FocusMemo>(focus_memo_key())).unwrap();
+                    for (id,rect) in old.ids.into_iter().zip(old.rects) {
+                        assert!(!bp.focus.item(u,id,rect,screen,Place::Page).activated);
+                    }
+                    return;
+                }
+                let a=u.ctx().data(|m|m.get_temp::<EditionReturn>(edition_return_key())).unwrap();
+                if step<=2 {
+                    let parked=a.park(scope.reload_domain(),visit,bp.focus.current,
+                        edition_return_input(&bp,u,42,true));
+                    assert!(parked.is_some(),"a retired contact cannot abandon the original edition");
+                    save_edition_return(u,parked);
+                    interrupt_layout(&mut bp,u,42);
+                    bp.focus.current=Some(fallback);
+                    return;
+                }
+                let cmp=Comparison::from_scoped_reader(scope.clone(),|_,_,_|Some(&after[..])).unwrap();
+                let mut y=8.;
+                let (rows,_)=layout_rows(u.painter(),&cmp,None,None,12.,306.,1.25,1.5,&mut y,None);
+                assert_eq!(rows.iter().map(|r|(r.0,r.4)).collect::<Vec<_>>(),
+                    [(neighbor,PresentedAction::Unavailable),(sku,PresentedAction::Read)]);
+                let choices=rows.iter().map(|r|(r.1,r.0)).collect::<Vec<_>>();
+                assert_eq!(recover_edition(&mut bp,u,Some(&scope),&choices).unwrap().package,7);
+                assert_eq!(bp.focus.current,Some(sku));
+                let old=u.ctx().data(|m|m.get_temp::<FocusMemo>(focus_memo_key()));
+                remember_layout(&mut bp,u,old.as_ref(),rows.iter().map(|r|r.0).collect(),
+                    rows.iter().map(|r|r.4).collect(),rows.iter().map(|r|r.5).collect(),
+                    rows.iter().map(|r|r.2.rect).collect(),screen,42,y,fallback);
+                for (id,_,row,_,a,_) in rows {
+                    assert!(!bp.focus.item(u,id,row.rect,screen,Place::Page).activated);
+                    card::paint(u.painter(),&row,id==sku,a.quoted(),1.25);
+                }
+            });
+            textures.finish(&mut out);
+        }
+        bp.back(20.);
+        assert_eq!(bp.page(),shelf);
+        assert_eq!(bp.focus.current,Some(opener));
+        assert!(bp.store_handoff.is_none());
     }
 
     #[test]
