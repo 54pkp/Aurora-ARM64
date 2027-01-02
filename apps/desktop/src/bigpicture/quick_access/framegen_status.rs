@@ -235,6 +235,17 @@ pub(crate) fn detect_framegen_live() -> FrameGenSnapshot {
     snapshot
 }
 
+// The two producer backends have independent lifetime counters even with
+// identical AppID, launch revision, multiplier and measured geometry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ProducerBackend {
+    #[default]
+    Unspecified, // legacy producer without this field
+    Lsfg,
+    Odin,
+    Invalid,
+}
+
 /// LSFG's per-game status protocol (tools/odin3-layer-test.py). Output FPS
 /// includes native frames; it is not the FPS of generated frames alone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -254,6 +265,7 @@ pub(super) struct LayerReport {
     pub output_mfps: Option<u32>,
     pub generated_count: Option<u64>,
     // Producer metadata is a continuity boundary, never a measured rate.
+    producer_backend: ProducerBackend,
     producer_multiplier: Option<u64>,
 }
 
@@ -310,6 +322,18 @@ pub(super) fn parse_layer_report(raw: &[u8], launch: (model::AppId, u64)) -> Opt
     // evidence of effective generation in bypass. Old producers omit the flag.
     let generating = fg && matches!(report.get("passthrough_active").map(|v| v.as_bool()),
         None | Some(Some(false)));
+    let producer_backend = if generating {
+        match report.get("fg_backend") {
+            None => ProducerBackend::Unspecified,
+            Some(v) => match v.as_str() {
+                Some("lsfg") => ProducerBackend::Lsfg,
+                Some("odin") => ProducerBackend::Odin,
+                _ => ProducerBackend::Invalid,
+            },
+        }
+    } else {
+        ProducerBackend::Unspecified
+    };
     let values = LayerReport {
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         presentation: if !fg {
@@ -327,7 +351,14 @@ pub(super) fn parse_layer_report(raw: &[u8], launch: (model::AppId, u64)) -> Opt
         output_size: size("output_width", "output_height"),
         native_mfps: rate("native_fps"),
         output_mfps: if fg { rate("output_fps") } else { None },
-        generated_count: if generating { report.get("actual_gen_frames").and_then(|v| v.as_u64()) } else { None },
+        // An explicit unsupported/malformed backend cannot establish a
+        // positive counter stream. Preserve a measured zero and the
+        // independently measured native/output rates.
+        generated_count: if generating {
+            report.get("actual_gen_frames").and_then(|v| v.as_u64())
+                .filter(|&n| n == 0 || producer_backend != ProducerBackend::Invalid)
+        } else { None },
+        producer_backend,
         producer_multiplier: if generating { report.get("multiplier").and_then(|v| v.as_u64()) } else { None },
     };
     (values.native_mfps.is_some() || values.output_mfps.is_some() || values.generated_count.is_some()
@@ -401,6 +432,7 @@ impl FrameGenSnapshot {
 struct CounterScope {
     launch: Launch,
     legacy: bool,
+    producer_backend: ProducerBackend,
     producer_multiplier: Option<u64>,
     sgsr: Option<bool>,
     render: Option<(u32, u32)>,
@@ -412,6 +444,7 @@ impl From<LayerReport> for CounterScope {
         Self {
             launch: report.launch,
             legacy: report.legacy,
+            producer_backend: report.producer_backend,
             producer_multiplier: report.producer_multiplier,
             sgsr: report.sgsr_active,
             render: report.render_size,
@@ -785,7 +818,7 @@ impl From<LayerReport> for LayerRates {
 // rates agree. Keep those independent rates rather than inventing a pause.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CounterReceipt {
-    Consistent { count: Option<u64>, multiplier: Option<u64> },
+    Consistent { count: Option<u64>, multiplier: Option<u64>, backend: ProducerBackend },
     Contradicted,
 }
 
@@ -849,6 +882,7 @@ impl ReportLifetime {
         let mut counter = CounterReceipt::Consistent {
             count: report.generated_count,
             multiplier: report.producer_multiplier,
+            backend: report.producer_backend,
         };
         if let Some((owner, previous, old_rates, old_counter)) = self.receipt
             && owner == launch
@@ -2069,6 +2103,133 @@ pub(super) fn format_scanout_hint(snapshot: &FrameGenSnapshot, direct: bool, vir
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m51w_same_app_backend_and_native_resume_never_borrow_generation_count() {
+        use std::time::{Duration, Instant, UNIX_EPOCH};
+        let origin = UNIX_EPOCH + Duration::from_secs(500);
+        let mono = Instant::now();
+        let sec = Duration::from_secs;
+        let launch = (42, 7);
+        let mut life = ReportLifetime::default();
+        let mut window = QamCounterWindow::default();
+        let mut epoch = QamReportEpoch::default();
+        let mut hud = StandaloneHudSampler::default();
+        hud.select_scope(Some(launch), Some(3), StandaloneRead::ReportOnly, origin, mono);
+        let packet = |stamp: u64, detail: &str| {
+            let when = origin + sec(stamp);
+            let raw = format!(r#"{{"app_id":"42","launch_revision":7,{detail}}}"#);
+            let report = parse_current_file(raw.as_bytes(), launch, origin, when, when)
+                .unwrap().seal_sample(when, when, mono + sec(stamp)).unwrap();
+            Some((when, report))
+        };
+        let active = |backend: &str, count: u64| format!(
+            r#""fg_active":true,"fg_backend":{backend},"multiplier":2,"native_fps":41.25,"output_fps":78.5,"actual_gen_frames":{count}"#
+        );
+        let mut since = 0;
+        let project = |life: &mut ReportLifetime, window: &mut QamCounterWindow,
+                       epoch: &mut QamReportEpoch, hud: &mut StandaloneHudSampler,
+                       since: u64, tick: u64, sample, wanted: [Option<u32>; 2], count: Option<u64>| {
+            let now = mono + sec(tick);
+            let wall = origin + sec(tick);
+            let mut snap = FrameGenSnapshot { launch: Some(launch), report: sample, ..Default::default() };
+            assert!(!epoch.observe_clock(now, wall));
+            let sample_for_qam = snap.take_qam_readout_at(launch, origin + sec(since), wall, now)
+                .filter(|&(stamp, report)| epoch.allows(stamp, report));
+            let current = life.read_qam(sample_for_qam, launch, now, wall);
+            let advanced = window.observe(current.map(|(stamp, report, _)| (stamp, report)));
+            assert!(epoch.confirm(current.map(|(stamp, _, until)| (stamp, until)), now));
+            let qam = current.map(|(_, mut report, _)| {
+                if !advanced && report.generated_count != Some(0) { report.generated_count = None; }
+                report
+            });
+            hud.observed = Some(Observed { launch, output_generation: hud.output_generation,
+                at: now, layer: sample, direct: None });
+            let (metrics, staged, _) = hud.readout_at(launch, now, wall);
+            let rates = |r: Option<LayerReport>| [r.and_then(|r| r.native_mfps), r.and_then(|r| r.output_mfps)];
+            assert_eq!(rates(qam), wanted, "QAM rates at {tick}");
+            assert_eq!(rates(staged), wanted, "HUD rates at {tick}");
+            assert_eq!(metrics.output_fps, wanted[1].map(|n| n as f32 / 1000.0));
+            assert_eq!(qam.and_then(|r| r.generated_count), count, "QAM counter at {tick}");
+            assert_eq!(metrics.generated, count, "HUD counter at {tick}");
+            assert_eq!(staged.and_then(|r| r.generated_count), count);
+            assert_eq!(observed_framegen(qam), count.is_some_and(|n| n > 0));
+        };
+        let measured = [Some(41_250), Some(78_500)];
+        macro_rules! read {
+            ($tick:expr, $sample:expr, $rates:expr, $counter:expr) => {
+                project(&mut life, &mut window, &mut epoch, &mut hud,
+                    since, $tick, $sample, $rates, $counter)
+            }
+        }
+        read!(1, packet(1, &active(r#""lsfg""#, 10)), measured, None);
+        read!(2, packet(2, &active(r#""lsfg""#, 11)), measured, Some(11));
+        // Same AppID, launch revision, multiplier, dimensions and FPS.
+        // Another backend's lifetime total cannot prove an increment.
+        read!(3, packet(3, &active(r#""odin""#, 100)), measured, None);
+        let odin = packet(4, &active(r#""odin""#, 101));
+        read!(4, odin, measured, Some(101));
+        // Same timestamp and total, but contradictory producer identity.
+        read!(4, packet(4, &active(r#""lsfg""#, 101)), measured, None);
+        read!(4, odin, measured, None);
+        read!(5, packet(5, &active(r#""odin""#, 102)), measured, None);
+        let old = packet(6, &active(r#""odin""#, 103));
+        read!(6, old, measured, Some(103));
+
+        read!(7, packet(7, r#""fg_active":false,"fg_backend":"odin","native_fps":62,"output_fps":124,"actual_gen_frames":999"#),
+            [Some(62_000), None], None);
+        read!(8, old, [None, None], None);
+        read!(9, packet(9, &active(r#""lsfg""#, 0)), measured, Some(0));
+        read!(10, packet(10, &active(r#""lsfg""#, 1)), measured, Some(1));
+        read!(11, packet(11, r#""fg_active":true,"fg_backend":"lsfg","multiplier":2,"native_fps":0,"output_fps":0,"actual_gen_frames":50"#),
+            [Some(0), Some(0)], None);
+        read!(12, packet(12, &active(r#""lsfg""#, 51)), measured, None);
+        let before_hide = packet(13, &active(r#""lsfg""#, 52));
+        read!(13, before_hide, measured, Some(52));
+
+        // Same launch, distinct shown visit, delayed worker payload.
+        hud.hide();
+        since = 14;
+        hud.select_scope(Some(launch), Some(3), StandaloneRead::ReportOnly, origin + sec(since), mono + sec(since));
+        life = ReportLifetime::default();
+        window = QamCounterWindow::default();
+        epoch = QamReportEpoch::default();
+        read!(15, before_hide, [None, None], None);
+        read!(16, packet(16, &active(r#""lsfg""#, 200)), measured, None);
+        let latest = packet(17, &active(r#""lsfg""#, 201));
+        read!(17, latest, measured, Some(201));
+        read!(22, latest, [None, None], None);
+        read!(23, packet(23, &active(r#""lsfg""#, 0)), measured, Some(0));
+    }
+
+    #[test]
+    fn m51w_explicit_unrecognized_backend_is_not_a_positive_counter_stream() {
+        use std::time::{Duration, Instant, UNIX_EPOCH};
+        let origin = UNIX_EPOCH + Duration::from_secs(100);
+        let now = Instant::now();
+        let key = (9, 2);
+        let mut window = QamCounterWindow::default();
+        let sec = Duration::from_secs;
+        let mut read = |tick: u64, backend: &str, count: u64, visible: Option<u64>| {
+            let raw = format!(r#"{{"app_id":"9","launch_revision":2,"fg_active":true,"multiplier":2,"native_fps":39,"output_fps":71,"actual_gen_frames":{count}{backend}}}"#);
+            let stamp = origin + sec(tick);
+            let report = parse_layer_report(raw.as_bytes(), key).unwrap()
+                .seal_sample(stamp, stamp, now + sec(tick)).unwrap();
+            assert_eq!((report.native_mfps, report.output_mfps), (Some(39_000), Some(71_000)));
+            let advancing = window.observe(Some((stamp, report)));
+            assert_eq!(report.generated_count.filter(|&n| n == 0 || advancing), visible);
+        };
+        // Established legacy support remains, without bridging to a typed backend.
+        read(1, "", 20, None);
+        read(2, "", 21, Some(21));
+        read(3, r#","fg_backend":"lsfg""#, 22, None);
+        read(4, r#","fg_backend":"lsfg""#, 23, Some(23));
+        read(5, r#","fg_backend":"unknown""#, 24, None);
+        read(6, r#","fg_backend":"unknown""#, 25, None);
+        read(7, r#","fg_backend":false"#, 0, Some(0));
+        read(8, r#","fg_backend":"odin""#, 26, None);
+        read(9, r#","fg_backend":"odin""#, 27, Some(27));
+    }
 
     #[test]
     fn w52_m25j_qam_counter_conflict_cannot_seed_a_new_increment() {

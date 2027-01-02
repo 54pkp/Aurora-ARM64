@@ -1083,6 +1083,18 @@ pub(crate) struct GpuGeneration {
     devfreq: (u64, u64),
 }
 
+#[cfg(any(test, target_os = "linux"))]
+impl GpuGeneration {
+    // A coherent kernel sample without a D-Bus identity is an unavailable
+    // observation, not proof that a leased provider was replaced. Keep the
+    // lease dormant for this same physical endpoint; only an exact returning
+    // bus/unique-name AND fresh pair can unlock its existing guards.
+    fn awaits_provider(&self, observed: &Self) -> bool {
+        self.bus.is_some() && observed.bus.is_none()
+            && self.device == observed.device && self.devfreq == observed.devfreq
+    }
+}
+
 /// Kernel Hz, provider target MHz and write admission are different facts.
 /// Available OPPs do NOT prove the managed service permits those values.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3027,6 +3039,11 @@ impl AppliedTuning {
         execute: &mut impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> TuningIo) -> bool {
         let Some(mut lease) = self.gpu.take() else { self.gpu_state = GpuPolicyState::Released; self.gpu_lease_generation = None; return true };
         let Some(capability) = self.gpu_capability.clone() else { self.gpu = Some(lease); self.gpu_state = GpuPolicyState::Unknown; return false };
+        if self.gpu_lease_generation.as_ref().is_some_and(|g| g.awaits_provider(&capability.generation)) {
+            self.gpu = Some(lease);
+            self.gpu_state = if lease.pending.is_some() { GpuPolicyState::Pending } else { GpuPolicyState::AuthorizationUnknown };
+            return false;
+        }
         if self.gpu_lease_generation.as_ref() != Some(&capability.generation) {
             // Never restore an old device/daemon onto a new generation.
             self.gpu_lease_generation = None;
@@ -3129,6 +3146,14 @@ impl AppliedTuning {
             return false;
         }
         let Some(capability) = self.gpu_capability.clone() else { self.gpu_state = if self.gpu.as_ref().is_some_and(|lease| lease.pending.is_some()) { GpuPolicyState::Pending } else { GpuPolicyState::Unknown }; return false };
+        if self.gpu.as_ref().is_some_and(|_| self.gpu_lease_generation.as_ref()
+            .is_some_and(|g| g.awaits_provider(&capability.generation)))
+            || self.gpu_unowned_match.as_ref().is_some_and(|(g, _)| g.awaits_provider(&capability.generation)) {
+            self.gpu_state = if self.gpu.as_ref().is_some_and(|lease| lease.pending.is_some()) {
+                GpuPolicyState::Pending
+            } else { GpuPolicyState::AuthorizationUnknown };
+            return false;
+        }
         if self.gpu.is_some() && self.gpu_lease_generation.as_ref() != Some(&capability.generation) {
             self.gpu = None;
             self.gpu_lease_generation = None;
@@ -5039,6 +5064,184 @@ mod tests {
         assert_eq!(applied.gpu_state, GpuPolicyState::DeviceChanged);
         assert_eq!(bus.writes[old_writes..], [("CpuScheduler".to_owned(), "none".to_owned())]);
         assert!(applied.gpu.is_none());
+    }
+
+
+    // read_managed_gpu can return same-device kernel telemetry with no
+    // provider identity. The fake captures requests, never executes a bus.
+    fn m51w_offline_capability(cap: &GpuCapability) -> GpuCapability {
+        let mut offline = cap.clone();
+        offline.generation.bus = None;
+        offline.control = None;
+        offline
+    }
+
+    #[test]
+    fn m51w_auto_release_during_provider_gap_restores_only_exact_returning_pair() {
+        let (mut tuning, mut bus, owner) = gpu_restore_fixture();
+        let cap = tuning.gpu_capability.clone().unwrap();
+        assert!(bus.reconcile(&mut tuning, owner, Some(900)));
+        assert_eq!((bus.bus.manual, bus.bus.clock), (true, 900));
+        let gets = bus.bus.clock_gets;
+        let writes = bus.bus.writes.len();
+        tuning.gpu_capability = Some(m51w_offline_capability(&cap));
+        for _ in 0..2 {
+            assert!(!bus.reconcile(&mut tuning, owner, None));
+            assert_eq!(tuning.gpu_state, GpuPolicyState::AuthorizationUnknown);
+            assert_eq!(tuning.gpu.unwrap().original.target, 1100);
+            assert_eq!(tuning.gpu_lease_generation.as_ref(), Some(&cap.generation));
+        }
+        assert_eq!((bus.bus.clock_gets, bus.bus.writes.len()), (gets, writes));
+        tuning.gpu_capability = Some(cap);
+        // Positive setter ACK is not effect: our existing delayed bus returns
+        // an ambiguous result, then old pair readings, then an exact target.
+        assert!(!bus.reconcile(&mut tuning, owner, None));
+        assert_eq!(tuning.gpu_state, GpuPolicyState::Pending);
+        assert_eq!(bus.auto_attempts, 1);
+        assert_eq!((bus.bus.manual, bus.bus.clock), (true, 1100));
+        bus.advance_to(30);
+        assert!(!bus.reconcile(&mut tuning, owner, None));
+        assert_eq!(bus.auto_attempts, 1);
+        bus.advance_to(45);
+        assert!(bus.reconcile(&mut tuning, owner, None));
+        assert_eq!(tuning.gpu_state, GpuPolicyState::Released);
+        assert_eq!(bus.auto_attempts, 1);
+        assert_eq!((bus.bus.manual, bus.bus.clock), (false, 1100));
+    }
+
+    #[test]
+    fn m51w_pending_restore_survives_provider_gap_but_old_values_do_not_confirm() {
+        let (mut tuning, mut bus, owner) = gpu_restore_fixture();
+        let cap = tuning.gpu_capability.clone().unwrap();
+        assert!(!bus.reconcile(&mut tuning, owner, Some(734)));
+        assert!(tuning.gpu_failure_restore);
+        assert_eq!(bus.auto_attempts, 1);
+        tuning.gpu_capability = Some(m51w_offline_capability(&cap));
+        let n = bus.bus.writes.len();
+        for target in [Some(900), None] {
+            assert!(!bus.reconcile(&mut tuning, owner, target));
+            assert_eq!(tuning.gpu_state, GpuPolicyState::Pending);
+            assert!(tuning.gpu_failure_restore);
+            assert!(tuning.gpu.unwrap().pending.is_some());
+        }
+        assert_eq!(bus.bus.writes.len(), n);
+        tuning.gpu_capability = Some(cap);
+        bus.advance_to(30);
+        assert!(!bus.reconcile(&mut tuning, owner, None));
+        assert_eq!(bus.auto_attempts, 1);
+        bus.advance_to(45);
+        assert!(bus.reconcile(&mut tuning, owner, None));
+        assert_eq!((bus.bus.manual, bus.bus.clock, bus.auto_attempts), (false, 1100, 1));
+    }
+
+    #[test]
+    fn m51w_active_and_unowned_pairs_survive_gap_without_reacquiring_foreign_state() {
+        for owned in [true, false] {
+            let cap = GpuCapability::fixture(&[160, 734, 900, 1100], 1, true);
+            let mut tuning = AppliedTuning { gpu_capability: Some(cap.clone()), ..Default::default() };
+            let mut bus = FakeTuningBus { manual: !owned, clock: if owned { 1100 } else { 734 }, ..Default::default() };
+            assert!(tuning.reconcile_gpu(Some(734), None, &mut |r| bus.execute(r)));
+            assert_eq!(tuning.gpu.is_some(), owned);
+            tuning.gpu_capability = Some(m51w_offline_capability(&cap));
+            let (n, gets) = (bus.writes.len(), bus.clock_gets);
+            assert!(!tuning.reconcile_gpu(Some(734), None, &mut |r| bus.execute(r)));
+            assert_eq!(tuning.gpu_state, GpuPolicyState::AuthorizationUnknown);
+            assert_eq!(tuning.gpu.is_some(), owned);
+            assert_eq!(tuning.gpu_unowned_match.is_some(), !owned);
+            assert_eq!((bus.writes.len(), bus.clock_gets), (n, gets));
+            tuning.gpu_capability = Some(cap);
+            bus.manual = false; // another actor changed the previously held pair
+            assert!(!tuning.reconcile_gpu(Some(734), None, &mut |r| bus.execute(r)));
+            assert_eq!(tuning.gpu_state, GpuPolicyState::ExternalChange);
+            assert_eq!(bus.writes.len(), n);
+        }
+    }
+
+    #[test]
+    fn m51w_new_bus_or_device_cannot_inherit_a_dormant_lease() {
+        for kind in 0..3 {
+            let cap = GpuCapability::fixture(&[1, 734, u16::MAX], 1, true);
+            let mut tuning = AppliedTuning { gpu_capability: Some(cap.clone()), ..Default::default() };
+            let mut bus = FakeTuningBus { clock: 1, ..Default::default() };
+            assert!(tuning.reconcile_gpu(Some(u16::MAX), None, &mut |r| bus.execute(r)));
+            let n = bus.writes.len();
+            tuning.gpu_capability = Some(m51w_offline_capability(&cap));
+            assert!(!tuning.reconcile_gpu(Some(u16::MAX), None, &mut |r| bus.execute(r)));
+            assert!(tuning.gpu.is_some());
+            let mut changed = cap;
+            match kind {
+                0 => changed.generation.bus.as_mut().unwrap().0 = "different-bus".to_owned(),
+                1 => changed.generation.bus.as_mut().unwrap().1 = ":1.8".to_owned(),
+                _ => { changed.generation.devfreq.1 += 1; changed = m51w_offline_capability(&changed); }
+            }
+            tuning.gpu_capability = Some(changed);
+            assert!(!tuning.reconcile_gpu(None, None, &mut |r| bus.execute(r)));
+            assert_eq!(tuning.gpu_state, GpuPolicyState::DeviceChanged);
+            assert!(tuning.gpu.is_none());
+            assert_eq!(bus.writes.len(), n);
+        }
+        assert!(parse_clock("u 65536").is_none());
+        assert_eq!(parse_clock("u 65535"), Some(("u", u16::MAX)));
+        assert!(!GpuCapability::fixture(&[1, u16::MAX], 1, true).permits(0));
+    }
+
+    #[test]
+    fn m51w_acknowledged_mode_restore_not_effect_until_bound_pair_changes() {
+        let cap = GpuCapability::fixture(&[1, 734, u16::MAX], 1, true);
+        let mut tuning = AppliedTuning { gpu_capability: Some(cap.clone()), ..Default::default() };
+        let mut bus = FakeTuningBus { clock: 1, ..Default::default() };
+        assert!(tuning.reconcile_gpu(Some(u16::MAX), None, &mut |r| bus.execute(r)));
+        let mut auto_attempts = 0;
+        let mut reconcile = |t: &mut AppliedTuning, bus: &mut FakeTuningBus| t.reconcile_gpu(None, None, &mut |r| {
+            if let Ok(cmd) = &r
+                && cmd.args[2] == "set-property" && cmd.args[6] == "GpuPerformanceLevel"
+                && cmd.args.last().is_some_and(|v| v == "auto") {
+                auto_attempts += 1;
+                return TuningIo::Reply(String::new()); // accepted only; still manual
+            }
+            bus.execute(r)
+        });
+        assert!(!reconcile(&mut tuning, &mut bus));
+        assert_eq!(tuning.gpu_state, GpuPolicyState::Pending);
+        assert_eq!((bus.manual, bus.clock), (true, 1));
+        tuning.gpu_capability = Some(m51w_offline_capability(&cap));
+        assert!(!reconcile(&mut tuning, &mut bus));
+        tuning.gpu_capability = Some(cap);
+        assert!(!reconcile(&mut tuning, &mut bus));
+        assert_eq!(tuning.gpu_state, GpuPolicyState::Pending);
+        bus.manual = false;
+        assert!(reconcile(&mut tuning, &mut bus));
+        assert_eq!(tuning.gpu_state, GpuPolicyState::Released);
+        assert_eq!(auto_attempts, 1);
+    }
+
+
+    #[test]
+    fn m51w_reconnect_with_narrowed_or_readonly_contract_never_restores_unproved_target() {
+        let cap = GpuCapability::fixture(&[1, 734, u16::MAX], 1, true);
+        let mut tuning = AppliedTuning { gpu_capability: Some(cap.clone()), ..Default::default() };
+        let mut bus = FakeTuningBus { clock: 1, ..Default::default() };
+        assert!(tuning.reconcile_gpu(Some(u16::MAX), None, &mut |r| bus.execute(r)));
+        let n = bus.writes.len();
+        tuning.gpu_capability = Some(m51w_offline_capability(&cap));
+        assert!(!tuning.reconcile_gpu(None, None, &mut |r| bus.execute(r)));
+        for (steps, writable, expected) in [
+            (&[734, u16::MAX][..], true, GpuPolicyState::NotLegal),
+            (&[1, 734, u16::MAX][..], false, GpuPolicyState::AuthorizationUnknown),
+        ] {
+            tuning.gpu_capability = Some(GpuCapability::fixture(steps, 1, writable));
+            assert!(!tuning.reconcile_gpu(None, None, &mut |r| bus.execute(r)));
+            assert_eq!(tuning.gpu_state, expected);
+            assert_eq!(tuning.gpu.unwrap().original.target, 1);
+            assert_eq!(bus.writes.len(), n);
+        }
+        tuning.gpu_capability = Some(cap);
+        assert!(tuning.reconcile_gpu(None, None, &mut |r| bus.execute(r)));
+        assert_eq!((bus.manual, bus.clock), (false, 1));
+        assert_eq!(&bus.writes[n..], [
+            ("ManualGpuClock".to_owned(), "1".to_owned()),
+            ("GpuPerformanceLevel".to_owned(), "auto".to_owned()),
+        ]);
     }
 
     #[test]

@@ -520,6 +520,79 @@ mod tests {
     }
 
     #[test]
+    fn m51w_qam_alternating_drawer_retains_confirmed_plan_not_late_output_history() {
+        use crate::bigpicture::color_pass::{
+            ColorPassPlan, ColorPreset, DisplayColorEngine, evaluate_color_pipeline_for_scanout,
+        };
+
+        // Same unchanged synthetic preference/game preset throughout the
+        // Guide/QAM round-trip. The historical disclosure is not the engine.
+        let mut root = DisplayColorEngine::default();
+        root.settings.apply_preset(ColorPreset::Custom);
+        root.settings.set_vibrancy(1.35);
+        root.settings.set_temperature_k(5400);
+        let confirmed = root.settings;
+        let effective = root.to_pass_params(true, 0.42).with_confirmed_night_target(4900);
+        let software = evaluate_color_pipeline_for_scanout(&effective, false, false, false);
+        let hardware = evaluate_color_pipeline_for_scanout(&effective, false, true, false);
+        assert!(matches!(software, ColorPassPlan::Tier2ViewportOverlay { .. }));
+        assert!(matches!(hardware, ColorPassPlan::Tier1DrmCtm { .. }));
+        let assert_unchanged = |engine: &DisplayColorEngine| {
+            let params = engine.to_pass_params(true, 0.42).with_confirmed_night_target(4900);
+            assert_eq!(params, effective);
+            assert_eq!(evaluate_color_pipeline_for_scanout(&params, false, false, false), software);
+            assert_eq!(evaluate_color_pipeline_for_scanout(&params, false, true, false), hardware);
+            assert_eq!(evaluate_color_pipeline_for_scanout(&params, true, true, false), ColorPassPlan::BypassedForHdr);
+            assert_eq!(evaluate_color_pipeline_for_scanout(&params, false, false, true), ColorPassPlan::BypassedForDirectScanout);
+            assert_eq!(engine.settings, confirmed);
+        };
+
+        let mut qam = Panel::default();
+        let first = egui::Id::unique(("same game", "qam", 1));
+        let returned = egui::Id::unique(("same game", "qam", 2));
+        let dsi = EditOutput::Sdr { wake: 12, identity: (10, 21) };
+        let hdmi = EditOutput::Sdr { wake: 12, identity: (11, 22) };
+        let dsi_again = EditOutput::Sdr { wake: 12, identity: (12, 23) };
+        // QAM -> close -> Guide -> focus return -> QAM while DSI is current.
+        qam.prepare_view(false, 12);
+        assert_eq!(qam.historical_preference(first, Some(dsi), Some(confirmed)), None);
+        assert_eq!(qam.historical_preference(first, Some(dsi), None), Some(confirmed));
+        assert_unchanged(&root);
+        qam.clear_check();
+        qam.invalidate_at(12);
+        assert_unchanged(&root);
+        qam.prepare_view(false, 12);
+        assert_eq!(qam.historical_preference(returned, Some(dsi), None), None);
+        assert_eq!(qam.historical_preference(returned, Some(dsi), Some(confirmed)), None);
+        assert_unchanged(&root);
+
+        // While QAM reads, the active output changes, but wake and SDR
+        // eligibility alone do not change. A late old read is deliberately
+        // different from the preference; use the production two-sample gate.
+        let mut late = confirmed;
+        late.set_temperature_k(8200);
+        late.set_vibrancy(0.65);
+        assert_ne!(late, confirmed);
+        let retired = matching_edit_output(Some(dsi), Some(hdmi));
+        assert_eq!(retired, None);
+        assert_eq!(qam.historical_preference(returned, retired, Some(late)), None);
+        assert!(!current_readback(Some(dsi), || Some(hdmi)));
+        assert_eq!(qam.historical_preference(returned, Some(hdmi), None), None);
+        assert_unchanged(&root);
+        assert_eq!(qam.historical_preference(returned, Some(hdmi), Some(confirmed)), None);
+
+        // A real return to DSI carries a new output observation generation,
+        // not either old DSI/HDMI historical receipt.
+        let retired = matching_edit_output(Some(hdmi), Some(dsi_again));
+        assert_eq!(qam.historical_preference(returned, retired, Some(late)), None);
+        assert_eq!(qam.historical_preference(returned, Some(dsi_again), None), None);
+        assert!(current_readback(Some(dsi_again), || Some(dsi_again)));
+        assert_eq!(qam.historical_preference(returned, Some(dsi_again), Some(confirmed)), None);
+        assert_eq!(qam.historical_preference(returned, Some(dsi_again), None), Some(confirmed));
+        assert_unchanged(&root);
+    }
+
+    #[test]
     fn dsi_request_requires_both_exact_values() {
         for gate in [None, Some("0"), Some("true"), Some("01")] {
             assert!(!color::dsi_hdr_configured(gate, Some("650")));

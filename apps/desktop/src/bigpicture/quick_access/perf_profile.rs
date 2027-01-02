@@ -15488,6 +15488,101 @@ mod tests {
 
 
     #[test]
+    fn m51w_qam_profile_handoff_preserves_scope_memory_and_retires_refresh() {
+        use FpsLimit::*;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("profiles.json");
+        let (a,b)=(Some(42),Some(202));
+        let mut base=ProfileStore::default();
+        let limits=finite_fps_limits();
+        base.update_active(None, |p| p.fps_limit=Fps90);
+        base.update_active(None, |p| p.fps_limit=Off);
+        assert!(base.set_per_game_enabled(42,true));
+        assert!(base.set_per_game_enabled(202,true));
+        base.update_active(a, |p| { p.fps_limit=Fps40; p.refresh_target=RefreshTarget::Hz60; });
+        base.update_active(a, |p| p.fps_limit=Off);
+        base.update_active(b, |p| p.fps_limit=Fps24);
+        base.update_active(b, |p| p.fps_limit=Off);
+        assert_eq!(save_to_path_verified(&path,&base).unwrap(),base);
+        let mut panel=m47k_open(&path);
+        let scope=|p:&Panel, app| FpsSelection::new(p.store.active_profile(app).fps_limit,p.store.remembered_fps(app),&limits).unwrap();
+        let old=LiveProfileContext::new(7,17,a,1);
+        panel.observe_live_context(old);
+        assert_eq!(scope(&panel,a).resume,Fps40);
+        let cap=scope(&panel,a).edit(None,Some(false),&limits).unwrap();
+        panel.store.update_active(a, |p| p.fps_limit=cap);
+        let intent=panel.persistence.capture_save(&panel.store,a,1);
+        assert_eq!(panel.saver.enqueue_profile(path.clone(),intent,None,false).unwrap(),1);
+        panel.persistence.record_selection(1,&panel.store,false);
+        panel.saver.flush();
+        assert!(panel.saver.committed(1));
+
+        let handoff=|p:&mut Panel, next:LiveProfileContext| {
+            let (tx,rx)=oneshot::channel();
+            let seq=p.refresh_write_seq.load(Ordering::SeqCst);
+            p.refresh_apply_pending=Some(rx);
+            p.observe_live_context(next);
+            assert_ne!(p.refresh_write_seq.load(Ordering::SeqCst),seq);
+            assert!(tx.send(Err(PanelRefreshError::ApplyFailed("retired scope"))).is_err());
+            assert!(p.refresh_apply_pending.is_none());
+            assert!(p.refresh_error.is_none());
+            assert!(p.observe_app(next.running));
+        };
+        let next=LiveProfileContext { running:b,revision:2,..old };
+        handoff(&mut panel,next);
+        assert_eq!(scope(&panel,b),FpsSelection {selected:Off,resume:Fps24});
+        let cap=scope(&panel,b).edit(None,Some(false),&limits).unwrap();
+        panel.store.update_active(b, |p| p.fps_limit=cap);
+        let intent=panel.persistence.capture_save(&panel.store,b,2);
+        panel.persistence.record_selection(2,&panel.store,false);
+        panel.poll_save_receipts();
+        assert_eq!(scope(&panel,b).selected,Fps24,"A receipt must not replace unsaved B");
+        assert_eq!(panel.persistence.status(&panel.store,b),ProfilePersistenceStatus::Pending);
+        assert_eq!(scope(&panel,None),FpsSelection{selected:Off,resume:Fps90});
+        assert_eq!(panel.store.global.refresh_target,RefreshTarget::Auto);
+        assert_eq!(panel.saver.enqueue_profile(path.clone(),intent,None,false).unwrap(),2);
+        panel.saver.flush();
+        panel.poll_save_receipts();
+        assert_eq!(panel.store,open_for_edit(&path).unwrap().0);
+        let home=LiveProfileContext{running:None,revision:3,..next};
+        handoff(&mut panel,home);
+        assert_eq!(scope(&panel,None).resume,Fps90);
+        let reentry=LiveProfileContext{revision:4,..old};
+        handoff(&mut panel,reentry);
+        assert_eq!(scope(&panel,a).selected,Fps40);
+        assert!(running_game_has_refresh_override(&panel.store,a));
+        let transition=|p:&mut Panel, enable:bool, running| {
+            let before_scope=p.store.active_scope(a);
+            let before_target=p.store.active_profile(a).refresh_target;
+            let edit=ScopeEdit::PerGame(enable);
+            let changed=edit_scope(&mut p.store,a,running,edit).0;
+            let plan=if changed { plan_scope_refresh_sync_for_running(before_scope,before_target,
+                p.store.active_scope(a),p.store.active_profile(a).refresh_target,running,
+                running_game_has_refresh_override(&p.store,running),edit) } else { None };
+            (changed,plan)
+        };
+        assert_eq!(transition(&mut panel,false,a),(true,Some(PanelRefreshSyncPlan{
+            scope:PanelRefreshScope::PerGame(42),request:PanelRefreshRequest::Auto,apply_hardware:true})));
+        assert_eq!(scope(&panel,a).resume,Fps90);
+        assert_eq!(transition(&mut panel,false,a),(false,None));
+        assert_eq!(transition(&mut panel,true,b),(true,Some(PanelRefreshSyncPlan{
+            scope:PanelRefreshScope::PerGame(42),request:PanelRefreshRequest::Explicit(OdinRefreshRate::Hz60),apply_hardware:false})));
+        assert_eq!(transition(&mut panel,true,a),(false,None));
+        assert_eq!(scope(&panel,a).selected,Fps40);
+        assert_eq!(scope(&panel,b).selected,Fps24);
+        assert_eq!(scope(&panel,None),FpsSelection{selected:Off,resume:Fps90});
+        assert_eq!(panel.store.global.refresh_target,RefreshTarget::Auto);
+        let off=scope(&panel,a).edit(None,Some(true),&limits).unwrap();
+        panel.store.update_active(a, |p| p.fps_limit=off);
+        assert_eq!(scope(&panel,a).edit(None,Some(false),&limits),Some(Fps40));
+        panel.persist_to(path.clone(),None,true,false);
+        assert!(panel.saver.committed(3));
+        assert_eq!(panel.store,open_for_edit(&path).unwrap().0);
+    }
+
+
+
+    #[test]
     fn w53_m47k_real_worker_keeps_new_global_and_restores_editor_without_rewriting_it() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("profiles.json");

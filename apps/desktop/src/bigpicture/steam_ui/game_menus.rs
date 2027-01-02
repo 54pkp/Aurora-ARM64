@@ -4185,8 +4185,66 @@ struct PropertiesDropdownSession {
     language_review: Option<game_language::PreferenceReview>,
 }
 
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PropertiesLanguageFocus {
+    domain: Id,
+    picker: Id,
+    row: usize,
+    token: &'static str,
+    frame: u64,
+}
+
+fn property_language_focus_token(code: &str, state: game_language::ChoiceReadback) -> Option<&'static str> {
+    if !property_language_change_allowed(code, state) { return None; }
+    if code.is_empty() { return Some(""); }
+    client::game_language::PLATFORM.iter().copied().find(|key| *key == code)
+}
+
+// The saved selection remains the actual checked value. A reflow can only
+// transport the previously painted focus token within this exact live opener.
+fn rebind_property_language_focus(input: &mut PropertiesDropdownInput, focus: &Focus,
+    domain: Id, picker: Id, frame: u64, codes: &[String],
+    states: &[(game_language::ChoiceReadback, Option<Id>)])
+{
+    let Some(old) = input.language_focus.filter(|old| old.domain == domain
+        && frame.checked_sub(old.frame).is_some_and(|n| n <= 1))
+    else {
+        input.language_focus = None;
+        input.language_focus_return = None;
+        return;
+    };
+    if old.picker == picker { return; }
+    input.language_focus_return = None;
+    if focus.current != Some(old.picker.with(old.row)) { return; }
+    let mut matches = codes.iter().zip(states).enumerate()
+        .filter(|(_, (code, (state, _)))| property_language_focus_token(code, *state) == Some(old.token))
+        .map(|(index, _)| index);
+    if let Some(index) = matches.next() && matches.next().is_none() {
+        input.language_focus_return = Some((picker, index));
+    }
+}
+
+fn remember_property_language_focus(input: &mut PropertiesDropdownInput, focus: &Focus,
+    ui: &Ui, domain: Id, picker: Id, frame: u64, codes: &[String],
+    states: &[(game_language::ChoiceReadback, Option<Id>)], outcome: SpDropdownOutcome)
+{
+    if ui.ctx().will_discard() || ui.ctx().current_pass_index() != 0 { return; }
+    input.language_focus = if outcome == SpDropdownOutcome::Open
+        && ui.is_enabled() && ui.is_visible()
+        && focus.focused().is_some_and(|(rect, place)| rect.is_positive() && place == Place::Page)
+    {
+        codes.iter().zip(states).enumerate().find(|(i, _)| focus.current == Some(picker.with(*i)))
+            .and_then(|(row, (code, (state, _)))| property_language_focus_token(code,*state)
+                .map(|token| PropertiesLanguageFocus { domain, picker, row, token, frame }))
+    } else { None };
+    if input.language_focus.is_none() { input.language_focus_return = None; }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct PropertiesDropdownInput {
+    language_focus: Option<PropertiesLanguageFocus>,
+    language_focus_return: Option<(Id, usize)>,
     shown: Option<PropertiesInputShown>,
     primary_press_armed: bool,
     primary_release_frame: Option<u64>,
@@ -4689,7 +4747,10 @@ fn show_properties_adaptive_picker_impl(
         .filter(|(owner, i)| *owner == id && *i < cancel).map(|(_, i)| i);
     if return_focus.is_none() { input.resolution_return_focus = None; }
     // Focus is independent of the actual checked value passed to the painter.
-    let fallback = row_id(return_focus.or(selected.filter(|&i| i < cancel)).unwrap_or(0));
+    let language_return = input.language_focus_return
+        .filter(|(owner, i)| *owner == id && *i < cancel).map(|(_, i)| i);
+    if language_return.is_none() { input.language_focus_return = None; }
+    let fallback = row_id(return_focus.or(language_return).or(selected.filter(|&i| i < cancel)).unwrap_or(0));
     // A vertical option stack has no horizontal neighbor. Generic focus
     // geometry may fall back to another row; keep the real source at the
     // boundary rather than allowing a lateral move or A to select it.
@@ -4703,7 +4764,11 @@ fn show_properties_adaptive_picker_impl(
     let prior = (0..=cancel).find(|&i| focus.current == Some(row_id(i)));
     let returning = return_focus.is_some() && !input.resolution_return_painted;
     let ready = ready && !reset && !input.compat_wait_enter_up && prior.is_some() && !returning;
-    if ready { input.resolution_return_focus = None; input.resolution_return_painted = false; }
+    if ready {
+        input.resolution_return_focus = None;
+        input.resolution_return_painted = false;
+        input.language_focus_return = None;
+    }
     if returning {
         // Root already handled this physical Escape as child Back. If it reaches
         // the shared picker it stamps the *parent* terminal and skips replay paint.
@@ -14019,10 +14084,29 @@ fn draw_properties_inner(
                 bp.focus.take_press();
                 bp.focus.retire_drawer_pointer_for_repaint();
             }
+            // A focus token is presentation only. The domain retires on
+            // another login/app/visit/viewport/opener, review or UI locale.
+            // Keep the exact live signature as the activation/commit fence.
+            let language_focus_domain = (dd_kind == PropertiesDropdownKind::Language
+                && language_confirmation.is_none()).then(|| Id::new((
+                    sheet.scope, sheet.preference_key, sheet.opened_frame, language_epoch,
+                    snap.language.as_str(), i18n::language().steam_name(),
+                )));
+            if let Some(domain) = language_focus_domain {
+                rebind_property_language_focus(&mut sheet.input,&bp.focus,domain,picker_id,frame,
+                    &language_codes,&language_options);
+            } else {
+                sheet.input.language_focus = None;
+                sheet.input.language_focus_return = None;
+            }
             let result = show_properties_adaptive_picker(
                 ui, &mut bp.focus, orig_view, picker_id,
                 menu, &options, (selected < options.len()).then_some(selected), s, dd_title, &mut sheet.input,
             );
+            if let Some(domain) = language_focus_domain {
+                remember_property_language_focus(&mut sheet.input,&bp.focus,ui,domain,picker_id,frame,
+                    &language_codes,&language_options,result);
+            }
             if sheet.resolution_return_pending && resolution_more_item == Some(true) {
                 returned_more_visible = painted_picker_return_row(ui.ctx(), &bp.focus, picker_id.with(choices.len())).is_some();
             }
@@ -24795,6 +24879,106 @@ mod tests {
         }
     }
 
+
+    fn check_host_cursor(scale:f32,text_pct:u8,require_cursor:bool) {
+     use egui::{pos2,vec2,Context,RawInput,Event,Modifiers,PointerButton};
+     use crate::test_textures::FrameTextures;
+     use super::super::gap5_geometry::Menu;
+     use game_language::ChoiceReadback::{Keep,Available,Unavailable};
+     {
+      let c=Context::default();ui::install_fonts(&c);let screen=Rect::from_min_size(pos2(0.,0.),vec2(640.,560.));
+      c.data_mut(|d|d.insert_temp(Id::unique(super::super::settings_paint::NATIVE_TEXT_SCALE_KEY),text_pct));
+      let mut textures=FrameTextures::default();let mut focus=Focus::default();let mut input=PropertiesDropdownInput::default();
+      let before=["","english","spanish","latam","german"].map(str::to_owned).to_vec();
+      let after=["","english","latam","german","spanish"].map(str::to_owned).to_vec();
+      let opts=|codes:&[String],changed|codes.iter().map(|s|(if s.is_empty(){Keep}else if changed&&s=="german"{Unavailable}else{Available},None::<Id>)).collect::<Vec<_>>();
+      let mut draw=|codes:&[String],changed,app:u32,dir,press,events:Vec<Event>|{
+       let options=opts(codes,changed);let labels=property_language_distinct_labels(codes,|s|if s=="spanish"||s=="latam"{"Identical localized long Spanish name for language options".to_string()}else{s.to_string()});
+       assert_ne!(labels[codes.iter().position(|s|s=="spanish").unwrap()], labels[codes.iter().position(|s|s=="latam").unwrap()]);
+       let selected=codes.iter().position(|s|s=="english").unwrap();
+       // This is the exact changing codes/options identity tuple of the host's
+       // language_signature; fixed synthetic surrounding receipt fields.
+       let id=Id::new(("properties-language-offer",app, &codes, &options));
+       let labels=labels.iter().map(String::as_str).collect::<Vec<_>>();
+       let mut outcome=SpDropdownOutcome::Open;
+       let target=codes.iter().position(|s|s=="spanish").unwrap();
+       let mut o=c.run_ui(RawInput{screen_rect:Some(screen),focused:true,events,..Default::default()},|ui|{
+        focus.begin(ui,dir,press);
+        let frame=ui.ctx().cumulative_frame_nr();
+        let domain=Id::new(("m51u-live-domain",app));
+        rebind_property_language_focus(&mut input,&focus,domain,id,frame,codes,&options);
+        outcome=show_properties_adaptive_picker(ui,&mut focus,screen,id,Menu::Language,&labels,Some(selected),scale,"Language",&mut input);
+        remember_property_language_focus(&mut input,&focus,ui,domain,id,frame,codes,&options,outcome);
+       });
+       let focused_row=focus.focused().map(|x|x.0);
+       textures.with_frame(&mut o,|_,output|{
+          if outcome==SpDropdownOutcome::Open && focus.current==Some(id.with(target))
+              && focused_row.is_some_and(|r|screen.contains_rect(r)) {
+              assert!(output.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(t)
+                  if t.galley.job.text==labels[target] && !t.galley.elided && shape.clip_rect.is_positive())),
+                  "exact native long bilingual-token label must be painted without ellipsis");
+          }
+       });
+       (outcome,id,focus.current,focused_row)
+      };
+      assert_eq!(draw(&before,false,42,None,false,vec![]).0,SpDropdownOutcome::Open);
+      assert_eq!(draw(&before,false,42,None,false,vec![]).0,SpDropdownOutcome::Open);
+      let (outcome,id,focused,_)=draw(&before,false,42,Some(Dir::Down),false,vec![]);
+      assert_eq!((outcome,focused),(SpDropdownOutcome::Open,Some(id.with(2usize))));
+      let (_,_,_,rect)=draw(&before,false,42,None,false,vec![]);
+      let tap=rect.unwrap().center();
+      let edge=|down|vec![Event::PointerMoved(tap),Event::PointerButton{pos:tap,button:PointerButton::Primary,pressed:down,modifiers:Modifiers::NONE}];
+      assert_eq!(draw(&before,false,42,None,false,edge(true)).0,SpDropdownOutcome::Open);
+      let (outcome,new,focused,_)=draw(&after,true,42,None,true,edge(false));
+      assert_eq!(outcome,SpDropdownOutcome::Open,"stale touch/A must not select new row");
+      assert_ne!(id,new);
+      if require_cursor { assert_eq!(focused,Some(new.with(4usize)),"focused stable token spanish must survive same-app reorder, not jump to saved English"); }
+      assert_eq!(draw(&after,true,42,None,false,vec![]).0,SpDropdownOutcome::Open);
+      let (outcome,_,settled,_)=draw(&after,true,42,None,false,vec![]);
+      assert_eq!(outcome,SpDropdownOutcome::Open);
+      if require_cursor {
+        assert_eq!(settled,Some(new.with(4usize)));
+        assert_eq!(draw(&after,true,42,None,true,vec![]).0,SpDropdownOutcome::Selected(4));
+        let choices=opts(&after,true);
+        assert_eq!(property_language_writable_choice(&after,&choices,4,1),Some(("spanish",Available)));
+      }
+      let (outcome,other_app,_,_)=draw(&after,true,43,None,true,vec![]);
+      assert_ne!(other_app,new);
+      assert_eq!(outcome,SpDropdownOutcome::Open,"old A may not select on new application");
+      assert_eq!(draw(&after,true,43,None,false,vec![]).0,SpDropdownOutcome::Open);
+      let escaped=Event::Key{key:egui::Key::Escape,physical_key:None,pressed:true,repeat:false,modifiers:Modifiers::NONE};
+      assert_eq!(draw(&after,true,43,None,false,vec![escaped]).0,SpDropdownOutcome::Cancelled,"native B/Escape cancellation; full parent return remains unrun");
+     }
+    }
+    #[test] fn m51u_cursor_100(){check_host_cursor(1.,100,true);}
+    #[test] fn m51u_cursor_125(){check_host_cursor(1.25,125,true);}
+    #[test] fn m51u_cursor_150(){check_host_cursor(1.5,150,true);}
+    #[test] fn m51u_retire_old_edge_and_cancel(){for (scale,pct) in [(1.,100),(1.25,125),(1.5,150)] {check_host_cursor(scale,pct,false);}}
+
+    #[test]
+    fn m51u_focus_witness_disallows_unavailable_duplicate_gap_foreign_domain_and_wrong_focus(){
+     use game_language::ChoiceReadback::{Keep,Available,Unavailable};
+     let o=Id::unique("old picker");let n=Id::unique("new picker");let domain=Id::unique("old game/visit");
+     let mut focus=Focus::default();focus.current=Some(o.with(2usize));
+     let old=PropertiesLanguageFocus{domain,picker:o,row:2,token:"spanish",frame:9};
+     let run=|app,frame,codes:Vec<&str>,states:Vec<game_language::ChoiceReadback>,cursor:Option<Id>|{
+       let mut f=Focus::default();f.current=cursor;
+       let mut input=PropertiesDropdownInput{language_focus:Some(old),..Default::default()};
+       let codes=codes.into_iter().map(str::to_owned).collect::<Vec<_>>();
+       let states=states.into_iter().map(|s|(s,None)).collect::<Vec<_>>();
+       rebind_property_language_focus(&mut input,&f,app,n,frame,&codes,&states);
+       input.language_focus_return
+     };
+     for (d,frame,codes,states,cur) in [
+      (domain,10,vec!["","spanish","latam"],vec![Keep,Unavailable,Available],focus.current),
+      (domain,10,vec!["","latam"],vec![Keep,Available],focus.current),
+      (domain,10,vec!["","spanish","spanish"],vec![Keep,Available,Available],focus.current),
+      (domain,11,vec!["","spanish","latam"],vec![Keep,Available,Available],focus.current),
+      (Id::unique("new game/visit"),10,vec!["","spanish","latam"],vec![Keep,Available,Available],focus.current),
+      (domain,10,vec!["","spanish","latam"],vec![Keep,Available,Available],Some(o.with(1usize))),
+     ] {assert_eq!(run(d,frame,codes,states,cur),None);}
+     assert_eq!(run(domain,10,vec!["","spanish","latam"],vec![Keep,Available,Available],focus.current),Some((n,1)));
+    }
 
     #[test]
     fn w53_m34v_property_language_picker_bilingual_tokens_keep_selection_and_retire_locale_touch() {

@@ -431,8 +431,35 @@ pub(crate) fn draw_view_mode_button(
     let ink = if focused { SpPalette::GREYNEUTRAL_6 }
         else if high_contrast { SpPalette::HIGH_EMPHASIS }
         else { SpPalette::FIELD_LABEL };
-    let galley = paint::layout_line(&p, label, w::font_medium(SpTypography::FIELD_LABEL * s),
-        ink, (face.width() - 12.0 * s).max(1.0));
+    let font = w::font_medium(SpTypography::FIELD_LABEL * s);
+    let width = (face.width() - 12.0 * s).max(1.0);
+    let mut galley = paint::layout_line(&p, label, font.clone(), ink, width);
+    if galley.elided {
+        // A long translated mode name may fit on two lines even when the
+        // stock one-line face elides. Keep the exact hit face and nominal
+        // font size; only admit the complete, contained action label.
+        let mut wrapped = wrap_performance_field(&p, label, font.clone(), ink, width);
+        // The managed font's default leading can be 21px at size 16.
+        // For two lines trim leading only in whole physical pixels, and
+        // reject the tight layout unless every glyph stays in its own row.
+        if !wrapped.elided && wrapped.rows.len() == 2 && wrapped.size().y > face.height() {
+            let ppp = p.ctx().pixels_per_point();
+            let line = (face.height() * 0.5 * ppp).floor() / ppp;
+            if line >= font.size {
+                let mut job = (*wrapped.job).clone();
+                for section in &mut job.sections { section.format.line_height = Some(line); }
+                let tight = p.layout_job(job);
+                if tight.rows.iter().all(|row| {
+                    let ink = row.visuals.mesh_bounds;
+                    ink.top() >= -0.01 && ink.bottom() <= row.size.y + 0.01
+                }) { wrapped = tight; }
+            }
+        }
+        let bounds = Align2::CENTER_CENTER.anchor_size(face.center(), wrapped.size());
+        if !wrapped.elided && face.contains_rect(bounds) {
+            galley = wrapped;
+        }
+    }
     let text = Align2::CENTER_CENTER.anchor_size(face.center(), galley.size());
     let origin = text.min - galley.rect.min.to_vec2();
     let public = if advanced_body { t!("Basic View") } else { t!("Advanced View") };
@@ -2120,6 +2147,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn m51w_mode_switch_wraps_long_localized_action_without_expanding_hit_face() {
+        crate::builtin::with_language(i18n::Lang::Russian, || {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(980.0, 940.0));
+            for s in [1.0_f32, 1.42, 1.5] {
+                for advanced in [true, false, true] {
+                    let label = if advanced { t!("Basic View") } else { t!("Advanced View") };
+                    let mut face = Rect::NOTHING;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        let font = w::font_medium(SpTypography::FIELD_LABEL * s);
+                        let word_width = label.split_whitespace()
+                            .map(|word| paint::text_width(ui.painter(), word, font.clone()))
+                            .fold(0.0_f32,f32::max);
+                        let full = paint::text_width(ui.painter(), label, font.clone());
+                        let width = word_width + 2.0*s;
+                        assert!(full > width, "the real long locale must wrap");
+                        let row = Rect::from_min_size(pos2(40.0, 60.0), vec2(width + 12.0*s, VIEW_MODE_ROW_HEIGHT*s));
+                        face = view_mode_button_face(row,s).expect("same stock face");
+                        let cut = Rect::from_min_max(screen.min, pos2(screen.right(),face.bottom()-1.0));
+                        draw_view_mode_button(ui,row,face,cut,s,true,label,advanced);
+                        assert_eq!(take_view_mode_label(ui,face,true),None,
+                            "clipped bottom after scroll must not admit an old label");
+                    });
+                    textures.finish(&mut out);
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        assert_eq!(take_view_mode_label(ui,face,true),None, "new pass cannot borrow old view's receipt");
+                        let row = Rect::from_min_max(pos2(face.left(),face.top()-10.0*s),pos2(face.right(),face.bottom()+10.0*s));
+                        draw_view_mode_button(ui,row,face,screen,s,true,label,advanced);
+                        assert_eq!(take_view_mode_label(ui,face,true),Some(label));
+                        assert_eq!(take_view_mode_label(ui,face,true),None);
+                    });
+                    textures.finish(&mut out);
+                    let captions: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                        Shape::Text(t) if t.galley.text() == label => Some((t,shape.clip_rect)),_=>None
+                    }).collect();
+                    assert_eq!(captions.len(),1);
+                    let (caption,clip)=captions[0];
+                    assert!(!caption.galley.elided);
+                    assert!(caption.galley.rows.len()>1);
+                    let bounds=caption.galley.rect.translate(caption.pos.to_vec2());
+                    assert!(clip.contains_rect(bounds) && face.contains_rect(bounds));
+                    assert!((face.height()-40.0*s).abs()<0.01);
+                }
+            }
+        });
     }
 
     #[test]

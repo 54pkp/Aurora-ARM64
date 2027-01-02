@@ -92,6 +92,75 @@ impl NotifGesture {
     }
 }
 
+// A current-frame action receipt alone cannot identify the start of a
+// held contact. Game/launcher projection, group removal and text/view reflow
+// can rebuild the rows while that contact still belongs to the old view.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct NotifPresentation {
+    scope: NotifUiScope,
+    layout: Id,
+}
+
+#[derive(Clone, Copy)]
+struct NotifPresentationWitness {
+    presentation: NotifPresentation,
+    frame: u64,
+    neutral: bool,
+    armed: bool,
+}
+
+fn observe_notif_presentation(
+    ctx: &egui::Context, presentation: NotifPresentation, neutral: bool, eligible: bool,
+) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    let id = Id::unique(("notif-settings-presentation", ctx.viewport_id()));
+    let armed = ctx.data_mut(|data| {
+        if !eligible {
+            data.remove::<NotifPresentationWitness>(id);
+            return false;
+        }
+        let prior = data.get_temp::<NotifPresentationWitness>(id).filter(|old|
+            old.presentation == presentation
+                && (old.frame == frame || old.frame.checked_add(1) == Some(frame)));
+        let armed = prior.is_some_and(|old| old.armed
+            || (old.frame.checked_add(1) == Some(frame) && old.neutral));
+        // A repeated/discarded pass cannot turn an earlier non-neutral pass
+        // into a new presentation witness.
+        let neutral = neutral && prior.is_none_or(|old| old.frame != frame || old.neutral);
+        data.insert_temp(id, NotifPresentationWitness { presentation, frame, neutral, armed });
+        armed
+    });
+    if eligible && !armed && neutral { ctx.request_repaint(); }
+    armed
+}
+
+fn notif_contact_neutral(ctx: &egui::Context, controller_confirm: bool) -> bool {
+    !controller_confirm && !ctx.will_discard() && !ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_pressed()
+        || i.pointer.primary_released() || i.key_down(egui::Key::Enter) || i.key_down(egui::Key::Space)
+        || i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)
+        || i.key_released(egui::Key::Enter) || i.key_released(egui::Key::Space)
+        || i.events.iter().any(|event| matches!(event,
+            egui::Event::PointerGone | egui::Event::Touch { .. } | egui::Event::WindowFocused(_))))
+}
+
+fn notif_layout_identity(
+    rows: &[Row], view: egui::Rect, content: egui::Rect, scale: f32, ppp: f32,
+    text_scale: u8, launcher: bool, language: &str,
+) -> Id {
+    // Only the ordered visible control structure, not preference values or
+    // notification contents. The painter still owns exact rectangle/clip.
+    let keys: Vec<_> = rows.iter().map(|row| match row {
+        Row::Toggle { key, .. } => (0, key.as_str()),
+        Row::Button { key, .. } => (1, key.as_str()),
+        Row::Choice { key, .. } => (2, key.as_str()),
+        Row::Info { label, .. } => (3, label.as_str()),
+        _ => (4, ""),
+    }).collect();
+    let bits = |r: egui::Rect| [r.min.x.to_bits(), r.min.y.to_bits(), r.max.x.to_bits(), r.max.y.to_bits()];
+    Id::unique(("notif-settings-layout", keys, bits(view), bits(content), scale.to_bits(),
+        ppp.to_bits(), text_scale, launcher, language))
+}
+
 // The disk receipt proves bytes, not the identity of the Settings action.
 // Keep the exact handoff for touch/A/step and the dropdown's *fresh* pick.
 // The account matrix already owns a stronger CM lease and stays untouched.
@@ -2360,7 +2429,22 @@ pub(super) fn notification_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::
             value: notif_write_problem(error).into(),
         });
     }
-    bind_notif_gestures(&mut rows, (!retired_picker).then_some(gesture));
+    // Scope this additional input handoff to Steam Game Mode. The existing
+    // row IDs/focus/scroll stay intact; only notification-local effects wait
+    // for a clean input witness from the current projection.
+    let local_ready = if bp.is_steam_skin() {
+        let layout = notif_layout_identity(&rows, f.view, ctx.content_rect(), f.s,
+            ctx.pixels_per_point(),
+            crate::bigpicture::steam_ui::settings_paint::settings_text_scale_pct(ctx),
+            launcher, i18n::language().steam_name());
+        let confirm = bp.focus.current.is_some_and(|row| bp.focus.controller_press_on(row));
+        observe_notif_presentation(ctx, NotifPresentation { scope, layout },
+            notif_contact_neutral(ctx, confirm),
+            bp.active && !f.app.exiting && crate::bigpicture::handoff::focused(ctx)
+                && !ctx.input(|i| i.events.iter().any(|ev| matches!(ev, egui::Event::WindowFocused(false))))
+                && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings))
+    } else { true };
+    bind_notif_gestures(&mut rows, (!retired_picker && local_ready).then_some(gesture));
     let key = controller_mixed_read_key(ctx);
     if launcher && !retired_picker {
         ctx.data_mut(|data| data.insert_temp(key, ControllerMixedPaintRead { gesture, faces: mixed_faces }));
@@ -7239,5 +7323,122 @@ mod w53_m29k_notify_policy_tests {
         assert_eq!(current, shrunk);
         assert_eq!(NOTIF_FILE_STATE.get(), (NotifRead::Saved, None));
         NOTIF_FILE_STATE.set(saved_state);
+    }
+}
+
+#[cfg(test)]
+mod m51u_alert_page_regressions {
+    use super::*;
+    use crate::test_textures::FrameTextures;
+    use crate::bigpicture::focus::Hit;
+    use egui::{Event, Modifiers, PointerButton, Rect, Sense, pos2, vec2};
+
+    fn scope(in_game: bool, visit: u64) -> NotifUiScope {
+        NotifUiScope { owner: 7, login_epoch: 2, logged_in: true, online: true,
+            visit, entered_at: visit, in_game }
+    }
+
+    fn rows(removed: bool) -> Vec<Row> {
+        let mut rows = vec![
+            toggle("notif-sound", "Play sounds", "", false, act(|_,_,_| {})),
+            toggle("notif-steam", "Steam notifications", "", false, act(|_,_,_| {})),
+        ];
+        if !removed {
+            rows.insert(1, Row::Info { label: "Client notifications".into(), value: String::new() });
+        }
+        rows
+    }
+
+    #[test]
+    fn m51u_alert_old_touch_cannot_cross_route_or_group_or_scale_at_same_row_id() {
+        use dropdowns::W21BodyActivation;
+        for scenario in 0..10 {
+            let touch = scenario >= 5;
+            let transition = scenario % 5;
+            let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
+            let screen = Rect::from_min_size(pos2(0.0,0.0), vec2(680.0,500.0));
+            let rect = Rect::from_min_size(pos2(100.0,100.0), vec2(320.0,60.0));
+            let id = Id::unique(("bp-set-row", NOTIFICATIONS, "notif-sound"));
+            let center = rect.center();
+            let edge = |pressed| {
+                let mut events = Vec::new();
+                if touch {
+                    events.push(Event::Touch {
+                        device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
+                        phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                        pos: center, force: None,
+                    });
+                }
+                events.push(Event::PointerButton { pos:center, button:PointerButton::Primary,
+                    pressed, modifiers:Modifiers::NONE });
+                events
+            };
+            let mut frame = |changed: bool, events:Vec<Event>| {
+                let mut result = (false,false);
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect:Some(screen), focused:true,
+                    events, ..Default::default() }, |ui| {
+                    let layout = notif_layout_identity(&rows(changed && transition == 1),
+                        if changed && transition == 2 { screen.shrink2(vec2(25.0,0.0)) } else { screen },
+                        screen, 1.0, 1.0, if changed && transition == 3 { 150 } else { 100 },
+                        !(changed && transition == 0), "english");
+                    let presentation = NotifPresentation {
+                        scope:scope(changed && transition == 0, if changed && transition == 4 { 2 } else { 1 }), layout };
+                    let ready = observe_notif_presentation(ui.ctx(),presentation,
+                        notif_contact_neutral(ui.ctx(),false),true);
+                    let response = ui.interact(rect,id,Sense::click());
+                    let hit = Hit { focused:true, activated:response.clicked(), glow:0.0,
+                        response:Some(response) };
+                    // Exact native ordinary Settings contact gate; same row
+                    // ID/rect deliberately stays identical after projection.
+                    let body = dropdowns::W21BodyInput { native:true,active:true,scrolling:false,
+                        direction:None,clip:screen,reveal:std::cell::Cell::new(None) };
+                    let pressed = body.activate(ui,id,&hit,rect,None) == W21BodyActivation::Pointer;
+                    result = (pressed, pressed && ready);
+                    ui.painter().rect_filled(rect,0.0,egui::Color32::WHITE);
+                });
+                textures.finish(&mut out);
+                result
+            };
+            assert_eq!(frame(false,vec![]),(false,false));
+            assert_eq!(frame(false,vec![Event::PointerMoved(center)]),(false,false));
+            assert_eq!(frame(false,edge(true)),(false,false));
+            assert_eq!(frame(true,vec![]),(false,false));
+            assert_eq!(frame(true,edge(false)),(true,false),
+                "ordinary same-geometry release is not a freshly armed notification action");
+            assert_eq!(frame(true,vec![]),(false,false));
+            assert_eq!(frame(true,edge(true)),(false,false));
+            assert_eq!(frame(true,edge(false)),(true,true),"new genuine click is accepted");
+        }
+    }
+
+    #[test]
+    fn m51u_alert_reentry_controller_confirmation_requires_adjacent_neutral() {
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let mut frame = |in_view, in_game, visit, confirm, events:Vec<Event>| {
+            let mut ready = None;
+            let mut out = ctx.run_ui(egui::RawInput{focused:true,events,..Default::default()},|ui| {
+                ui.label("Notification fixture");
+                if in_view {
+                    let presentation = NotifPresentation{ scope:scope(in_game,visit), layout:Id::unique("same controls") };
+                    ready=Some(observe_notif_presentation(ui.ctx(),presentation,
+                        notif_contact_neutral(ui.ctx(),confirm),true));
+                }
+            });
+            textures.finish(&mut out);
+            ready
+        };
+        assert_eq!(frame(true,false,1,false,vec![]),Some(false));
+        assert_eq!(frame(true,false,1,true,vec![]),Some(true)); // independent new pad A edge after quiet
+        assert_eq!(frame(true,true,1,true,vec![]),Some(false));
+        assert_eq!(frame(true,true,1,true,vec![]),Some(false)); // repeated old edge
+        assert_eq!(frame(true,true,1,false,vec![Event::PointerGone]),Some(false));
+        assert_eq!(frame(true,true,1,false,vec![]),Some(false)); // quiet arming paint
+        assert_eq!(frame(true,true,1,true,vec![]),Some(true));
+        assert_eq!(frame(false,true,1,false,vec![]),None);
+        assert_eq!(frame(true,true,2,true,vec![]),Some(false));
+        assert_eq!(frame(true,true,2,false,vec![]),Some(false));
+        assert_eq!(frame(true,true,2,true,vec![]),Some(true));
     }
 }

@@ -1199,6 +1199,71 @@ fn draw_game_audio_row(rows: &mut DrawerRows<'_>, id: egui::Id, ticket: (u64,u64
 
 
 #[cfg(test)]
+#[test]
+fn m51w_game_audio_default_ticket_replacement_requires_new_contact() {
+    use egui::{Event, Modifiers, PointerButton, Rangef, TouchDeviceId, TouchId, TouchPhase, vec2};
+    use super::super::focus::{Focus, Place};
+    for direction in [super::AudioDirection::Output, super::AudioDirection::Input] {
+        for scale in [1.0f32, 1.25, 1.5] {
+            let ctx=egui::Context::default();
+            let mut textures=crate::test_textures::FrameTextures::default();
+            let theme=ui::Theme::daylight();
+            let screen=egui::Rect::from_min_size(pos2(0.,0.),vec2(800.,600.));
+            let id=egui::Id::new(("qam-game-audio-choice",direction.settings_key(),"route:default"));
+            let duplicate=egui::Id::new(("qam-game-audio-choice",direction.settings_key(),"wire:22:3:same-name"));
+            let mut painted=Vec::new();
+            let mut focus=Focus::default();
+            focus.current=Some(id);
+            let mut time=1.0;
+            let mut frame=|ticket,selectable,events:Vec<Event>| {
+                time+=0.2;
+                let mut result=None;
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(time),focused:true,events,..Default::default()},|ui|{
+                    focus.begin_drawer(ui,None,false,|_|false,false);
+                    let viewport=screen.intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
+                    let before=std::mem::take(&mut painted);
+                    let mut rows=DrawerRows {ui,theme:&theme,focus:&mut focus,clip:viewport,
+                        span:Rangef::new(70.,650.),y:70.,s:scale,active:true,place:Place::Page,open_style:true};
+                    let text="A very long identical audio endpoint label with repeated device name";
+                    let (_,first)=draw_game_audio_row(&mut rows,id,ticket,text,"Current",
+                        icons::SPEAKER_HIGH,selectable,true,&before,&mut painted);
+                    let (_,second)=draw_game_audio_row(&mut rows,duplicate,ticket,text,"",
+                        icons::SPEAKER_HIGH,true,true,&before,&mut painted);
+                    rows.focus.end(&[id],id);
+                    result=Some((painted.iter().find(|r|r.id==id).map(|r|r.rect),first,second));
+                });
+                textures.finish(&mut out);
+                result.unwrap()
+            };
+            let edge=|pos,down,finger|vec![Event::PointerMoved(pos),Event::Touch {
+                device_id:TouchDeviceId(1),id:TouchId(finger),
+                phase:if down {TouchPhase::Start}else{TouchPhase::End},pos,force:None},
+                Event::PointerButton{pos,button:PointerButton::Primary,pressed:down,modifiers:Modifiers::NONE}];
+            let a=(1,10);
+            let b=(1,11);
+            let (_,first,second)=frame(a,true,vec![]);
+            assert!(!first&&!second);
+            let p=frame(a,true,vec![]).0.unwrap().center();
+            assert!(!frame(a,true,edge(p,true,1)).1);
+            // Default endpoint changes while held. The logical Default row
+            // and friendly labels stay constant, but the readback ticket changes.
+            assert!(!frame(b,false,vec![]).1);
+            assert!(!frame(b,true,vec![]).1);
+            assert!(!frame(b,true,vec![]).1);
+            let stale=frame(b,true,edge(p,false,1));
+            assert!(!stale.1&&!stale.2,"old release must not select new default at scale {scale}");
+            let p=frame(b,true,vec![]).0.unwrap().center();
+            assert!(!frame(b,true,edge(p,true,2)).1);
+            let fresh=frame(b,true,edge(p,false,2));
+            assert!(fresh.1&&!fresh.2,"fresh contact selects exact default once");
+            let idle=frame(b,true,vec![]);
+            assert!(!idle.1&&!idle.2);
+        }
+    }
+}
+
+
+#[cfg(test)]
 fn game_audio_test_recall(direction: super::AudioDirection, bounds: egui::Rect) -> super::AudioQamRecall {
     super::AudioQamRecall { direction, scroll: 27.0,
         scope: super::quick_settings::QuickSettingsDragScope {
