@@ -710,4 +710,82 @@ mod tests {
         assert_eq!(step(&mut aim, &mut samples, 16, Some(16), held, true, true, center, center, false), center);
         assert_eq!(step(&mut aim, &mut samples, 17, Some(17), held, true, true, center, center, false), b);
     }
+
+    #[test]
+    fn m57m_repeated_native_yield_and_same_device_regrant_fence_final_getter() {
+        use super::native_test_wire as wire;
+        use crate::pads::{native_right_sample_frame, NativeRightSample};
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+        let origin = Instant::now();
+        let at = |ms| origin + Duration::from_millis(ms);
+        let budget = Duration::from_millis(20);
+        let center = [0, 0];
+        let old = (17, 8);
+        let new = (18, 8); // same physical controller, new authorization epoch
+        let old_settings = (3, 7);
+        let new_settings = (3, 8);
+        let old_layer = Arc::new(AtomicBool::new(true));
+        let new_layer = Arc::new(AtomicBool::new(true));
+        let read = |sample: &NativeRightSample, now, expected, settings| {
+            wire::selected([("right_joystick", "joystick_move", 1)].into_iter(), || {
+                let f = wire::make_response(wire::READ, expected, || true, || {
+                    native_right_sample_frame(sample, || settings, || at(now), at(50))
+                })?;
+                Some(wire::Axes::decode(&f, expected, Duration::from_micros(1))?.output)
+            })
+        };
+
+        for (raw, mapped) in [([0, 91], [0, 0]), ([0, 0], [-307, 0]), ([15, -39], [-123, 421])] {
+            let (mut floor, mut released) = (None, true);
+            let mut produce = |now, stamp, raw, mapped, projected, identity: (u64, u32),
+                               settings, layer: &Arc<AtomicBool>| {
+                let allowed = allow_native_right(
+                    &mut floor, &mut released, raw, mapped, Some(at(stamp)), at(now),
+                );
+                let axes = finish_read(mapped, at(now), at(now), budget,
+                    allowed.then_some(projected)).unwrap();
+                let layer = layer.clone();
+                NativeRightSample {
+                    epoch: identity.0, device: identity.1, settings,
+                    physical: mapped, axes, at: at(stamp),
+                    layer_current: Some(Arc::new(move || layer.load(Ordering::SeqCst))),
+                }
+            };
+            old_layer.store(true, Ordering::SeqCst);
+            new_layer.store(true, Ordering::SeqCst);
+            let a = [901, -509];
+            let b = [-717, 1201];
+            let sample = produce(1, 1, center, center, a, old, old_settings, &old_layer);
+            assert_eq!(read(&sample, 2, old, Some(old_settings)), Some(a));
+            let manual = produce(2, 1, raw, mapped, a, old, old_settings, &old_layer);
+            assert_eq!(read(&manual, 2, old, Some(old_settings)), Some(mapped));
+            let up = produce(3, 3, center, center, a, old, old_settings, &old_layer);
+            assert_eq!(read(&up, 3, old, Some(old_settings)), Some(center));
+            let duplicate = produce(4, 3, center, center, a, old, old_settings, &old_layer);
+            assert_eq!(read(&duplicate, 4, old, Some(old_settings)), Some(center));
+            let fresh = produce(5, 5, center, center, a, old, old_settings, &old_layer);
+            assert_eq!(read(&fresh, 6, old, Some(old_settings)), Some(a));
+
+            // Recheck exact producer revision, layer witness AND wire identity
+            // separately; all old records remain within the original TTL.
+            assert_eq!(read(&fresh, 6, old, Some(new_settings)), None);
+            assert_eq!(read(&fresh, 6, new, Some(old_settings)), None);
+            old_layer.store(false, Ordering::SeqCst);
+            assert_eq!(read(&fresh, 6, old, Some(old_settings)), None);
+            let manual = produce(6, 5, raw, mapped, b, new, new_settings, &new_layer);
+            assert_eq!(read(&manual, 6, new, Some(new_settings)), Some(mapped));
+            let up = produce(7, 7, center, center, b, new, new_settings, &new_layer);
+            assert_eq!(read(&up, 7, new, Some(new_settings)), Some(center));
+            let duplicate = produce(8, 7, center, center, b, new, new_settings, &new_layer);
+            assert_eq!(read(&duplicate, 8, new, Some(new_settings)), Some(center));
+            let fresh = produce(9, 9, center, center, b, new, new_settings, &new_layer);
+            assert_eq!(read(&fresh, 9, new, Some(new_settings)), Some(b));
+            let hold = produce(10, 9, center, center, b, new, new_settings, &new_layer);
+            assert_eq!(read(&hold, 10, new, Some(new_settings)), Some(b));
+            assert_eq!(read(&hold, 10, old, Some(new_settings)), None);
+            assert_eq!(read(&hold, 29, new, Some(new_settings)), None, "original TTL, not poll time");
+        }
+    }
+
 }

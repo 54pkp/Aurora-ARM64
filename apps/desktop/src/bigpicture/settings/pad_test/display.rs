@@ -406,10 +406,14 @@ impl Canvas<'_> {
         paint::line_galley(&p, at, align, label, g, color);
     }
 
+    fn device_header_width(detail: bool) -> f32 {
+        if detail { TAB_X - TAB_W / 2.0 - 44.0 - 18.0 } else { 840.0 }
+    }
+
     fn device_header(&self, pad: &Device, detail: bool) {
         let (name, meta) = device_subtitle(pad);
         let left = 44.0;
-        let width = if detail { TAB_X - TAB_W / 2.0 - left - 18.0 } else { 840.0 };
+        let width = Self::device_header_width(detail);
         let font = w::font_semibold(19.0 * self.text_scale);
         let (name_w, meta_x, meta_w) = if meta.is_empty() {
             (width, left, 0.0)
@@ -433,21 +437,20 @@ impl Canvas<'_> {
         }
     }
 
-    // Only the ordinary button test uses a larger name slot. Keep metadata
-    // at its measured width and the existing calibration tabs/drawing intact.
-    // An unusually long hardware caption gets readable pages, not unreadable
-    // microscopic glyphs or an ellipsis; no extra gamepad gesture is required.
-    fn button_test_device_header(&self, ui: &Ui, pad: &Device) {
+    // Share the readable caption between the button test and calibration.
+    // The detail variant must leave the tabs and their touch targets intact.
+    // Long names wrap or page without adding a gamepad action.
+    fn readable_device_header(&self, ui: &Ui, pad: &Device, detail: bool) {
         let (name, meta) = device_subtitle(pad);
         let left = 44.0;
-        let width = 840.0;
+        let width = Self::device_header_width(detail);
         let font = w::font_semibold(19.0 * self.text_scale);
         let meta_w = if meta.is_empty() { 0.0 } else {
             (paint::text_width(self.p, &meta, font.clone()) / self.s + 4.0).min(width * 0.55)
         };
         let name_w = width - meta_w - if meta_w > 0.0 { 20.0 } else { 0.0 };
         if name.is_empty() || paint::text_width(self.p, &name, font) <= (name_w - 2.0) * self.s {
-            self.device_header(pad, false);
+            self.device_header(pad, detail);
             return;
         }
         let rect = Rect::from_min_size(self.point(left, 66.0), vec2(name_w, 47.0) * self.s);
@@ -960,9 +963,9 @@ fn draw(
         // The selected/bound caption remains truthful during a sample lapse;
         // the central waiting/disconnected state never lights old keys.
         let selected = view.bound.as_deref().filter(|_| !view.disconnected).unwrap_or(pad);
-        d.button_test_device_header(ui, selected);
+        d.readable_device_header(ui, selected, false);
     } else {
-        d.device_header(displayed_device(pad, view), detail.is_some());
+        d.readable_device_header(ui, displayed_device(pad, view), detail.is_some());
     }
     // A shoulder round-trip or expired sample can change the reader epoch without
     // painting an intervening frame. Bind tab pointer-down, not the global Close.
@@ -2035,6 +2038,115 @@ mod tests {
                 egui::Shape::Text(t) if t.galley.job.text == next_mapping)));
             assert!(!next_out.shapes.iter().any(|shape| matches!(&shape.shape,
                 egui::Shape::Text(t) if t.galley.job.text == mapping)));
+        }
+    }
+
+    #[test]
+    fn m57f_calibration_header_wraps_current_name_without_covering_tab_or_help() {
+        let old = Device { id: "old-controller".into(), name: "Old Controller".into(),
+            backend: "SDL3", vendor: 0x0101, product: 0x0202, has_gyro: true };
+        let next = Device { id: "new-controller".into(),
+            name: "Precision wireless controller for configurable accessible handheld play".into(),
+            product: 0x0303, has_gyro: false, ..old.clone() };
+        for zoom in [1.0_f32, 1.25, 1.5] {
+            let ctx = test_context();
+            let mut textures = FrameTextures::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0 / zoom, 720.0 / zoom));
+            let view = View { bound: Some(std::sync::Arc::new(next.clone())),
+                live: Some(LiveInput::default()), ..View::default() };
+            let now = std::time::Instant::now();
+            let mut tracking = super::super::details::Tracking::default();
+            tracking.ingest(view.live.as_ref().unwrap(), None, now, false);
+            let sample = tracking.sample(now).map(|(sample, _)| sample);
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                assert_eq!(draw_read_only(ui, &Theme::default(), zoom, &old, &view,
+                    PadCalibration::default(), false, false, Section::General, sample, false, true),
+                    (false, None));
+            });
+            textures.finish(&mut out);
+            let texts = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some((shape.clip_rect, text)), _ => None,
+            }).collect::<Vec<_>>();
+            let ink = |t: &egui::epaint::TextShape| {
+                Rect::from_min_size(t.pos + t.galley.rect.min.to_vec2(), t.galley.size())
+            };
+            let (clip, name) = texts.iter().find(|(_, t)| t.galley.job.text == next.name).unwrap();
+            let (_, meta) = texts.iter().find(|(_, t)| t.galley.job.text == "SDL3  ·  0101:0303").unwrap();
+            assert!(!name.galley.elided && name.galley.rows.len() > 1, "scale {zoom}");
+            assert!(!meta.galley.elided && clip.expand(1.0).contains_rect(ink(name)));
+            let tab = ctx.read_response(Id::unique(("calibration-readback-section", 0))).unwrap().rect;
+            assert!(ink(name).right() < ink(meta).left() && ink(meta).right() < tab.left());
+            assert!(texts.iter().any(|(_, t)| t.galley.job.text == t!("Read-only") && !t.galley.elided));
+            assert!(texts.iter().any(|(_, t)| t.galley.job.text == "LB / RB" && !t.galley.elided));
+            assert!(!texts.iter().any(|(_, t)| t.galley.job.text == old.name));
+        }
+    }
+
+    #[test]
+    fn m57f_no_paddle_replacement_repaints_only_its_own_matrix_and_gyro() {
+        let old = Device { id: "old-gyro-controller".into(), name: "Old Gyro Pad".into(),
+            backend: "SDL3", vendor: 0x0101, product: 0x0202, has_gyro: true };
+        let next = Device { id: "new-basic-controller".into(), name: "Basic Pad".into(),
+            product: 0x0303, has_gyro: false, ..old.clone() };
+        let at = std::time::Instant::now();
+        let old_live = LiveInput { raw_buttons: 0x1000, paddles: [true, false, true, false],
+            has_motion: true, raw_gyro: [5.1, -7.2, 19.7], gyro: [0.1, -0.2, 0.3],
+            accel: [0., 9.8, 0.], ..Default::default() };
+        let next_live = LiveInput { raw_buttons: 0x2000, ..Default::default() };
+        let bind = |dev: &Device, live: &LiveInput, seen| View {
+            bound: Some(std::sync::Arc::new(dev.clone())), live: Some(live.clone()), seen,
+            host: Some(super::super::TestOrigin::ExistingRoot), ..View::default()
+        };
+        let old_view = bind(&old, &old_live, Buttons::observed(&old_live));
+        let lost = View { disconnected: true, ..View::default() };
+        let next_view = bind(&next, &next_live, Buttons::default());
+        let mut old_tracking = super::super::details::Tracking::default();
+        old_tracking.ingest(&old_live, None, at, true);
+        let mut next_tracking = super::super::details::Tracking::default();
+        next_tracking.ingest(&next_live, None, at, false);
+        let old_sample = old_tracking.sample(at).map(|(sample, _)| sample);
+        let next_sample = next_tracking.sample(at).map(|(sample, _)| sample);
+        for zoom in [1.0_f32, 1.25, 1.5] {
+            let ctx = test_context();
+            crate::bigpicture::steam_skin_switch::publish_active_skin(&ctx, ActiveSkin::SteamGameMode);
+            let mut textures = FrameTextures::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0 / zoom, 720.0 / zoom));
+            for (dev, view, sample, motion, phase) in [
+                (&old, &old_view, old_sample, true, 0),
+                (&old, &lost, None, true, 1),
+                (&next, &next_view, next_sample, false, 2),
+            ] {
+                let mut bays = [Rect::NOTHING; 3];
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let (_, at, scale) = visual_canvas(ui.max_rect(), ui.clip_rect()).unwrap();
+                    for (r, (x, y, w)) in bays.iter_mut().zip([
+                        (487.0, 454.0, 53.0), (742.0, 329.0, 46.0), (793.0, 279.0, 46.0),
+                    ]) {
+                        *r = Rect::from_center_size(at + vec2(x, y) * scale, vec2(w, 44.0) * scale);
+                    }
+                    let c = PadCalibration { gyro_enabled: true, ..Default::default() };
+                    draw_read_only(ui, &Theme::default(), zoom, dev, view, c, false, false,
+                        Section::General, sample, motion, true);
+                });
+                textures.finish(&mut out);
+                let text = |label| out.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(t) if t.galley.job.text == label && !t.galley.elided));
+                let fill = |r, color| out.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Rect(p) if p.rect == r && p.fill == color));
+                use steam_skin_settings::{COLOR_ACCENT, COLOR_RAIL_ACTIVE_IDLE};
+                assert_eq!(fill(bays[0], COLOR_ACCENT), phase == 0);
+                assert_eq!(fill(bays[1], COLOR_ACCENT), phase == 0);
+                assert_eq!(fill(bays[2], COLOR_ACCENT), phase == 2);
+                assert_eq!(text("+0.3"), phase == 0);
+                assert!(text(t!("Read-only")));
+                if phase == 2 {
+                    assert!(fill(bays[0], COLOR_RAIL_ACTIVE_IDLE) && text("P1") && text("P4"));
+                    assert!(text(t!("Hardware motion sensor unavailable")) && text("LB / RB"));
+                    assert!(text(&next.name) && !text(&old.name));
+                } else if phase == 1 {
+                    assert!(!text("P1") && !text("LB / RB"));
+                }
+            }
         }
     }
 

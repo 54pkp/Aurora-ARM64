@@ -282,6 +282,8 @@ pub(super) struct HomeRailCard {
 #[derive(Clone)]
 struct HomeRailMemo {
     domain: Option<Id>,
+    // Previous paint aperture and tile geometry, not action authority.
+    pointer_geometry: Option<HomeRailGeometry>,
     visit: u64,
     frame: u64,
     cards: Vec<HomeRailCard>,
@@ -291,6 +293,15 @@ struct HomeRailMemo {
     anchor: Option<(Id, f32, usize)>,
     manual_in_flight: bool,
     retired_contact: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct HomeRailGeometry {
+    row: Rect,
+    aperture: Rect,
+    left: f32,
+    tile: Vec2,
+    pitch: f32,
 }
 
 fn home_rail_anchor(
@@ -327,9 +338,10 @@ pub(super) fn home_rail(
     let previous = ctx.data(|d| d.get_temp::<HomeRailMemo>(key));
     let frame = ctx.cumulative_frame_nr();
     let visit = bp.page_focus_epoch;
-    let (sweep, down, pressed, released, hover_move) = ui.input(|i| {
+    let (sweep, down, pressed, released, hover_move, pointer, press_origin) = ui.input(|i| {
         (i.smooth_scroll_delta, i.pointer.primary_down(), i.pointer.primary_pressed(),
-         i.pointer.primary_released(), i.pointer.delta() != Vec2::ZERO)
+         i.pointer.primary_released(), i.pointer.delta() != Vec2::ZERO,
+         i.pointer.interact_pos(), i.pointer.press_origin())
     });
     let Some(domain) = domain else {
         // Discard the verified witness, but drain an already-retired contact
@@ -351,7 +363,7 @@ pub(super) fn home_rail(
             ui.ctx().data_mut(|d| {
                 if retired_contact {
                     d.insert_temp(key, HomeRailMemo {
-                        domain: None, visit, frame, cards: Vec::new(), anchor: None,
+                        domain: None, pointer_geometry: None, visit, frame, cards: Vec::new(), anchor: None,
                         manual_in_flight: false, retired_contact,
                     });
                 } else {
@@ -386,8 +398,18 @@ pub(super) fn home_rail(
     let witness = uninterrupted.and_then(|old| home_rail_anchor(old, cards, focused, deliberate));
     let retained = witness.filter(|_| changed).map(|(i, inset, _)| (i, inset));
     let exact_return = card_index.filter(|i| returned == Some(cards[*i].focus));
+    let pointer_geometry = HomeRailGeometry { row, aperture: clip.intersect(row), left, tile, pitch };
+    // A group above this rail may vanish while our IDs and offers stay the
+    // same. An overlapping old down is not a click on the shifted card.
+    // Scope the geometry fence to the actual rail, leaving unrelated rows and
+    // physical controller A alone; once retired, the old release still drains.
+    let pointer_reflow = (down || pressed || released)
+        && uninterrupted.and_then(|old| old.pointer_geometry).is_some_and(|old|
+            old != pointer_geometry && pointer.into_iter().chain(press_origin).any(|pos|
+                old.aperture.contains(pos) || pointer_geometry.aperture.contains(pos)));
     let (block_pointer, retired_contact) = super::store_editions::pointer_fence(
-        previous.as_ref().is_some_and(|old| old.retired_contact), changed, down, pressed, released,
+        previous.as_ref().is_some_and(|old| old.retired_contact), changed || pointer_reflow,
+        down, pressed, released,
     );
     if block_pointer {
         bp.focus.retire_drawer_pointer_for_repaint();
@@ -454,7 +476,7 @@ pub(super) fn home_rail(
     // intentionally scrolled (including an instant/reduced-motion snap).
     let anchor = if manual { None } else { anchor };
     ui.ctx().data_mut(|d| d.insert_temp(key, HomeRailMemo {
-        domain: Some(domain), visit, frame, cards: cards.to_vec(), anchor,
+        domain: Some(domain), pointer_geometry: Some(pointer_geometry), visit, frame, cards: cards.to_vec(), anchor,
         manual_in_flight: manual && moving, retired_contact,
     }));
     *y += tile.y;
@@ -1134,7 +1156,7 @@ mod tests {
         let sibling = card(neighbour, "32,99 EUR");
         let other_rail = card(other_section, "32,99 EUR");
         let mut prior = HomeRailMemo {
-            domain: Some(Id::unique("store home")), visit: 7, frame: 19,
+            domain: Some(Id::unique("store home")), pointer_geometry: None, visit: 7, frame: 19,
             cards: vec![old], anchor: Some((app, 32.0, 5)),
             manual_in_flight: false, retired_contact: false,
         };
@@ -1149,6 +1171,104 @@ mod tests {
         assert_eq!(home_rail_anchor(&prior, &[sibling, refreshed], Some(app), true), None);
         prior.manual_in_flight = true;
         assert_eq!(home_rail_anchor(&prior, &[sibling, refreshed], Some(app), false), None);
+    }
+
+
+    #[test]
+    fn m57g_home_rail_retires_contact_when_preceding_group_moves_same_cards() {
+        for shift_on_release in [false, true] {
+            m57g_play_home_rail_reflow(shift_on_release);
+        }
+    }
+
+    fn m57g_play_home_rail_reflow(shift_on_release: bool) {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        let a = home_section_id("recommendations", 510);
+        let b = home_section_id("recommendations", 511);
+        let cards = [HomeRailCard { focus: a, offer: Id::unique("a") },
+                     HomeRailCard { focus: b, offer: Id::unique("b") }];
+        let view = Rect::from_min_size(pos2(0., 0.), vec2(620., 500.));
+        let point = pos2(55., 170.);
+        let event = |id, down| {
+            let touch = Event::Touch { device_id: egui::TouchDeviceId(57),
+                id: egui::TouchId(id), phase: if down { TouchPhase::Start } else { TouchPhase::End },
+                pos: point, force: None };
+            let edge = Event::PointerButton { pos: point, button: PointerButton::Primary,
+                pressed: down, modifiers: Modifiers::NONE };
+            if down { vec![touch, Event::PointerMoved(point), edge] } else { vec![touch, edge] }
+        };
+        bp.focus.current = Some(a);
+        bp.focus.set_first_page_entry(false);
+        let mut frame = |mut y, events, press, expected: Option<Id>| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true,
+                events, ..Default::default() }, |ui| {
+                ui.set_clip_rect(view);
+                bp.focus.begin(ui, None, press);
+                let tiles = home_rail(&mut bp, ui, view, 24., 1., &mut y, "fixture-same-rail",
+                    vec2(200., 140.), Some(Id::unique("fixture-same-scope")), &cards, None, 0).unwrap();
+                let activated: Vec<_> = tiles.iter().filter_map(|(i, _, hit, _)|
+                    hit.activated.then_some(cards[*i].focus)).collect();
+                assert_eq!(activated, expected.into_iter().collect::<Vec<_>>());
+                assert_eq!(bp.focus.current, Some(a));
+                bp.focus.end(&[], a);
+            });
+            textures.finish(&mut out);
+        };
+        frame(120., vec![], false, None);
+        frame(120., vec![], false, None);
+        // The old point lies inside both rectangles, so ordinary egui
+        // overlap alone cannot guarantee that the two paints are one row.
+        frame(120., event(1, true), false, None);
+        if !shift_on_release { frame(86., vec![], false, None); }
+        frame(86., event(1, false), false, None);
+        frame(86., event(2, true), false, None);
+        frame(86., event(2, false), false, Some(a));
+        // Geometry-only movement must not suppress physical controller A
+        // for the same semantic, still-visible focused card.
+        frame(100., vec![], true, Some(a));
+    }
+
+    #[test]
+    fn m57g_home_rail_reflow_does_not_swallow_an_unrelated_contact() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        let app = home_featured_id(520);
+        let control = Id::unique("fixture untouched Store controller");
+        let cards = [HomeRailCard { focus: app, offer: Id::unique("offer") }];
+        let view = Rect::from_min_size(pos2(0., 0.), vec2(620., 500.));
+        let control_rect = Rect::from_min_size(pos2(24., 315.), vec2(200., 60.));
+        let point = control_rect.center();
+        let events = |id, down| {
+            let mut result = vec![Event::Touch { device_id: egui::TouchDeviceId(57),
+                id: egui::TouchId(id), phase: if down { TouchPhase::Start } else { TouchPhase::End },
+                pos: point, force: None }];
+            if down { result.push(Event::PointerMoved(point)); }
+            result.push(Event::PointerButton { pos: point, button: PointerButton::Primary,
+                pressed: down, modifiers: Modifiers::NONE });
+            result
+        };
+        bp.focus.current = Some(control);
+        bp.focus.set_first_page_entry(false);
+        for (mut y, events, activated) in [
+            (120., vec![], false), (120., vec![], false),
+            (120., events(1, true), false),
+            (86., vec![], false), (86., events(1, false), true),
+        ] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true,
+                events: events.clone(), ..Default::default() }, |ui| {
+                ui.set_clip_rect(view);
+                bp.focus.begin(ui, None, false);
+                let tiles = home_rail(&mut bp, ui, view, 24., 1., &mut y, "fixture-same-rail",
+                    vec2(200., 140.), Some(Id::unique("fixture-same-scope")), &cards, None, 0).unwrap();
+                assert!(tiles.iter().all(|(_, _, hit, _)| !hit.activated));
+                assert_eq!(bp.focus.item(ui, control, control_rect, view, Place::Page).activated, activated);
+                bp.focus.end(&[], control);
+            });
+            textures.finish(&mut out);
+        }
     }
 
     #[test]

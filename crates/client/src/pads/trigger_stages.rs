@@ -787,4 +787,80 @@ mod tests {
         }
         assert_eq!(edges, [(3, 3), (3, 3), (1, 1), (1, 1), (2, 2), (1, 1)]);
     }
+    #[test]
+    fn m57m_capability_edges_retire_only_mapped_stage_clocks_and_keep_fresh_press() {
+        // A late capability arrival is not a neutral report, and a missing
+        // sample is not a release that can seed the next double-press.
+        let scope = serde_json::json!({"device":"synthetic","set":"edge"});
+        let entries = std::collections::BTreeMap::from([(S::LtSoft, T::A)]);
+        let program = |id, target, activator| NativeCommandProgram {
+            commands: vec![NativeCommand { id, target, activator, subcommands: vec![] }],
+        };
+        let commands = NativeCommandBank::from([
+            (S::LtFull, program(1, T::B, NativeActivator::DoublePress { window_ms: 100 })),
+            (S::RtFull, program(2, T::Y, NativeActivator::Press)),
+        ]);
+        let route = Some(((1, 2, 3, 4), Some(17), Some((&scope, None)), &entries, &commands));
+        let cfg = [config(Mode::SimpleThreshold); 2];
+        let required = digital_required(&entries, &commands);
+        assert_eq!(required, [true; 2]);
+        assert!(digital_capabilities_changed(required, [true;2], [false,true]));
+        assert!(digital_capabilities_changed(required, [true,false], [true;2]));
+        assert!(!digital_capabilities_changed(required, [true;2], [true;2]));
+        assert!(!digital_capabilities_changed([false,true], [true;2], [false,true]));
+        // Analog-only mapping still requires post-sample proof; digital
+        // requires both, and an entirely unmapped axis retains legacy behavior.
+        assert_eq!(physical_presence([true,false], [false,true], [false,false], [true,true]), [true,false]);
+        assert_eq!(physical_presence([false,false], [false,true], [false,true], [false,false]), [true,false]);
+
+        let mut gate = NativeSourceGate::default();
+        let start = ActionDeviceInstant::now();
+        let ls = S::LtSoft.bit();
+        let left = ls | S::LtFull.bit();
+        let rf = S::RtFull.bit();
+        let right = rf | S::RtSoft.bit();
+        let a = T::A.mask();
+        let b = T::B.mask();
+        let y = T::Y.mask();
+        let mut check = |ms, l, r, before, after, down, blocked, buttons| {
+            let now = start + ActionDeviceDuration::from_millis(ms);
+            let present = physical_presence([false;2], required, before, after);
+            let observed = gate.sample_native_sources(
+                route, 0, [l, r], cfg, 0.10, [Default::default(); 2],
+                [None; 2], present, now,
+            );
+            assert_eq!(observed, (down, blocked), "frame {ms}: exact source bits");
+            let mut pad = crate::vpad::VirtualPadState { lt: 61, rt: 117, ..Default::default() };
+            gate.project_programs(route, observed.0, observed.1, now).apply(&mut pad);
+            assert_eq!((pad.buttons, pad.lt, pad.rt), (buttons, 61, 117), "frame {ms}: mapped output");
+        };
+        let both = [true;2];
+        let missing_right = [true,false];
+        let missing_left = [false,true];
+        let full = 29_491;
+        let full_band = 28_835;
+        let soft = 8_192;
+        // Gradual left press, instantaneous right full; right loss/recovery
+        // while left's first full tap is primed must not retire the left clock.
+        check(0, 0, 0, both, both, 0, left|right, 0);
+        check(10, soft, full, both, both, ls|right, 0, a|y);
+        check(20, full, full_band, both, both, left|right, 0, a|y);
+        check(30, full_band, full, both, both, left|right, 0, a|y);
+        check(40, 28_834, 0, both, missing_right, ls, right, a);
+        check(45, full-1, 0, missing_right, both, ls, right, a);
+        check(50, full, full, both, both, left, right, a|b);
+        check(60, full_band, 0, both, both, left, right, a|b);
+        check(70, 28_834, full, both, both, ls|right, 0, a|y);
+        // Left loss while soft is still held, then a second absence at
+        // recovery: stale release and old tap pair cannot activate a new one.
+        check(80, 0, full, both, missing_left, right, left, y);
+        check(85, 0, full, missing_left, both, right, left, y);
+        check(90, full, full, both, both, right, left, y);
+        check(95, 0, full, both, both, right, left, y);
+        check(100, full, full, both, both, left|right, 0, a|y);
+        check(105, full_band, full, both, both, left|right, 0, a|y);
+        check(110, 0, full, both, both, right, 0, y);
+        check(120, full, full, both, both, left|right, 0, a|b|y);
+        check(130, 0, 0, both, both, 0, 0, 0);
+    }
 }

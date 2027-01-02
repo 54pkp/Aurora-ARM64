@@ -513,7 +513,17 @@ impl GuideChordRecognizer {
             let dpad_conflict = (vert_conflict
                 && matches!(button, GamepadButton::DpadUp | GamepadButton::DpadDown))
                 || (horiz_conflict && matches!(button, GamepadButton::DpadLeft | GamepadButton::DpadRight));
-            if dpad_conflict {
+            // B is a continuous, exclusive hold. A competing fresh edge in this
+            // snapshot cancels it regardless of the order of GamepadButton::ALL.
+            // Do not arm B first: a zero-duration hold would already have fired.
+            let competing_b = guide_is_down
+                && button == GamepadButton::B
+                && GamepadButton::ALL.into_iter().any(|peer| {
+                    peer != GamepadButton::B
+                        && peer.is_chord_companion()
+                        && pressed & peer.bit() != 0
+                });
+            if dpad_conflict || competing_b {
                 self.pressed_mask |= bit;
                 self.swallowed_mask |= bit;
                 self.companion_pressed_during_hold = true;
@@ -722,6 +732,11 @@ impl GuideChordRecognizer {
 
     fn check_repeat(&mut self, now_ms: u64) -> Option<GuideChordAction> {
         let rep = self.active_repeat.as_mut()?;
+        // The initial press already emitted at this timestamp. A snapshot's
+        // tick or duplicate held edge must not emit a second pulse there.
+        if now_ms <= rep.last_fired_at_ms {
+            return None;
+        }
         let interval_ms = self.config.repeat_interval_ms.max(1);
         let due = if !rep.repeated {
             now_ms.saturating_sub(rep.pressed_at_ms) >= self.config.repeat_initial_delay_ms
@@ -1655,5 +1670,112 @@ mod tests {
         assert!(rec.update_xinput_mask(0, 2000).is_empty());
         assert!(rec.last_event_swallowed());
         assert!(!rec.should_swallow_button(X));
+    }
+
+
+    #[test]
+    fn fresh_long_chord_cannot_arm_alongside_an_immediate_peer() {
+        use GamepadButton::*;
+        use GuideChordAction::*;
+
+        for delay in [DEFAULT_FORCE_CLOSE_HOLD_MS, 0] {
+            for (peer, action) in [
+                (A, ToggleQuickAccess),
+                (X, ToggleOnScreenKeyboard),
+                (Lb, ToggleMagnifier),
+                (Rb, CaptureScreenshot),
+                (Start, CyclePerformanceOverlay),
+            ] {
+                for guide_was_down in [false, true] {
+                    let mut rec = GuideChordRecognizer::with_config(GuideChordConfig {
+                        force_close_hold_ms: delay,
+                        ..GuideChordConfig::default()
+                    });
+                    let guide = Guide.bit();
+                    let competing = guide | B.bit() | peer.bit();
+                    if guide_was_down {
+                        assert!(rec.update_xinput_mask(guide, 5).is_empty());
+                    }
+                    assert_eq!(rec.update_xinput_mask(competing, 10), vec![action]);
+                    assert_eq!(rec.force_close_progress(10), None, "peer {peer:?}");
+
+                    // The peer's release cannot turn the old B into a newly pressed B.
+                    assert!(rec.update_xinput_mask(guide | B.bit(), 11).is_empty());
+                    let after_deadline = DEFAULT_FORCE_CLOSE_HOLD_MS + 11;
+                    assert!(rec.update_xinput_mask(guide | B.bit(), after_deadline).is_empty());
+                    assert!(rec.update_xinput_mask(B.bit(), after_deadline + 1).is_empty());
+                    assert!(rec.should_swallow_button(B));
+                    assert!(rec.update_xinput_mask(0, after_deadline + 2).is_empty());
+                    assert!(rec.last_event_swallowed(), "rejected chord still owns B's release");
+                    assert!(!rec.should_swallow_button(B));
+
+                    // A standalone B down/up is not consumed. A fresh Guide tap still works.
+                    assert_eq!(rec.on_button(B, true, after_deadline + 3), None);
+                    assert!(!rec.last_event_swallowed());
+                    assert_eq!(rec.on_button(B, false, after_deadline + 4), None);
+                    assert!(!rec.last_event_swallowed());
+                    assert!(rec.update_xinput_mask(guide, after_deadline + 5).is_empty());
+                    assert_eq!(rec.update_xinput_mask(0, after_deadline + 6), vec![OpenSteamMenu]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn opposing_snapshot_peers_cancel_unscheduled_long_chord_without_poisoning_fresh_press() {
+        use GamepadButton::*;
+        use GuideChordAction::*;
+
+        for pair in [DpadUp.bit() | DpadDown.bit(), DpadLeft.bit() | DpadRight.bit()] {
+            let mut rec = GuideChordRecognizer::new();
+            let guide = Guide.bit();
+            assert!(rec.update_xinput_mask(guide | B.bit() | pair, 10).is_empty());
+            assert_eq!(rec.force_close_progress(10), None);
+            assert!(rec.update_xinput_mask(guide | B.bit(), 11).is_empty());
+            assert!(rec.tick(1510).is_empty());
+            assert!(rec.update_xinput_mask(guide, 1511).is_empty());
+            assert!(rec.last_event_swallowed());
+
+            // Y is not a Guide peer and must not suppress a genuinely new B press.
+            assert!(rec.update_xinput_mask(guide | B.bit() | Y.bit(), 1512).is_empty());
+            assert!(!rec.should_swallow_button(Y));
+            assert!(rec.tick(3011).is_empty());
+            assert_eq!(rec.tick(3012), vec![ForceCloseActiveGame]);
+            assert!(rec.tick(3012).is_empty());
+            assert!(rec.update_xinput_mask(0, 3013).is_empty());
+        }
+    }
+
+    #[test]
+    fn zero_initial_repeat_delay_cannot_emit_twice_at_the_press_timestamp() {
+        use GamepadButton::*;
+        use GuideChordAction::*;
+
+        let config = GuideChordConfig {
+            repeat_initial_delay_ms: 0,
+            repeat_interval_ms: 0,
+            ..GuideChordConfig::default()
+        };
+        for snapshots in [false, true] {
+            let mut rec = GuideChordRecognizer::with_config(config);
+            let guide = Guide.bit();
+            let chord = guide | DpadRight.bit();
+            if snapshots {
+                assert_eq!(rec.update_xinput_mask(chord, 10), vec![VolumeUp]);
+                assert!(rec.update_xinput_mask(chord, 10).is_empty());
+            } else {
+                assert_eq!(rec.on_button(Guide, true, 10), None);
+                assert_eq!(rec.on_button(DpadRight, true, 10), Some(VolumeUp));
+                assert_eq!(rec.on_button(DpadRight, true, 10), None);
+            }
+            assert!(rec.tick(10).is_empty());
+            assert_eq!(rec.tick(11), vec![VolumeUp]);
+            assert!(rec.tick(11).is_empty());
+            assert!(rec.update_xinput_mask(DpadRight.bit(), 12).is_empty());
+            assert!(rec.should_swallow_button(DpadRight));
+            assert!(rec.update_xinput_mask(0, 13).is_empty());
+            assert!(rec.last_event_swallowed());
+            assert!(rec.tick(14).is_empty());
+        }
     }
 }

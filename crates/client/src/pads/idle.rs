@@ -233,4 +233,135 @@ mod tests {
         assert_eq!(readers[0].last_input(), Some(at(2_003)));
         assert_eq!(polling_interval(&readers[..1], None, at(2_003)), 4);
     }
+
+    // Mirror the reader's order: activity sees the calibrated sample before the
+    // wake fence; only a changed published frame refreshes the separate clock.
+    // Keep the frame comparison local, without touching the global subscriber.
+    #[derive(Default)]
+    struct IdleReplay {
+        activity: Activity,
+        fence: super::super::WakeLauncherFence,
+        output: super::super::inspection::LauncherOutput,
+        last_frame: Option<Instant>,
+    }
+
+    impl IdleReplay {
+        fn update(
+            &mut self,
+            now: Instant,
+            buttons: u16,
+            drift: [f32; 2],
+            flush: bool,
+        ) -> (u16, u64) {
+            use super::super::{PadCalibration, build_launcher_sample, has_active_launcher_input};
+
+            let cal = PadCalibration {
+                left_deadzone: 0.12,
+                ..Default::default()
+            };
+            let sample = build_launcher_sample(
+                17,
+                buttons,
+                false,
+                drift[0],
+                drift[1],
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                Default::default(),
+                &cal,
+            );
+            self.activity.observe(
+                now,
+                has_active_launcher_input(std::slice::from_ref(&sample)),
+            );
+            if flush {
+                self.output.last = None;
+            }
+            let mut frame = self.fence.frame(vec![sample], flush);
+            self.output.filter(&mut frame, false);
+            let buttons = frame.pads[0].buttons;
+            if self.output.last.as_ref() != Some(&frame) {
+                self.output.last = Some(frame);
+                self.last_frame = Some(now);
+            }
+            (
+                buttons,
+                polling_interval(std::slice::from_ref(&self.activity), self.last_frame, now),
+            )
+        }
+    }
+
+    #[test]
+    fn m57m_calibrated_stick_drift_does_not_refresh_the_idle_clock() {
+        use super::super::SDL_ACTIVE_HOLD_MS;
+
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut replay = IdleReplay::default();
+        // The first connected neutral frame legitimately wakes the reader once.
+        assert_eq!(replay.update(at(0), 0, [0.04, -0.03], false), (0, 4));
+        let low = [0.04, -0.03];
+        let high = [-0.08, 0.07];
+        for (ms, drift) in [
+            (SDL_ACTIVE_HOLD_MS - 1, low),
+            (SDL_ACTIVE_HOLD_MS, high),
+            (SDL_ACTIVE_HOLD_MS + 1, low),
+            (2_000, high),
+            (10_000, low),
+        ] {
+            assert_eq!(
+                replay.update(at(ms), 0, drift, false),
+                (0, if ms < SDL_ACTIVE_HOLD_MS { 4 } else { 16 })
+            );
+            let sample = replay.output.last.as_ref().unwrap().pads[0];
+            assert_eq!((sample.lx, sample.ly), (0.0, 0.0));
+            assert_eq!(replay.activity.last_input(), None);
+            assert_eq!(replay.last_frame, Some(at(0)));
+        }
+        // A meaningful movement still starts a window; it is not a blanket mute.
+        assert_eq!(replay.update(at(10_001), 0, [-0.18, 0.07], false), (0, 4));
+        assert!(replay.output.last.as_ref().unwrap().pads[0].lx < 0.0);
+        assert_eq!(replay.activity.last_input(), Some(at(10_001)));
+    }
+
+    #[test]
+    fn m57m_first_back_after_wake_refreshes_cadence_but_static_holds_do_not() {
+        use super::super::SDL_ACTIVE_HOLD_MS;
+
+        const A: u16 = 0x1000;
+        const BACK: u16 = 0x0020;
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut replay = IdleReplay::default();
+        let drift = [0.04, -0.03];
+        assert_eq!(replay.update(at(1), A, drift, false), (A, 4));
+        let flush = 1 + SDL_ACTIVE_HOLD_MS;
+        assert_eq!(replay.update(at(flush), A, drift, true), (0, 4));
+        let idle = flush + SDL_ACTIVE_HOLD_MS;
+        assert_eq!(replay.update(at(idle), A, drift, false), (0, 16));
+        assert_eq!(replay.activity.last_input(), Some(at(1)));
+        assert_eq!(replay.last_frame, Some(at(flush)));
+
+        // A never lifted, so the pre-fence aggregate active bit cannot see
+        // this edge. The independent frame clock must notice the fresh Back.
+        let press = idle + 1;
+        assert_eq!(replay.update(at(press), A | BACK, drift, false), (BACK, 4));
+        assert_eq!(replay.activity.last_input(), Some(at(1)));
+        assert_eq!(replay.last_frame, Some(at(press)));
+        let deadline = press + SDL_ACTIVE_HOLD_MS;
+        for ms in [press + 1, deadline - 1, deadline, deadline + 1, 10_000] {
+            assert_eq!(
+                replay.update(at(ms), A | BACK, drift, false),
+                (BACK, if ms < deadline { 4 } else { 16 })
+            );
+            assert_eq!(replay.last_frame, Some(at(press)));
+            assert_eq!(replay.activity.last_input(), Some(at(1)));
+        }
+
+        assert_eq!(replay.update(at(10_001), A, drift, false), (0, 4));
+        assert_eq!(replay.update(at(10_002), A | BACK, drift, false), (BACK, 4));
+        assert_eq!(replay.last_frame, Some(at(10_002)));
+    }
 }

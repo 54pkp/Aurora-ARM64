@@ -392,4 +392,77 @@ mod tests {
         assert_eq!(attested.frozen_ids(), Some(vec![42, 45]));
     }
 
+    #[test]
+    fn disjoint_pending_reads_and_a_fresh_bulk_keep_the_later_same_second_item_unread() {
+        use crate::NotificationReadRequest;
+
+        let scope = (7, 12);
+        let mut reads = ConfirmedNotificationReads::default();
+        let page = |unread, rows: &[(u64, bool)]| {
+            let mut data = fixture(unread, rows);
+            for item in &mut data.items {
+                item.time = 100;
+                item.from = Some(8);
+                item.text = Some("same caption".into());
+            }
+            data.pending_gifts = 2;
+            data.pending_friends = 1;
+            data.confirmations = 3;
+            NotificationFetch {
+                data,
+                declared_unread: Some(unread),
+            }
+        };
+        let request = |request, refresh, frozen_all, ids| NotificationReadRequest {
+            owner: scope.0,
+            login_epoch: scope.1,
+            request,
+            refresh,
+            frozen_all,
+            ids,
+        };
+        let first = request(1, 1, false, vec![41]);
+        let second = request(2, 1, false, vec![42]);
+        let old_all = request(3, 1, true, vec![41, 42]);
+        assert!(!first.overlaps(&second));
+        assert!(first.overlaps(&old_all) && second.overlaps(&old_all));
+
+        let reply = page(2, &[(43, false), (42, false), (41, true)]);
+        assert!(first.confirmed_by(&reply.data));
+        assert!(!second.confirmed_by(&reply.data));
+        let mut published = reply.clone();
+        reads.merge(
+            scope,
+            &mut published,
+            first.ids.iter().chain(&second.ids).copied(),
+        );
+        let retry = request(4, 2, true, published.frozen_ids().unwrap());
+        assert_eq!(retry.ids, [42, 43]);
+
+        // Only the new bulk retry can accept proof for 42 and 43. The stale
+        // false flag on 41 is repaired for display but cannot alter raw proof.
+        let new_reply = page(2, &[(43, true), (44, false), (41, false), (42, true)]);
+        assert!(retry.confirmed_by(&new_reply.data));
+        assert!(!old_all.confirmed_by(&new_reply.data));
+        let mut published = new_reply.clone();
+        reads.merge(scope, &mut published, retry.ids.iter().copied());
+        assert_eq!(published.frozen_ids(), Some(vec![44]));
+        assert_eq!(
+            (
+                published.data.unread,
+                published.data.pending_gifts,
+                published.data.pending_friends,
+                published.data.confirmations
+            ),
+            (1, 2, 1, 3)
+        );
+
+        // An old page can repeat every confirmed ID as unread. The newest
+        // notification may share its time/source/caption but not its identity.
+        let mut stale = page(4, &[(44, false), (42, false), (41, false), (43, false)]);
+        reads.merge(scope, &mut stale, std::iter::empty());
+        assert_eq!(stale.frozen_ids(), Some(vec![44]));
+        assert_eq!(stale.data.unread, 1);
+    }
+
 }

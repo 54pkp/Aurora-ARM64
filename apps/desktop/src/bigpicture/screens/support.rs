@@ -189,6 +189,28 @@ fn support_return_target(row: Rect, clip: Rect, painted_scroll: f32, fraction: f
     target.is_finite().then_some(target.max(0.0))
 }
 
+// Capture the painted source row for either skin, not an earlier focus item.
+fn review_opener_fraction(current: Option<Id>, opener: Id, focused: Option<(Rect, Place)>, clip: Rect) -> Option<f32> {
+    if current != Some(opener) { return None; }
+    match focused {
+        Some((row, Place::Page)) => support_opener_fraction(row, clip),
+        _ => None,
+    }
+}
+
+// A return anchor belongs to one exact, still available category and visit.
+fn review_return_placement(
+    review: SupportReview, scope: (SteamId, Option<AppId>), login_epoch: u64,
+    visit: u64, opener_present: bool,
+) -> Option<(SupportTopic, f32)> {
+    if !opener_present || review.scope != scope || review.visit != visit
+        || !support_review_login_current(review, login_epoch)
+    {
+        return None;
+    }
+    review.opener_fraction.map(|fraction| (review.topic, fraction))
+}
+
 fn restore_opener_placement(
     bp: &mut BigPicture,
     opener: Id,
@@ -1151,14 +1173,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
     if bp.support_pending.is_none() && let Some(closed) = review {
         ui.data_mut(|d| d.remove::<SupportReview>(review_id));
         if restore_unlatched_review(bp, closed, scope, login_epoch, frame, page_active, opener_present) {
-            if f.is_steam_skin() {
-                // A release or hover from review must not replace the source
-                // while the underlying page is being painted again.
-                bp.focus.suppress_drawer_pointer();
-                if opener_present && support_review_login_current(closed, login_epoch) {
-                    returning = closed.opener_fraction.map(|fraction| (closed.topic, fraction));
-                }
-            }
+            // Both skins register the same source row. Keep the review's
+            // release/hover from moving focus while the parent repaints.
+            bp.focus.suppress_drawer_pointer();
+            returning = review_return_placement(closed, scope, login_epoch,
+                bp.page_focus_epoch, opener_present);
             ui.ctx().request_repaint();
         }
     }
@@ -1565,12 +1584,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
                     visit: bp.page_focus_epoch,
                     armed: frame,
                     topic: kind,
-                    opener_fraction: match bp.focus.focused() {
-                        Some((row, Place::Page)) if f.is_steam_skin() => {
-                            support_opener_fraction(row, ui.clip_rect())
-                        }
-                        _ => None,
-                    },
+                    opener_fraction: review_opener_fraction(
+                        bp.focus.current, key(kind.row()), bp.focus.focused(), ui.clip_rect(),
+                    ),
                     shown: None,
                     last_seen: frame,
                     browser_blocked,
@@ -1999,6 +2015,92 @@ mod tests {
             }
         });
         textures.finish(&mut output);
+    }
+
+    #[test]
+    fn m57g_long_review_scroll_is_skin_independent_and_retired_category_never_restores() {
+        let scope = (7, Some(42));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 720.0));
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = FrameTextures::default();
+        let paragraphs = [
+            "First: check the installation and read the exact reported issue before making changes.",
+            "Second: the network is unavailable. Read this local explanation without opening any external service.",
+            "Third: the last verification did not establish the game folder. Return without issuing a new request.",
+        ];
+        for (topic, prior_fraction) in [(SupportTopic::General, 0.25_f32), (SupportTopic::Refund, 0.75)] {
+            let opener = support_key(scope, topic.row());
+            let mut old_row = None;
+            let mut reflow_row = None;
+            let clip1 = Rect::from_min_size(pos2(24.0, 80.0), vec2(460.0, 260.0));
+            let clip2 = Rect::from_min_size(pos2(24.0, 60.0), vec2(260.0, 180.0));
+            for (scale, clip, target) in [(1.0_f32, clip1, &mut old_row), (1.5, clip2, &mut reflow_row)] {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let mut y = clip.top();
+                    let mut prior = y;
+                    for text in paragraphs {
+                        let block = local_text(ui.painter(), pos2(clip.left() + 12.0, y),
+                            clip.width() - 24.0, scale, Color32::WHITE, text);
+                        assert!(block.top() >= prior && block.height() > 21.0 * scale);
+                        prior = block.bottom();
+                        y = prior + 14.0 * scale;
+                    }
+                    let layout = layout_support_row(ui.painter(), clip.width() - 24.0, scale,
+                        clip.height(), topic.title(), "Aurora");
+                    let row = Rect::from_min_size(pos2(clip.left() + 12.0, y), vec2(clip.width() - 24.0, layout.height));
+                    assert!(row.top() > prior);
+                    assert_eq!(layout.label.text(), topic.title());
+                    assert!(layout.height <= clip.height());
+                    *target = Some(row);
+                });
+                textures.finish(&mut out);
+            }
+            let row = old_row.unwrap();
+            let anchored = row.translate(vec2(0.0,
+                clip1.top() + (clip1.height() - row.height()) * prior_fraction - row.top()));
+            let captured = review_opener_fraction(Some(opener), opener, Some((anchored, Place::Page)), clip1);
+            assert!((captured.unwrap() - prior_fraction).abs() < 1e-4);
+            assert_eq!(review_opener_fraction(Some(support_key(scope, "back")), opener,
+                Some((anchored, Place::Page)), clip1), None);
+            assert_eq!(review_opener_fraction(Some(opener), opener, Some((anchored, Place::Bar)), clip1), None);
+            assert_eq!(review_opener_fraction(Some(opener), opener,
+                Some((anchored.translate(vec2(0.0, clip1.height())), Place::Page)), clip1), None);
+
+            let review = SupportReview { scope, login_epoch: 9, visit: 13, armed: 100,
+                topic, opener_fraction: captured, shown: Some(101), last_seen: 102, browser_blocked: false };
+            // An offline external opener is never restored, even when its
+            // geometry is unchanged. A new game/login/visit cannot inherit the
+            // old category's return target after its delayed readback.
+            for (live_scope, epoch, visit, available) in [
+                (scope, 9, 13, false), (scope, 10, 13, true),
+                ((7, Some(43)), 9, 13, true), (scope, 9, 14, true),
+            ] {
+                assert!(review_return_placement(review, live_scope, epoch, visit, available).is_none());
+            }
+            let (returned_topic, fraction) = review_return_placement(review, scope, 9, 13, true).unwrap();
+            assert_eq!(returned_topic, topic);
+            let paint_scroll = 850.0;
+            let painted = reflow_row.unwrap().translate(vec2(0.0, -paint_scroll));
+            let actual_target = support_return_target(painted, clip2, paint_scroll, fraction).unwrap();
+            let revealed = painted.translate(vec2(0.0, paint_scroll - actual_target));
+            assert!(clip2.contains_rect(revealed));
+            assert!((support_opener_fraction(revealed, clip2).unwrap() - prior_fraction).abs() < 1e-4);
+            assert!((actual_target - paint_scroll).abs() > 1.0);
+            // The local read-only diagnostic may retain its own Back anchor
+            // while the external review is unavailable; no stale result can
+            // turn it into a new category or reopen retired details.
+            let panel = detail::Panel { scope, epoch: 9, visit: 13,
+                install: Some(detail::InstallIssue::FolderUnavailable), failure: None };
+            let opened = detail::OpenPanel::open_nonempty(panel, captured, 200).unwrap();
+            let offline = detail::Panel { install: None, ..panel };
+            let (retired, closing) = opened.observe(offline, true, 201, Some(false)).unwrap();
+            assert!(!closing && !retired.current(panel, true, 201));
+            let (returned, closing) = retired.observe(offline, true, 202, Some(true)).unwrap();
+            assert!(closing && returned.returned && returned.opener_fraction == captured);
+            assert!(retired.observe(detail::Panel { visit: 14, ..panel }, true, 202, Some(true)).is_none());
+            assert!(retired.observe(detail::Panel { scope: (7, Some(43)), ..panel }, true, 202, Some(true)).is_none());
+        }
     }
 
     #[test]

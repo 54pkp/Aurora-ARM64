@@ -225,13 +225,14 @@ struct ListAnchor {
 // Navigation only: do not carry catalogue entries, receipts, focus geometry,
 // or an activation across a reconnect.
 #[derive(Clone, Copy)]
-struct SubscribedReconnectReturn {
+struct CatalogReconnectReturn {
+    tab: WorkshopTab,
     page: u32,
     anchor: ListAnchor,
     previous_neighbor: Option<u64>,
 }
 
-impl SubscribedReconnectReturn {
+impl CatalogReconnectReturn {
     fn capture(
         live: (WorkshopTab, SteamId, AppId),
         accepted_page: Option<u32>,
@@ -241,7 +242,7 @@ impl SubscribedReconnectReturn {
     ) -> Option<Self> {
         let (tab, owner, app) = live;
         let page = accepted_page?;
-        if tab != WorkshopTab::Subscribed || owner == 0 || app == 0 || page == 0 {
+        if !matches!(tab, WorkshopTab::Browse | WorkshopTab::Subscribed) || owner == 0 || app == 0 || page == 0 {
             return None;
         }
         if let Some((saved_tab, saved_page, anchor)) = opener
@@ -251,16 +252,18 @@ impl SubscribedReconnectReturn {
             let previous_neighbor = secondary
                 .filter(|&(o, a, i, _)| (o, a, i) == (owner, app, anchor.item))
                 .map(|(_, _, _, previous)| previous);
-            return Some(Self { page, anchor, previous_neighbor });
+            return Some(Self { tab, page, anchor, previous_neighbor });
         }
         // A second disconnect while awaiting the replacement page does
         // not invalidate the purely navigational, still-scoped opener.
-        carried.filter(|saved| (saved.page, saved.anchor.owner, saved.anchor.app) == (page, owner, app))
+        carried.filter(|saved| {
+            (saved.tab, saved.page, saved.anchor.owner, saved.anchor.app) == (tab, page, owner, app)
+        })
     }
 
     fn keeps_focus(self, live: (WorkshopTab, SteamId, AppId), current: Option<Id>, back: Id) -> bool {
         let (tab, owner, app) = live;
-        (tab, owner, app) == (WorkshopTab::Subscribed, self.anchor.owner, self.anchor.app)
+        (tab, owner, app) == (self.tab, self.anchor.owner, self.anchor.app)
             && current.is_none_or(|id| id == back || id == catalog_row_id(owner, app, tab, self.anchor.item))
     }
 
@@ -792,7 +795,7 @@ pub(crate) struct History {
     blocked: ReadCache<(AppId, u64), WorkshopItemFailure, 96>,
     list_anchor: Option<ListAnchor>,
     catalog_return: Option<(WorkshopTab, u32, ListAnchor)>,
-    catalog_reconnect_return: Option<SubscribedReconnectReturn>,
+    catalog_reconnect_return: Option<CatalogReconnectReturn>,
     catalog_fallback_neighbor: Option<(SteamId, AppId, u64, u64)>,
     catalog_focus: Option<CatalogFocus>,
     browse_revision: u64,
@@ -2189,10 +2192,15 @@ impl History {
         if self.catalog_app != app || id == 0 || self.blocked.contains_key(&(app, id)) {
             return None;
         }
-        self.sub_items
-            .iter()
-            .find(|e| e.id == id)
-            .or_else(|| self.browse_items.iter().find(|e| e.id == id))
+        // When both tabs know this exact ID, present the current tab's
+        // accepted listing rather than a sibling tab's older metadata.
+        let (current, fallback) = if self.active_tab == WorkshopTab::Browse {
+            (&self.browse_items, &self.sub_items)
+        } else {
+            (&self.sub_items, &self.browse_items)
+        };
+        current.iter().find(|e| e.id == id)
+            .or_else(|| fallback.iter().find(|e| e.id == id))
     }
 
     fn public_votes(&self, app: AppId, id: u64) -> Option<CommunityVotes> {
@@ -2613,9 +2621,14 @@ impl History {
                     if self.disconnected {
                         let browse_resume = self.browse_resume_page;
                         let sub_resume = self.sub_resume_page;
-                        let bookmark = SubscribedReconnectReturn::capture(
+                        let accepted_page = match self.active_tab {
+                            WorkshopTab::Browse => browse_resume,
+                            WorkshopTab::Subscribed => sub_resume,
+                            WorkshopTab::History => None,
+                        };
+                        let bookmark = CatalogReconnectReturn::capture(
                             (self.active_tab, self.owner, self.catalog_app),
-                            sub_resume, self.catalog_return, self.catalog_fallback_neighbor,
+                            accepted_page, self.catalog_return, self.catalog_fallback_neighbor,
                             self.catalog_reconnect_return,
                         );
                         self.reset_session(self.owner, true);
@@ -9517,6 +9530,248 @@ mod tests {
         assert!(matches!(bp.workshop.list_query_command(app + 1, tab, "schinese", true, false),
             Some(Command::QueryNativeWorkshop { app_id, page: 1, ref search, .. })
                 if app_id == app + 1 && search.is_empty()));
+    }
+
+    #[test]
+    fn m57g_browse_detail_prefers_the_accepted_current_catalog_row() {
+        let (owner, app, item) = (41, 620, 404);
+        let mut h = History::default();
+        h.bind(owner);
+        h.reset_catalog_for_app(app);
+        let samples = |request_id, title: &str| Event::WorkshopResults {
+            request_id,
+            total: 1,
+            items: vec![WorkshopEntry {
+                id: item,
+                title: title.into(),
+                ..Default::default()
+            }],
+        };
+        let old_sub = search_test_request(&mut h, WorkshopTab::Subscribed, true, false, 1, "");
+        h.event(&samples(old_sub, "Earlier subscribed listing"));
+        let old_browse = search_test_request(&mut h, WorkshopTab::Browse, true, false, 1, "");
+        assert!(h.set_browse_sort(WorkshopSort::Recent));
+        let sort = search_test_request(&mut h, WorkshopTab::Browse, true, false, 1, "");
+        h.event(&samples(sort, "Current browse listing"));
+        h.event(&samples(old_browse, "Retired browse listing"));
+        assert_eq!(
+            h.catalog_entry(app, item).map(|row| row.title.as_str()),
+            Some("Current browse listing")
+        );
+        assert_eq!(h.catalog_entry(app + 1, item).map(|row| row.id), None);
+        assert_eq!(h.catalog_entry(app, item + 1).map(|row| row.id), None);
+        h.active_tab = WorkshopTab::Subscribed;
+        assert_eq!(
+            h.catalog_entry(app, item).map(|row| row.title.as_str()),
+            Some("Earlier subscribed listing")
+        );
+        assert_eq!(h.is_subscribed_in_view(app, item), Some(true));
+    }
+
+    fn m57g_browse_reconnect_with_detail() -> (Box<BigPicture>, u64) {
+        let (owner, app, tab) = (41, 620, WorkshopTab::Browse);
+        let mut bp = Box::<BigPicture>::default();
+        bp.workshop.bind(owner);
+        bp.workshop.set_language("english");
+        bp.workshop.observe_detail_epoch(owner, 12);
+        bp.workshop.reset_catalog_for_app(app);
+        bp.workshop.set_browse_sort(WorkshopSort::Recent);
+        bp.workshop.search_text = "maps".into();
+        bp.workshop
+            .apply_catalog_search(CatalogSearchAction::Submit);
+        bp.workshop.browse_page = 2;
+        let old = search_test_request(&mut bp.workshop, tab, true, false, 2, "maps");
+        bp.workshop.event(&m42h_results(old, 34, &[70, 74, 75]));
+        bp.open(Page::Workshop(owner, app, None), 1.0);
+        bp.workshop.catalog_fallback_neighbor = Some((owner, app, 74, 70));
+        open_catalog_detail(
+            &mut bp,
+            tab,
+            2,
+            ListAnchor {
+                owner,
+                app,
+                item: 74,
+                neighbor: Some(75),
+            },
+            2.0,
+        );
+        bp.workshop.event(&Event::Link(client::Link::Offline));
+        bp.workshop.event(&Event::Link(client::Link::Online));
+        bp.workshop.event(&Event::LoggedIn {
+            steam_id: owner,
+            account: "fixture".into(),
+        });
+        bp.workshop.event(&Event::LaunchEpoch { owner, epoch: 13 });
+        (bp, old)
+    }
+
+    #[test]
+    fn m57g_browse_back_waits_for_fresh_page_then_reveals_exact_opener() {
+        let (owner, app, tab) = (41, 620, WorkshopTab::Browse);
+        let back = Id::unique(("ws-back", owner, app, None::<u64>));
+        for (rows, restored) in [
+            (&[80, 75, 74][..], Some(74)),
+            (&[80, 75][..], Some(75)),
+            (&[80, 70][..], Some(70)),
+            (&[80][..], None),
+            (&[][..], None),
+        ] {
+            let (mut bp, old) = m57g_browse_reconnect_with_detail();
+            assert_eq!(bp.workshop.browse_resume_page, Some(2));
+            assert_eq!(bp.workshop.browse_receipt.shown_page(), None);
+            assert!(bp.workshop.browse_items.is_empty());
+            assert_eq!(bp.workshop.catalog_entry(app, 74).map(|row| row.id), None);
+            assert_eq!(bp.workshop.is_subscribed_in_view(app, 74), None);
+            if rows.contains(&74) {
+                bp.back(3.0);
+            } else {
+                workshop_toolbar_back(&mut bp, owner, app, Some(74), 3.0);
+            }
+            assert_eq!(bp.page(), Page::Workshop(owner, app, None));
+            let fresh = search_test_request(&mut bp.workshop, tab, true, false, 2, "maps");
+            assert!(fresh > old);
+            bp.workshop.event(&m42h_results(old, 34, &[999]));
+            assert!(bp.workshop.browse_items.is_empty());
+            assert_eq!(
+                reconcile_catalog_focus(&mut bp, (tab, owner, app), &[], back, true),
+                (false, None)
+            );
+            assert_eq!(bp.focus.current, Some(back));
+            bp.workshop.event(&m42h_results(fresh, 34, rows));
+            assert_eq!(
+                reconcile_catalog_focus(&mut bp, (tab, owner, app), rows, back, false),
+                (false, None)
+            );
+            assert_eq!(
+                reconcile_catalog_focus(&mut bp, (tab, owner, app), rows, back, true),
+                (true, restored)
+            );
+            assert_eq!(
+                bp.focus.current,
+                Some(restored.map_or(back, |id| catalog_row_id(owner, app, tab, id)))
+            );
+            assert!(bp.focus.moved && !bp.focus.by_pointer);
+            assert_eq!(
+                reconcile_catalog_focus(&mut bp, (tab, owner, app), rows, back, true),
+                (false, None)
+            );
+        }
+    }
+
+    #[test]
+    fn m57g_browse_changed_term_or_sort_retires_opener_and_empty_can_refresh() {
+        let (owner, app, tab) = (41, 620, WorkshopTab::Browse);
+        let back = Id::unique(("ws-back", owner, app, None::<u64>));
+        for clear in [false, true] {
+            let (mut bp, old) = m57g_browse_reconnect_with_detail();
+            bp.back(3.0);
+            assert!(bp.workshop.catalog_reconnect_return.is_some());
+            let old_retry = search_test_request(&mut bp.workshop, tab, true, false, 2, "maps");
+            let term = if clear {
+                bp.workshop.apply_catalog_search(CatalogSearchAction::Clear);
+                ""
+            } else {
+                assert!(bp.workshop.set_browse_sort(WorkshopSort::TopRated));
+                "maps"
+            };
+            assert!(bp.workshop.catalog_reconnect_return.is_none());
+            let current = search_test_request(&mut bp.workshop, tab, true, false, 1, term);
+            for stale in [old, old_retry] {
+                bp.workshop.event(&m42h_results(stale, 34, &[74]));
+            }
+            assert!(bp.workshop.browse_receipt.loading() && bp.workshop.browse_items.is_empty());
+            bp.workshop.event(&m42h_results(current, 0, &[]));
+            assert_eq!(bp.workshop.browse_receipt.shown_page(), Some(1));
+            let refresh = search_test_request(&mut bp.workshop, tab, true, true, 1, term);
+            assert!(refresh > current);
+            bp.workshop.event(&m42h_results(refresh, 1, &[74]));
+            assert_eq!(
+                reconcile_catalog_focus(&mut bp, (tab, owner, app), &[74], back, true),
+                (false, None)
+            );
+            assert_eq!(bp.workshop.browse_items[0].id, 74);
+        }
+    }
+
+    #[test]
+    fn m57g_reconnect_bookmark_never_crosses_catalog_tab_or_account() {
+        let (owner, app, browse, sub) = (41, 620, WorkshopTab::Browse, WorkshopTab::Subscribed);
+        let back = Id::unique(("ws-back", owner, app, None::<u64>));
+        let (mut bp, _) = m57g_browse_reconnect_with_detail();
+        let old = bp.workshop.catalog_reconnect_return.unwrap();
+        let lookup = |s: &mut BigPicture, tab| {
+            reconcile_catalog_focus(s, (tab, owner, app), &[74], back, true)
+        };
+        bp.back(3.0);
+        step_workshop_tab(&mut bp, owner, app, true);
+        assert_eq!(bp.workshop.active_tab, sub);
+        assert!(bp.workshop.catalog_reconnect_return.is_none());
+        // A second recovery seeing an old carried bookmark must never
+        // reuse it for a different tab with the same owner/app/page.
+        bp.workshop.catalog_reconnect_return = Some(old);
+        bp.workshop.sub_resume_page = Some(2);
+        bp.workshop.event(&Event::Link(client::Link::Offline));
+        bp.workshop.event(&Event::Link(client::Link::Online));
+        assert!(bp.workshop.catalog_reconnect_return.is_none());
+        assert_eq!(lookup(&mut bp, sub), (false, None));
+
+        let (mut bp, _) = m57g_browse_reconnect_with_detail();
+        bp.workshop.event(&Event::LoggedIn {
+            steam_id: owner + 1,
+            account: "different".into(),
+        });
+        assert!(bp.workshop.catalog_reconnect_return.is_none());
+        assert_eq!(lookup(&mut bp, browse), (false, None));
+    }
+
+    #[test]
+    fn m57g_subscribed_bookmark_keeps_the_same_return_contract() {
+        let (owner, app, tab) = (41, 620, WorkshopTab::Subscribed);
+        let mut bp = Box::<BigPicture>::default();
+        bp.workshop.bind(owner);
+        bp.workshop.set_language("english");
+        bp.workshop.observe_detail_epoch(owner, 12);
+        bp.workshop.reset_catalog_for_app(app);
+        bp.workshop.active_tab = tab;
+        bp.workshop.sub_page = 3;
+        let old = search_test_request(&mut bp.workshop, tab, true, false, 3, "");
+        bp.workshop.event(&m42h_results(old, 61, &[74]));
+        bp.open(Page::Workshop(owner, app, None), 1.0);
+        open_catalog_detail(
+            &mut bp,
+            tab,
+            3,
+            ListAnchor {
+                owner,
+                app,
+                item: 74,
+                neighbor: None,
+            },
+            2.0,
+        );
+        bp.workshop.event(&Event::Link(client::Link::Offline));
+        bp.workshop.event(&Event::Link(client::Link::Online));
+        bp.workshop.event(&Event::LoggedIn {
+            steam_id: owner,
+            account: "fixture".into(),
+        });
+        bp.workshop.event(&Event::LaunchEpoch { owner, epoch: 13 });
+        bp.back(3.0);
+        let back = Id::unique(("ws-back", owner, app, None::<u64>));
+        let fresh = search_test_request(&mut bp.workshop, tab, true, false, 3, "");
+        bp.workshop.event(&m42h_results(old, 61, &[74]));
+        assert_eq!(bp.workshop.is_subscribed_in_view(app, 74), None);
+        assert_eq!(
+            reconcile_catalog_focus(&mut bp, (tab, owner, app), &[], back, true),
+            (false, None)
+        );
+        bp.workshop.event(&m42h_results(fresh, 61, &[74]));
+        assert_eq!(bp.workshop.is_subscribed_in_view(app, 74), Some(true));
+        assert_eq!(
+            reconcile_catalog_focus(&mut bp, (tab, owner, app), &[74], back, true),
+            (true, Some(74))
+        );
     }
 
     #[test]

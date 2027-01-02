@@ -645,6 +645,83 @@ mod tests {
     }
 
     #[test]
+    fn failed_refresh_then_retry_does_not_recycle_a_removed_picker_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("homebrew/plugins");
+        let install = |dir: &str, name: &str, version: &str, api: u32, author: &str| {
+            let dir = root.join(dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("plugin.json"),
+                serde_json::json!({"name": name, "api_version": api, "author": author})
+                    .to_string(),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("package.json"),
+                serde_json::json!({"version": version}).to_string(),
+            )
+            .unwrap();
+        };
+        for (dir, name, author) in [
+            ("package-1", "Echo", "Original"),
+            ("package-2", "echo", "Survivor"),
+            ("package-3", "Gone", "Removed"),
+        ] {
+            install(dir, name, "1", 1, author);
+        }
+        let mut retained = Inventory::scan_at(tmp.path());
+        let order = ["Gone".to_owned(), "echo".to_owned(), "Echo".to_owned()];
+        retained.apply_order(&order);
+        let gone = retained.plugins[0].clone();
+        let old = retained.plugins[2].clone();
+        retained.plugins[1].status = Status::Disabled;
+        assert!(retained.selection_is_current(&old));
+        assert!(retained.selection_is_current(&gone));
+        // A malformed entry makes absence inconclusive. The old installed
+        // row is retained, while two complete manifests with the same exact
+        // name still prove ambiguity. A case-distinct plugin is unaffected.
+        fs::rename(root.join("package-3"), root.join(".hold-3")).unwrap();
+        install("package-4", "Echo", "1", 1, "Different manifest");
+        fs::create_dir(root.join("broken")).unwrap();
+        fs::write(root.join("broken/plugin.json"), b"{").unwrap();
+        let incomplete = Inventory::scan_at(tmp.path());
+        assert!(incomplete.ambiguous_names.contains("Echo"));
+        assert_eq!(incomplete.unreadable, 3);
+        assert!(retained.prune_stale_picker_rows(&incomplete));
+        assert_eq!(
+            retained.plugins.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["Gone", "echo"],
+        );
+        assert!(!retained.selection_is_current(&old));
+        assert_eq!(retained.plugins[1].status, Status::Disabled);
+        assert_eq!(retained.authors.get("echo").map(String::as_str), Some("Survivor"));
+        // A second failed Loader refresh sees a clean scan with a new
+        // same-name API identity. The installed-only retention may discard
+        // proven removals but it must never admit the replacement.
+        fs::rename(root.join("package-1"), root.join(".hold-1")).unwrap();
+        fs::rename(root.join("broken"), root.join(".hold-broken")).unwrap();
+        install("package-4", "Echo", "1", 2, "Different manifest");
+        let mut retry = Inventory::scan_at(tmp.path());
+        assert_eq!(retry.unreadable, 0);
+        assert!(retained.prune_stale_picker_rows(&retry));
+        assert!(!retained.selection_is_current(&old));
+        assert!(!retained.selection_is_current(&gone));
+        assert_eq!(retained.plugins.len(), 1);
+        assert_eq!(retained.plugins[0].status, Status::Disabled);
+        assert!(!retained.authors.contains_key("Echo"));
+        assert!(!retained.authors.contains_key("Gone"));
+        // A fresh snapshot can show the replacement if it supplies its own
+        // identity. The old selection must not attach to it by name alone.
+        retry.apply_order(&order);
+        assert_eq!(retry.plugins[0].name, "echo");
+        let replacement = &retry.plugins[1];
+        assert_eq!(replacement.name, "Echo");
+        assert!(retry.selection_is_current(replacement));
+        assert!(!retry.selection_is_current(&old));
+        assert_eq!(replacement.status, Status::Unknown);
+    }
+    #[test]
     fn authors_are_optional_untrusted_plain_text() {
         let ok = r#"{"name":"A","author":"小明 & Emma"}"#;
         assert_eq!(declared_author(ok.as_bytes()).as_deref(), Some("小明 & Emma"));

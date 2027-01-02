@@ -2747,4 +2747,148 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn m57f_default_fallback_keeps_custom_fields_and_never_repairs_personal_copy() {
+        use serde_json::json;
+
+        let scope = PersonalScope { owner: 7, app: 42, device: PersonalDevice {
+            id: "synthetic-local-template".into(), backend: "SDL3".into(), vendor: 1, product: 2,
+        }};
+        let template = ControllerTemplateId::GamepadWithMouseTrackpad;
+        let fallback = ControllerTemplateId::GamepadWithJoystickTrackpad;
+        let mut custom = GameControllerLayout::for_app(scope.app, template);
+        custom.custom_name = Some("手動配置 • Profil".into());
+        custom.gyro_enabled = Some(false);
+        custom.gyro_sensitivity_percent = Some(173);
+        custom.trackpad_sensitivity_percent = Some(132);
+        custom.nintendo_face_swap = Some(true);
+        custom.back_paddles = Some(BackPaddleSnapshot {
+            l4: PaddleAction::Y, r4: PaddleAction::X, l5: PaddleAction::R3, r5: PaddleAction::L3,
+        });
+        custom.set_binding_override(InputBinding::new(InputSource::RightTrackpad,
+            BindingMode::AsMouse, Some("custom_pointer"), Some(173)));
+        let mut other = custom.clone();
+        other.app_id += 1;
+        let mut legacy = GameControllerLayoutStore::default();
+        legacy.set_layout(custom.clone()).unwrap();
+        legacy.set_layout(other.clone()).unwrap();
+        let wire = serde_json::to_value(&legacy).unwrap();
+
+        let doc = crate::LayoutDocument::automatic();
+        let origin = PersonalOrigin { choice: crate::BindingChoice::Auto, revision: 3, document: doc.write() };
+        let mut saved = PersonalStore::default();
+        let personal = saved.save(&scope, None, origin.clone(), PersonalContent::Preview(custom.clone())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let private_path = dir.path().join("personal-fixture.json");
+        let legacy_path = dir.path().join("legacy-fixture.json");
+        write_personal(&private_path, &PersonalStore::default(), &saved).unwrap();
+        let personal_bytes = std::fs::read(&private_path).unwrap();
+        for id in [None, Some(json!("unknown_future_id"))] {
+            let mut packet = wire.clone();
+            let mut invalid_personal = serde_json::to_value(&saved).unwrap();
+            let field = &mut packet["games"]["42"];
+            let personal_field = &mut invalid_personal["records"][0]["content"]["Preview"];
+            for target in [field, personal_field] {
+                if let Some(value) = id.as_ref() {
+                    target["template_id"] = value.clone();
+                } else {
+                    target.as_object_mut().unwrap().remove("template_id");
+                }
+            }
+            std::fs::write(&legacy_path, serde_json::to_vec(&packet).unwrap()).unwrap();
+            let (loaded, status) = load_store_from_path(&legacy_path);
+            assert_eq!(status, LayoutLoadStatus::Loaded);
+            let mut expected = custom.clone();
+            expected.template_id = fallback;
+            assert_eq!(loaded.get(scope.app), Some(&expected), "only unknown legacy identity falls back");
+            assert_eq!(loaded.get(other.app_id), Some(&other));
+            let mut projected = loaded.layout_for(scope.app);
+            projected.reset_customizations(); // dismiss a separate preview, no saved mutation
+            assert_eq!(loaded.get(scope.app), Some(&expected));
+            assert_eq!(std::fs::read(&private_path).unwrap(), personal_bytes);
+            assert_eq!(read_personal(&private_path).unwrap(), saved);
+            assert_eq!(read_personal(&private_path).unwrap().records[0], personal);
+
+            let malformed = dir.path().join("invalid-personal-fixture.json");
+            let bytes = serde_json::to_vec(&invalid_personal).unwrap();
+            std::fs::write(&malformed, &bytes).unwrap();
+            assert_eq!(read_personal(&malformed), Err(PersonalFailure::Unavailable));
+            assert_eq!(write_personal(&malformed, &PersonalStore::default(), &saved),
+                Err(PersonalFailure::Unavailable));
+            assert_eq!(std::fs::read(&malformed).unwrap(), bytes);
+        }
+
+        // Both canonical description locales remain nonempty. Unsupported/
+        // missing localization must not alter the chosen ID or custom content.
+        for locale in ["zh-CN", " zh_Hans ", "en-US", "fr-FR", ""] {
+            assert!(!template.name(locale).trim().is_empty());
+            assert!(!template.description(locale).trim().is_empty());
+            assert_eq!(ControllerTemplateId::parse_id(template.as_str()), Some(template));
+        }
+        assert_eq!(template.description("fr-FR"), template.description_en());
+        assert_eq!(template.description(""), template.description_en());
+    }
+
+    #[test]
+    fn m57f_ambiguous_same_title_sources_cannot_authorize_copy_or_cancel_publication() {
+        use std::cell::Cell;
+        let scope = PersonalScope { owner: 7, app: 42, device: PersonalDevice {
+            id: "synthetic-same-title".into(), backend: "SDL3".into(), vendor: 1, product: 2,
+        }};
+        let template = ControllerTemplateId::WebBrowser;
+        let title = template.name_en();
+        let mut doc = crate::LayoutDocument::automatic();
+        doc.set_title(title);
+        // Some local/community layouts have only a title and mapping, no
+        // description or localized metadata; exact document remains intact.
+        doc.set_binding(crate::Control::A, &crate::Output::Pad(crate::Control::B));
+        let raw = doc.write();
+        let official = PersonalOrigin { choice: crate::BindingChoice::Auto, revision: 1, document: raw.clone() };
+        let community = PersonalOrigin { choice: crate::BindingChoice::Community(99), revision: 2, document: raw.clone() };
+        let mut store = PersonalStore::default();
+        let local = store.save(&scope, None, community.clone(), PersonalContent::Document(raw.clone())).unwrap();
+        let preview = store.save(&scope, None, official.clone(),
+            PersonalContent::Preview(GameControllerLayout::for_personal_template(&scope, template))).unwrap();
+        assert_ne!(preview.id, local.id);
+        assert_ne!(preview.origin.choice, local.origin.choice);
+        assert!(preview.document().is_none());
+        assert_eq!(local.document().unwrap(), doc);
+        assert!(preview.matches_folded_title(&title.to_lowercase()));
+        assert!(local.matches_folded_title(&title.to_lowercase()));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("same-title-fixture.json");
+        write_personal(&path, &PersonalStore::default(), &store).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let mut edited = doc.clone();
+        edited.set_binding(crate::Control::A, &crate::Output::Pad(crate::Control::X));
+        let candidate = PersonalContent::Document(edited.write());
+        assert_eq!(overwrite_personal_template_copy_at_commit(&path, &scope, &local, title,
+            community.clone(), candidate.clone(), &|| true, &|| panic!("ambiguous title is not authorization")),
+            Err(PersonalFailure::Conflict));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(read_personal(&path).unwrap(), store);
+
+        // Remove only the selected descriptive record from a cloned review;
+        // dismissal performs no persistence or cross-source conversion.
+        let mut review = store.clone();
+        review.delete(&scope, &preview).unwrap();
+        assert_eq!(review.records, vec![local.clone()]);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        write_personal(&path, &store, &review).unwrap(); // explicit synthetic deletion
+        let unique_bytes = std::fs::read(&path).unwrap();
+        let commit = Cell::new(false);
+        assert_eq!(overwrite_personal_template_copy_at_commit(&path, &scope, &local, title,
+            community.clone(), candidate.clone(), &|| true, &|| { commit.set(true); false }),
+            Err(PersonalFailure::Conflict));
+        assert!(commit.get());
+        assert_eq!(std::fs::read(&path).unwrap(), unique_bytes);
+        let confirmed = overwrite_personal_template_copy_at_commit(&path, &scope, &local, title,
+            community, candidate, &|| true, &|| true).unwrap();
+        assert_eq!((confirmed.id, confirmed.revision), (local.id, local.revision + 1));
+        assert_eq!(confirmed.document().unwrap(), edited);
+        assert_eq!(read_personal(&path).unwrap().records, vec![confirmed]);
+    }
+
 }

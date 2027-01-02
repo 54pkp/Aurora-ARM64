@@ -168,7 +168,10 @@ fn prepare_mapping<'a>(
 ) -> Option<std::borrow::Cow<'a, str>> {
     match evidence {
         Some(proof) => proof.launch_line(line),
-        None => Some(crate::pads::repair_sdl_mapping_line(line)),
+        // A legacy inventory lacks physical evidence, exactly like an explicit
+        // default witness. Use the same private launch normalization without
+        // fabricating a layout or changing the inventory evidence vector.
+        None => crate::pads::SdlMappingEvidence::default().launch_line(line),
     }
 }
 
@@ -1306,6 +1309,89 @@ mod tests {
         // fields. The independent actual-capability guard must reject them.
         assert!(super::super::validate_candidate_sdl_mapping(&fabricated).is_ok());
         assert!(merge_with_evidence("".as_ref(), &[fabricated], &summary.sdl_mapping_evidence[..1]).is_none());
+    }
+
+
+    #[test]
+    fn m58k_legacy_positional_aliases_match_unknown_default_evidence_in_final_child() {
+        use crate::pads::{ConnectedPadSummary, ControllerFamily, FamilyToggles, SdlMappingEvidence};
+        let raw = "03000000790000000600000010010000,Synthetic Twin,south:b6,east:b7,west:b8,north:b9,leftshoulder:b5,rightshoulder:b4,leftx:a0,lefty:a1,rightx:a3,righty:a4,lefttrigger:a2,righttrigger:-a5~,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,platform:Linux,";
+        let other = "03000000790000000700000010010000,Synthetic Twin,SOUTH:b0,EAST:b1,WEST:b2,NORTH:b3,leftshoulder:b4,rightshoulder:b5,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Linux,";
+        let expected_a = raw.replace("south:b6,east:b7,west:b8,north:b9", "b:b6,a:b7,x:b8,y:b9");
+        let expected_b = other.replace("SOUTH:b0,EAST:b1,WEST:b2,NORTH:b3", "b:b0,a:b1,x:b2,y:b3");
+        let original = ConnectedPadSummary {
+            total: 2, non_xbox_enabled: 2, sdl_active: true,
+            sdl_mappings: vec![raw.into(), other.into()],
+            sdl_mapping_families: vec![Some(ControllerFamily::Generic), Some(ControllerFamily::Generic)],
+            ..Default::default()
+        };
+        let expected = format!("{expected_a}\n{expected_b}");
+        let mut legacy = original.clone();
+        let flags = apply_tracking(&mut legacy, 1, &FamilyToggles::default(), || Some(m53f_swap()));
+        assert_eq!(flags, vec![true, true], "a missing proof is not permission to ignore explicit manual aliases");
+        assert_eq!(legacy.sdl_mappings, [expected_a.clone(), expected_b.clone()]);
+        assert!(legacy.sdl_mapping_evidence.is_empty(), "normalization must not mint physical evidence");
+        assert_eq!(original.sdl_mappings, [raw, other], "the caller's inventory remains raw");
+        let mut unknown = original.clone();
+        unknown.sdl_mapping_evidence = vec![SdlMappingEvidence::default(), SdlMappingEvidence::default()];
+        assert_eq!(m53f_child_value(unknown.clone(), None, Some(m53f_swap())), Some(expected.clone()));
+        assert_eq!(m53f_child_value(original.clone(), None, Some(m53f_swap())), Some(expected));
+        // With no explicit permutation the legacy generic path still uses the
+        // identical launch-local normalized line, not an invented native route.
+        let default_a = raw.replace("south:b6,east:b7,west:b8,north:b9", "a:b6,b:b7,x:b8,y:b9");
+        let default_b = other.replace("SOUTH:b0,EAST:b1,WEST:b2,NORTH:b3", "a:b0,b:b1,x:b2,y:b3");
+        let default_value = format!("{default_a}\n{default_b}");
+        assert_eq!(m53f_child_value(original.clone(), None, None), Some(default_value.clone()));
+        assert_eq!(m53f_child_value(unknown, None, None), Some(default_value));
+
+        let inherited = "03000000790000000600000010010000,User override,a:b9,leftx:a0,platform:Linux,";
+        assert_eq!(m53f_child_value(original.clone(), Some(inherited), Some(m53f_swap())),
+            Some(format!("{inherited}\n{expected_b}")), "preserve user's matching GUID bytes");
+        for mode in [0u8, 1u8] {
+            let mut cmd = std::process::Command::new("m58k-synthetic-never-spawned");
+            cmd.env(SDL_MAPPING_FILE, "/synthetic/unread");
+            apply_launch_mapping_env(&mut cmd, &super::super::UserOptions::default(), original.clone(),
+                mode, &FamilyToggles::default(), || panic!("explicit user file"), |_| panic!("explicit user file"));
+            assert_eq!(command_value(&cmd, SDL_MAPPING), None);
+            assert_eq!(command_value(&cmd, SDL_MAPPING_FILE).flatten().and_then(std::ffi::OsStr::to_str), Some("/synthetic/unread"));
+        }
+
+        // Unknown evidence does not relax malformed, duplicate logical or
+        // conflicting source rejection, in either branch and either order.
+        let duplicate = raw.replace("south:b6", "south:b6,a:b0");
+        let collision = raw.replace("east:b7", "east:b6");
+        let malformed = raw.replace("east:b7", "east");
+        for bad in [duplicate, collision, malformed] {
+            let one = vec![bad.clone()];
+            assert!(merge_with_evidence("".as_ref(), &one, &[]).is_none());
+            assert!(merge_with_evidence("".as_ref(), &one, &[SdlMappingEvidence::default()]).is_none());
+            let same_id = vec![bad.clone(), raw.to_owned()];
+            assert!(merge_with_evidence("".as_ref(), &same_id, &[]).is_none());
+            let both = vec![raw.to_owned(), bad];
+            assert!(merge_with_evidence("".as_ref(), &both, &[SdlMappingEvidence::default(), SdlMappingEvidence::default()]).is_none());
+        }
+    }
+
+
+    #[test]
+    fn m58k_standard_alias_mapping_is_only_emitted_for_an_explicit_remap() {
+        use crate::pads::{ConnectedPadSummary, ControllerFamily, SdlMappingEvidence};
+        let raw = "030000005e0400008e02000014010000,Synthetic Xpad,east:b0,south:b1,west:b3,north:b2,back:b6,start:b7,guide:b8,leftstick:b9,rightstick:b10,leftshoulder:b5,rightshoulder:b4,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a3,righty:a4,lefttrigger:a2,righttrigger:a5,platform:Linux,";
+        let expected = raw.replace("east:b0,south:b1,west:b3,north:b2", "a:b0,b:b1,x:b3,y:b2");
+        let legacy = ConnectedPadSummary {
+            total: 1, xbox_enabled: 1, sdl_active: true, sdl_mappings: vec![raw.into()],
+            sdl_mapping_families: vec![Some(ControllerFamily::Xbox)],
+            ..Default::default()
+        };
+        let mut unknown = legacy.clone();
+        unknown.sdl_mapping_evidence = vec![SdlMappingEvidence::default()];
+        assert_eq!(m53f_child_value(legacy.clone(), None, None), None,
+            "missing evidence must not inject an unremapped first-party mapping");
+        assert_eq!(m53f_child_value(unknown.clone(), None, None), None);
+        assert_eq!(m53f_child_value(legacy.clone(), None, Some(m53f_swap())), Some(expected.clone()));
+        assert_eq!(m53f_child_value(unknown, None, Some(m53f_swap())), Some(expected));
+        assert_eq!(legacy.sdl_mappings, [raw]);
+        assert!(legacy.sdl_mapping_evidence.is_empty());
     }
 
 }

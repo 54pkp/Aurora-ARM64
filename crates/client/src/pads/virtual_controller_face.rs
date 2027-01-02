@@ -147,4 +147,71 @@ mod tests {
         assert_eq!(explicit.remap_xinput_mask(physical_mask), physical_mask);
         assert_eq!(inherited.remap_xinput_mask(physical_mask), 0x2000 | 0x8000 | 0x0400 | 0x0001);
     }
+    #[test]
+    fn m57f_saved_face_switch_keeps_prompts_and_distinct_manual_and_missing_bindings() {
+        use super::super::emulation::{EmulatedDevice, EmulationProfile, FaceButton, GlyphSet};
+        use crate::{Control, LayoutDocument, Output};
+        use FaceButton::{South, East, West, North};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILENAME);
+        let mut doc = LayoutDocument::automatic();
+        doc.set_binding(Control::A, &Output::Pad(Control::LB));
+        doc.set_binding(Control::B, &Output::Unassigned);
+        doc.set_binding(Control::X, &Output::Pad(Control::RB));
+        // Y is genuinely absent (not an explicit Unassigned). Do not invent a
+        // binding or use the face-label preference to rewrite manual outputs.
+        let saved_doc = doc.write();
+        let faces = [South, East, West, North];
+        let bits = [0x1000, 0x2000, 0x4000, 0x8000];
+        let controls = [Control::A, Control::B, Control::X, Control::Y];
+        for global in [XboxABXY, NintendoABXY, XboxABXY] {
+            let source = serde_json::json!({
+                "schema_version":1, "global_face_layout":global,
+                "games":{
+                    "101":{"target":"xbox_series","face_layout":"XboxABXY"},
+                    "202":{"target":"xbox_360","face_layout":null},
+                    "303":{"target":"xbox_360","face_layout":"NintendoABXY"}
+                }
+            });
+            std::fs::write(&path, serde_json::to_vec(&source).unwrap()).unwrap();
+            for (app, expected) in [(101, XboxABXY), (202, global), (303, NintendoABXY), (404, global)] {
+                let layout = load_saved_face_layout_from_path(&path, app).unwrap();
+                assert_eq!(layout, expected);
+                let swapped = expected == NintendoABXY;
+                let indices = if swapped { [1,0,3,2] } else { [0,1,2,3] };
+                let labels = if swapped { ["B","A","Y","X"] } else { ["A","B","X","Y"] };
+                for target in [EmulatedDevice::Xbox360, EmulatedDevice::XboxSeries, EmulatedDevice::Xbox360] {
+                    let profile = EmulationProfile::for_device(target)
+                        .with_nintendo_face_swap(layout.is_swapped());
+                    let glyph = profile.effective_glyph_labels();
+                    let descriptor = profile.to_inputplumber_descriptor().unwrap();
+                    assert_eq!([glyph.south,glyph.east,glyph.west,glyph.north], labels);
+                    assert_eq!(profile.effective_glyph_set(), if swapped {GlyphSet::Nintendo} else {GlyphSet::Xbox});
+                    assert_eq!(descriptor.face_layout_swapped, swapped);
+                    assert_eq!(descriptor.button_mappings.len(), if swapped {4} else {0});
+                    let restored = LayoutDocument::parse(&saved_doc).unwrap();
+                    let map = restored.legacy_map();
+                    let outputs = [Some(Output::Pad(Control::LB)),Some(Output::Unassigned),
+                        Some(Output::Pad(Control::RB)),None];
+                    for (i, face) in faces.into_iter().enumerate() {
+                        let destination = indices[i];
+                        let actual = profile.face_layout.remap_face(face);
+                        assert_eq!(actual, faces[destination]);
+                        assert_eq!(profile.face_layout.remap_xinput_mask(bits[i] | 0x0401),
+                            bits[destination] | 0x0401);
+                        if swapped {
+                            let mapping = &descriptor.button_mappings[i];
+                            assert_eq!(mapping.source, face.inputplumber_name());
+                            assert_eq!(mapping.target, actual.inputplumber_name());
+                        }
+                        assert_eq!(map.0.get(&controls[destination]).map(|v| v.as_slice()),
+                            outputs[destination].as_ref().map(std::slice::from_ref));
+                    }
+                    assert_eq!(restored.write(), saved_doc);
+                    assert_eq!(doc.write(), saved_doc);
+                }
+            }
+        }
+        assert_eq!(load_saved_face_layout_from_path(&path, 0), None);
+    }
 }

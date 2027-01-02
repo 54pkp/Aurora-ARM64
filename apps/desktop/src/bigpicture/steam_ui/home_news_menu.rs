@@ -842,6 +842,189 @@ mod article_return_tests {
     }
 
     #[test]
+    fn m57g_home_article_back_waits_for_same_app_gid_after_folded_projection() {
+        use super::*;
+
+        for replace_login in [false, true] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let view = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 650.0));
+            let rail = NewsRail::calibrated(36.0, 480.0, 1.42);
+            let card = |app_id, post_index, gid: &str| HomeNewsCard {
+                app_id,
+                post_index,
+                gid: gid.into(),
+                title: "Same title".into(),
+                summary: String::new(),
+                source_label: String::new(),
+                date_label: String::new(),
+                image_urls: vec![],
+            };
+            let mut model = HomeModel {
+                installed_ready: true,
+                carousel: vec![],
+                active_tab: HomeTab::WhatsNew,
+                show_whats_new: true,
+                news_loading: false,
+                news: vec![
+                    card(13, 0, "shared-gid"),
+                    card(7, 2, "shared-gid"),
+                    card(7, 3, "adjacent"),
+                ],
+                updates: vec![],
+                popular: vec![],
+                specials: HomeSpecials::Inactive,
+                online_friends_count: 0,
+                friends: vec![],
+                friend_owner: None,
+                friend_favorites: vec![],
+                friend_activity: HomeFriendActivity::Inactive,
+                recommended: vec![],
+                store_scope: None,
+                store_unconfirmed: false,
+            };
+            let observe = |cards: &[HomeNewsCard], login_epoch, pending, missing_return_origin| {
+                HomeNewsLive {
+                    scope_valid: true,
+                    online: true,
+                    pending,
+                    failed: false,
+                    exhausted: false,
+                    owner: 42,
+                    login_epoch,
+                    country: "us".into(),
+                    language: "english",
+                    articles: cards
+                        .iter()
+                        .map(|c| (c.app_id, c.post_index, c.gid.clone()))
+                        .collect(),
+                    missing_return_origin,
+                }
+            };
+            let mut bp = BigPicture::default();
+            bp.tab = Tab::Home;
+            bp.page_focus_epoch = 20;
+            let original = observe(&model.news, 9, false, None);
+            bp.focus.current = Some(news_card_id(Some(&original), &model.news[1]));
+            let raw = || egui::RawInput {
+                screen_rect: Some(view),
+                focused: true,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw(), |ui| {
+                begin_home_open_frame(
+                    &bp,
+                    ui,
+                    view,
+                    HomeTab::WhatsNew,
+                    Some((42, 7)),
+                    1.42,
+                    false,
+                    false,
+                );
+                let rect = Rect::from_min_size(
+                    pos2(64.0, 100.0),
+                    egui::vec2(rail.card_w, rail.img_h + rail.meta_h),
+                );
+                remember_article(
+                    ui,
+                    &original,
+                    &model,
+                    1,
+                    rect,
+                    view,
+                    rail.left,
+                    rail.card_w + rail.gap,
+                );
+                seal_article(ui.ctx(), 21, 7, 2, "shared-gid");
+            });
+            textures.finish(&mut out);
+
+            // Exact root Back receipt after the reader; the cached old ordinal
+            // is now occupied by another story. Neither it, the same GID from
+            // another app, nor a missing receipt from that app may take focus.
+            bp.page_focus_epoch = 24;
+            bp.home_news_back = Some((21, 24));
+            bp.focus.current = Some(HomeTab::WhatsNew.id());
+            model.news = vec![
+                card(7, 2, "replacement"),
+                card(13, 0, "shared-gid"),
+                card(7, 3, "adjacent"),
+            ];
+            model.news_loading = true;
+            let incomplete = observe(&model.news, 9, true, Some((13, "shared-gid".into())));
+            let mut out = ctx.run_ui(raw(), |ui| {
+                begin_home_open_frame(
+                    &bp,
+                    ui,
+                    view,
+                    HomeTab::WhatsNew,
+                    Some((42, 7)),
+                    1.42,
+                    false,
+                    false,
+                );
+                assert!(!restore_article(
+                    &mut bp,
+                    ui,
+                    Some(&incomplete),
+                    &model,
+                    rail,
+                    144.0,
+                    view
+                ));
+                assert_eq!(bp.focus.current, Some(HomeTab::WhatsNew.id()));
+                assert_eq!(bp.scroller("page").pos, 0.0);
+                assert_eq!(
+                    article_return_origin(&bp, ui.ctx(), (42, 7)),
+                    Some((7, "shared-gid".into()))
+                );
+            });
+            textures.finish(&mut out);
+
+            model.news.push(card(7, 9, "shared-gid"));
+            model.news_loading = false;
+            let current = observe(&model.news, if replace_login { 10 } else { 9 }, false, None);
+            let expected = news_card_id(Some(&current), &model.news[3]);
+            let mut out = ctx.run_ui(raw(), |ui| {
+                begin_home_open_frame(
+                    &bp,
+                    ui,
+                    view,
+                    HomeTab::WhatsNew,
+                    Some((42, 7)),
+                    1.42,
+                    false,
+                    false,
+                );
+                assert_eq!(
+                    restore_article(&mut bp, ui, Some(&current), &model, rail, 144.0, view),
+                    !replace_login
+                );
+                assert_eq!(
+                    bp.focus.current,
+                    Some(if replace_login {
+                        HomeTab::WhatsNew.id()
+                    } else {
+                        expected
+                    })
+                );
+                assert_eq!(
+                    article_return_origin(&bp, ui.ctx(), (42, 7)),
+                    None,
+                    "a restored or retired visit cannot fire a second time"
+                );
+                if !replace_login {
+                    let x = rail.left + 3.0 * (rail.card_w + rail.gap)
+                        - bp.scroller("steam-home-news").pos;
+                    assert!(x < rail.left + rail.width && x + rail.card_w > rail.left);
+                }
+            });
+            textures.finish(&mut out);
+        }
+    }
+
+    #[test]
     fn w52_home_article_return_preserves_partial_card_but_reveals_when_resized_offscreen() {
         for scale in [0.85, 1.0, 1.42, 1.5, 2.0] {
             let (extent, view) = (300.0 * scale, 540.0 * scale);

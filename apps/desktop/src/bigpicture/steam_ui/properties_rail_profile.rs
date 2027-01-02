@@ -875,4 +875,145 @@ mod tests {
         assert_eq!(frame(b,edge(true)).0,None);
         assert_eq!(frame(b,edge(false)).0,Some(target),"fresh same-owner click remains valid");
     }
+
+    #[test]
+    fn m57g_visible_rail_focus_after_capability_and_title_change_at_150_percent() {
+        use super::super::{
+            GamePropertiesTab, PropertiesRailVisit, PropertyLanguageAccess,
+            compute_properties_layout, paint_properties_left_rail_scoped,
+            reconcile_property_focus, visible_property_tabs_for_capabilities,
+        };
+        use crate::bigpicture::{focus::Focus, steam_skin::SpPalette};
+        use egui::{Id, RawInput, Rect, Shape, ViewportId, pos2, vec2};
+
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut focus = Focus::default();
+        let mut active = GamePropertiesTab::Workshop;
+        let visit = PropertiesRailVisit {
+            owner: 7, login: 2, connection: 3, visit: 1,
+            arrived: 1_f64.to_bits(), viewport: ViewportId::ROOT,
+        };
+        let (app, language) = (42, Id::unique(("bp-manage-language", 42_u32)));
+        let old = "Original old title ".repeat(20);
+        let new = "Replacement fixture title with room to clip ".repeat(20);
+        let mut frame = |focus: &mut Focus, active: &mut GamePropertiesTab, title: &str,
+                         (dlc, workshop): (bool, bool), scale, width, height,
+                         current, press| {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height));
+            let layout = compute_properties_layout(screen.shrink2(vec2(0.0, 40.0 * scale)), scale);
+            let mut raw = RawInput { screen_rect: Some(screen), ..Default::default() };
+            raw.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.42);
+            let mut evidence = None;
+            let mut out = ctx.run_ui(raw, |ui| {
+                let tabs = visible_property_tabs_for_capabilities(dlc, workshop, false);
+                focus.current = Some(current);
+                focus.begin(ui, None, press);
+                let rebased = reconcile_property_focus(
+                    focus, active, tabs, language, PropertyLanguageAccess::Hidden,
+                );
+                let selected = paint_properties_left_rail_scoped(
+                    ui, focus, layout, (app, title), *active, tabs, false,
+                    (scale, scale), Existing, Some(visit),
+                );
+                if let Some(tab) = selected {
+                    *active = tab;
+                }
+                let current = focus.current.expect("live rail focus");
+                let rect = ctx.read_response(current).expect("focused row registered this frame").interact_rect;
+                assert!(rect.is_positive() && layout.nav_rect.contains_rect(rect));
+                assert!((rect.height() - 44.0).abs() < 0.01 || rect.height() > 44.0);
+                assert_eq!(focus.exists(GamePropertiesTab::Dlc.id()), dlc);
+                assert_eq!(focus.exists(GamePropertiesTab::Workshop.id()), workshop);
+                assert!(!focus.exists(GamePropertiesTab::Shortcut.id()));
+                evidence = Some((rebased, selected, current, rect, focus.take_press()));
+                focus.end(&[GamePropertiesTab::General.id()], active.id());
+            });
+            textures.finish(&mut out);
+            let (rebased, selected, current, rect, pending) = evidence.unwrap();
+            let (title_clip, title_shape) = out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(text) if text.galley.text() == title => Some((s.clip_rect, text)),
+                _ => None,
+            }).expect("current title painter");
+            assert!(title_shape.galley.elided && title_shape.galley.rows.len() == 1);
+            assert_eq!(title_clip.right(), layout.content_rect.left());
+            assert!(title_shape.pos.y + title_shape.galley.size().y <= rect.top());
+            assert!(!out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+                if t.galley.text() == (if title == old { &new } else { &old }))));
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r)
+                if r.fill == SpPalette::BLUE_8 && r.rect.top() == rect.top()
+                && (r.rect.bottom() - rect.bottom()).abs() < 0.01
+                && s.clip_rect.contains_rect(r.rect))), "visible active rail marker");
+            (rebased, selected, current, pending)
+        };
+
+        let general = GamePropertiesTab::General;
+        let workshop = GamePropertiesTab::Workshop;
+        let compatibility = GamePropertiesTab::Compatibility;
+        assert_eq!(
+            frame(&mut focus, &mut active, &old, (false, true), 1.0, 1020.0, 485.0,
+                workshop.id(), false),
+            (false, None, workshop.id(), false),
+        );
+        // Same-size membership swaps Workshop for DLC. The hidden row's A
+        // cannot enter that replacement or the visible General page.
+        assert_eq!(
+            frame(&mut focus, &mut active, &new, (true, false), 1.5, 610.0, 350.0,
+                workshop.id(), true),
+            (true, None, general.id(), false),
+        );
+        assert_eq!(active, general);
+        // An unavailable General language control is independent of rail
+        // membership: it must not donate its A to the still-present rail.
+        assert_eq!(
+            frame(&mut focus, &mut active, &new, (true, false), 1.5, 610.0, 350.0,
+                language, true),
+            (true, None, general.id(), false),
+        );
+        active = compatibility;
+        assert_eq!(
+            frame(&mut focus, &mut active, &new, (true, false), 1.5, 610.0, 350.0,
+                compatibility.id(), true),
+            (false, Some(compatibility), compatibility.id(), false),
+            "fresh A remains valid on the fully visible live row",
+        );
+    }
+
+
+    #[test]
+    fn m57g_cloud_scope_loss_drains_held_release_before_live_focus_can_rearm() {
+        use super::super::general_cloud_switch_ready;
+        use egui::{Event, Id, Modifiers, PointerButton, RawInput, Rect, pos2, vec2};
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(520.0, 350.0));
+        let row = Rect::from_min_size(pos2(150.0, 80.0), vec2(280.0, 68.0));
+        let id = Id::unique("m57g-synthetic-cloud-control");
+        let stamp = Id::unique(("m57g-cloud-visit", 42_u32, 1_u64));
+        let edge = |pressed| Event::PointerButton {
+            pos: row.center(), button: PointerButton::Primary, pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let mut frame = |scope, events| {
+            let mut ready = false;
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(clip), events, ..Default::default() }, |ui| {
+                ready = general_cloud_switch_ready(ui, id, row, clip, scope);
+            });
+            textures.finish(&mut out);
+            ready
+        };
+        assert!(!frame(Some(stamp), vec![]));
+        assert!(frame(Some(stamp), vec![]));
+        // Sync/disconnection removes the live scope while contact is down.
+        // Even an identical later receipt cannot borrow the old registration.
+        assert!(!frame(None, vec![edge(true)]));
+        assert!(!frame(Some(stamp), vec![]));
+        assert!(!frame(Some(stamp), vec![edge(false)]));
+        assert!(frame(Some(stamp), vec![]), "neutral current-scope paint re-arms");
+        assert!(!frame(None, vec![]));
+        assert!(!frame(Some(stamp), vec![]), "no carried visual lease after leaving");
+    }
+
 }

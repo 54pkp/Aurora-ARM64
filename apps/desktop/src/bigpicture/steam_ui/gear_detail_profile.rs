@@ -343,4 +343,109 @@ mod tests {
         assert!(!build_gear_menu_rows(&soundtrack,root).iter().any(|r|
             matches!(r.key,"properties"|"manage"|"controller"|"uninstall")));
     }
+
+    #[test]
+    fn m57g_manage_back_restores_its_exact_opener_after_installed_rows_disappear() {
+        use super::super::{
+            GameGearMenuModel, GameGearMenuState, GearHostAction, GearHostModel,
+            GearHostReceipt, GearHostState, GearMenuView, build_gear_menu_rows,
+            gear_rendered_row_id, gear_storage_selection_retired,
+            gear_uninstall_selection_retired,
+        };
+        use crate::bigpicture::input::Press;
+        use egui::Id;
+
+        let app = 710_045;
+        let owner = 70;
+        let root = GearMenuView::Root;
+        let child = GearMenuView::Manage;
+        let make_host = |state, primary, can_uninstall| GearHostModel {
+            state,
+            primary: Some(primary),
+            show_primary: true,
+            can_uninstall,
+            receipt: GearHostReceipt {
+                key: Id::unique(("m57g-host-fixture", state)),
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                volume: None,
+            },
+        };
+        let installed = GameGearMenuModel {
+            app_id: app,
+            title: "Property fixture with a long title ".repeat(12),
+            detail_gear: true,
+            gap6_keyboard_play: None,
+            host: Some(make_host(GearHostState::Installed, GearHostAction::Play, true)),
+            storage: None,
+            is_soundtrack: false,
+            installed: true,
+            favorite: false,
+            hidden: false,
+            private: None,
+            can_open_controller: true,
+            can_manage_controller_defaults: true,
+            can_reset_controller_defaults: false,
+            can_move_install: true,
+            has_multiple_copies: false,
+            can_manage_local_collections: true,
+            local_collections: Vec::new(),
+            steam_account: owner,
+            steam_static_rows: Vec::new(),
+            steam_read_only_collections: Vec::new(),
+        };
+        let absent = GameGearMenuModel {
+            host: Some(make_host(GearHostState::Absent, GearHostAction::Install, false)),
+            installed: false,
+            can_move_install: false,
+            can_open_controller: false,
+            can_manage_controller_defaults: false,
+            can_manage_local_collections: false,
+            ..installed.clone()
+        };
+        let row = |model: &GameGearMenuModel, view, key| {
+            build_gear_menu_rows(model, view).iter().enumerate().find(|(_, row)| row.key == key)
+                .map(|(index, row)| (index, gear_rendered_row_id(model, view, row, index)))
+        };
+        let (old_index, manage) = row(&installed, root, "manage").expect("old Manage opener");
+        let (new_index, surviving) = row(&absent, root, "manage").expect("new Manage opener");
+        assert_ne!(old_index, new_index, "change the real ordinal rather than just a label");
+        assert_eq!(manage, surviving);
+        let root_properties = row(&absent, root, "properties").unwrap().1;
+        assert_ne!(root_properties, manage);
+        assert!(row(&absent, child, "properties").is_none());
+
+        let old_child = build_gear_menu_rows(&installed, child);
+        let new_child = build_gear_menu_rows(&absent, child);
+        let installed_copy = row(&installed, child, "browse").unwrap().1;
+        let uninstall = row(&installed, child, "uninstall").unwrap().1;
+        assert!(!gear_storage_selection_retired(app, child, Some(installed_copy), &old_child));
+        assert!(gear_storage_selection_retired(app, child, Some(installed_copy), &new_child));
+        assert!(gear_uninstall_selection_retired(app, child, Some(uninstall), &new_child));
+        assert_eq!(new_child.last().unwrap().key, "back");
+
+        let mut state = GameGearMenuState::new(app, 0.0);
+        state.observe_login(owner, 1);
+        state.focus.current = Some(manage);
+        state.scroll.pos = 18.0;
+        state.scroll.target = 21.0;
+        state.push_submenu(child, manage);
+        assert_eq!(state.view, child);
+        assert!(state.focus.current.is_none() && state.scroll.pos == 0.0,
+            "the original root cannot donate focus or scroll to its child");
+        state.focus.current = Some(installed_copy);
+        assert!(!state.handle_press(Press::A, 1.0));
+        assert!(state.pending_press);
+        assert!(!state.handle_press(Press::B, 1.0), "first B stays inside Gear");
+        assert_eq!(state.view, root);
+        assert_eq!(state.focus.current, Some(surviving));
+        assert_eq!((state.scroll.pos, state.scroll.target), (18.0, 21.0));
+        assert!(!state.handle_press(Press::A, 1.0));
+        assert!(!state.pending_press, "same Back batch must not activate a different menu");
+        assert!(!state.take_accepted_confirm());
+        assert!(state.handle_press(Press::B, 2.0), "second B closes only the current root");
+
+        let replacement = GameGearMenuModel { app_id: app + 1, ..absent };
+        assert_ne!(row(&replacement, root, "manage").unwrap().1, manage);
+    }
+
 }

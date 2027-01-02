@@ -429,21 +429,57 @@ static DIAGNOSTIC_GAIN_REVISION: std::sync::atomic::AtomicU64 =
 // Record Off boundaries at the configuration writers, even if Off/On
 // both happen between samples. A device calibration revokes only that key.
 static GAME_GLOBAL_OFF: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static GAME_DEFAULT_OFF: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static GAME_PAD_OFF: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeMap<String,u64>>> =
+static GAME_CALIBRATION_EPOCHS: std::sync::LazyLock<std::sync::Mutex<GameCalibrationEpochs>> =
     std::sync::LazyLock::new(Default::default);
+
+#[derive(Default)]
+struct GameCalibrationEpochs {
+    default_off: u64,
+    pads: std::collections::BTreeMap<String, GamePadEpoch>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct GamePadEpoch {
+    scoped_off: u64,
+    inherited_off_at_override: u64,
+}
+
+impl GameCalibrationEpochs {
+    fn publish(&mut self, old: &super::ControllerSettings, new: &super::ControllerSettings) {
+        let inherited_before = self.default_off;
+        if old.calibration.rumble_enabled && !new.calibration.rumble_enabled {
+            self.default_off = self.default_off.saturating_add(1);
+        }
+        for key in old.device_calibrations.keys().chain(new.device_calibrations.keys())
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            if inherited_before != 0 && !old.device_calibrations.contains_key(key)
+                && new.device_calibrations.contains_key(key)
+            {
+                // An explicit On must not recreate an epoch from before a
+                // default Off. Take the old inherited stamp; a default Off
+                // written atomically with explicit On never affected this pad.
+                self.pads.entry(key.clone()).or_default().inherited_off_at_override =
+                    inherited_before;
+            }
+            if old.calibration_for(key).rumble_enabled && !new.calibration_for(key).rumble_enabled {
+                let pad = self.pads.entry(key.clone()).or_default();
+                pad.scoped_off = pad.scoped_off.saturating_add(1);
+            }
+        }
+    }
+
+    fn stamp(&self, key: &str, explicit: bool) -> (u64, u64) {
+        let pad = self.pads.get(key).copied().unwrap_or_default();
+        let inherited_off = if explicit { pad.inherited_off_at_override } else { self.default_off };
+        (pad.scoped_off, inherited_off)
+    }
+}
 
 pub(super) fn game_rumble_off() { advance_gain_revision(&GAME_GLOBAL_OFF); }
 
 pub(super) fn game_calibration_changed(old: &super::ControllerSettings, new: &super::ControllerSettings) {
-    if old.calibration.rumble_enabled && !new.calibration.rumble_enabled { advance_gain_revision(&GAME_DEFAULT_OFF); }
-    let mut epochs = GAME_PAD_OFF.lock().unwrap_or_else(|e| e.into_inner());
-    for key in old.device_calibrations.keys().chain(new.device_calibrations.keys()).collect::<std::collections::BTreeSet<_>>() {
-        if old.calibration_for(key).rumble_enabled && !new.calibration_for(key).rumble_enabled {
-            let entry = epochs.entry(key.clone()).or_default();
-            *entry = entry.saturating_add(1);
-        }
-    }
+    GAME_CALIBRATION_EPOCHS.lock().unwrap_or_else(|e| e.into_inner()).publish(old, new);
 }
 
 pub(super) fn game_policy(key: &str) -> ((u64,u64,u64), RumbleConfig, bool) {
@@ -451,10 +487,9 @@ pub(super) fn game_policy(key: &str) -> ((u64,u64,u64), RumbleConfig, bool) {
     let cfg = super::settings_lock().lock().unwrap_or_else(|e| e.into_inner());
     let ergo = super::ergonomics_lock().lock().unwrap_or_else(|e| e.into_inner());
     let global = GAME_GLOBAL_OFF.load(std::sync::atomic::Ordering::Acquire);
-    let local = GAME_PAD_OFF.lock().unwrap_or_else(|e| e.into_inner()).get(key).copied().unwrap_or_default();
-    let default = if cfg.device_calibrations.contains_key(key) { 0 } else {
-        GAME_DEFAULT_OFF.load(std::sync::atomic::Ordering::Acquire)
-    };
+    let key = key.trim();
+    let (local, default) = GAME_CALIBRATION_EPOCHS.lock().unwrap_or_else(|e| e.into_inner())
+        .stamp(key, cfg.device_calibrations.contains_key(key));
     ((global,local,default), ergo.rumble, [global,local,default].into_iter().all(|v| v != u64::MAX)
         && cfg.calibration_for(key).rumble_enabled)
 }
@@ -884,6 +919,101 @@ fn m48x_large_game_pulse_rescales_in_place_but_stop_cannot_leave_a_fallback() {
     });
     assert_eq!((result, plays), (MotorWrite::Blocked, 0),
         "even a successful in-place stop must fence the deferred replay");
+}
+
+#[cfg(test)]
+#[test]
+fn m57m_inherited_off_survives_explicit_on_and_fences_both_transports() {
+    use crate::vpad::LinkRecovery;
+    use std::sync::atomic::Ordering;
+
+    for restore_default_first in [false, true] {
+        let mut epochs = GameCalibrationEpochs::default();
+        let mut inherited = super::ControllerSettings::default();
+        inherited.calibration.rumble_enabled = true;
+        let mut off = inherited.clone();
+        off.calibration.rumble_enabled = false;
+        let (local, default) = epochs.stamp("old", false);
+        let before = (0, local, default);
+
+        let t = Instant::now();
+        let now = t + Duration::from_millis(100);
+        let raw = (1000, 2000);
+        let mut origin = LinkRecovery::default();
+        assert!(!origin.prepare_game_poll(before, true));
+        let (ticket, motors, edge) = origin.observe_game(Some((raw, true)), before, |r| r).unwrap();
+        let source = MotorSource::Game { origin: 3, ticket };
+        assert!(edge);
+        let mut sdl = AcceptedMotor::default();
+        let mut evdev = AcceptedMotor::default();
+        assert!(sdl.write(source, MotorTransport::Sdl, motors, 5000, t, || Some(t)).accepted());
+        let MotorWrite::Accepted(Some(serial)) =
+            evdev.write(source, MotorTransport::Evdev, motors, 5000, t, || Some(t))
+        else { panic!("expected accepted effect"); };
+        let signal = origin.owner_signal().unwrap();
+        evdev.bind_game(source, signal.clone());
+        let queued_refresh = evdev.cursor();
+
+        epochs.publish(&inherited, &off);
+        let old = if restore_default_first {
+            epochs.publish(&off, &inherited);
+            &inherited
+        } else { &off };
+        let mut next = old.clone();
+        next.set_device_calibration("old", inherited.calibration);
+        epochs.publish(old, &next);
+        assert!(next.calibration_for("old").rumble_enabled);
+        let (local, default) = epochs.stamp("old", true);
+        let after = (0, local, default);
+        let policy = |_, ticket| {
+            let (accepted, raw) = origin.game_evidence(ticket)?;
+            (accepted == after).then_some(raw)
+        };
+        let mut commands = Vec::new();
+        sdl.reconcile_game(now, policy, |motors, ms| { commands.push((motors, ms)); true });
+        evdev.reconcile_game(now, policy, |_, _| panic!("evdev erases only its own effect"));
+        assert_eq!(commands, [((0, 0), 0)]);
+        assert_eq!(evdev.evdev_motors(serial, now), None);
+        assert_eq!(evdev.write_pending_evdev(queued_refresh, source, raw, 5000, now,
+            || panic!("stale uploaded refresh must not play")), MotorWrite::Blocked);
+        assert!(origin.prepare_game_poll(after, true));
+        assert!(!signal.load(Ordering::Acquire));
+        assert!(origin.observe_game(Some((raw, false)), after, |r| r).is_none());
+        let (fresh, _, edge) = origin.observe_game(Some((raw, true)), after, |r| r).unwrap();
+        assert!(edge && fresh != ticket);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m57m_inherited_off_does_not_interrupt_an_unaffected_explicit_pad() {
+    let mut epochs = GameCalibrationEpochs::default();
+    let mut start = super::ControllerSettings::default();
+    start.calibration.rumble_enabled = true;
+    start.set_device_calibration("existing", start.calibration);
+    let initial = epochs.stamp("existing", true);
+    // Keep a nonzero inherited stamp so this also detects accidentally using
+    // the newly published default Off instead of the pad's prior stamp.
+    let mut earlier_off = start.clone();
+    earlier_off.calibration.rumble_enabled = false;
+    epochs.publish(&start, &earlier_off);
+    epochs.publish(&earlier_off, &start);
+    let atomic_before = epochs.stamp("atomic", false);
+    assert_ne!(atomic_before, (0, 0));
+    let mut next = start.clone();
+    next.calibration.rumble_enabled = false;
+    next.set_device_calibration("atomic", start.calibration);
+    epochs.publish(&start, &next);
+    assert_eq!(epochs.stamp("existing", true), initial);
+    assert_eq!(epochs.stamp("atomic", true), atomic_before);
+    assert_ne!(epochs.stamp("still-inherited", false), atomic_before);
+
+    let mut local_off = next.clone();
+    local_off.set_device_calibration("atomic", next.calibration);
+    epochs.publish(&next, &local_off);
+    epochs.publish(&local_off, &next);
+    assert_ne!(epochs.stamp("atomic", true), atomic_before);
+    assert_eq!(epochs.stamp("existing", true), initial);
 }
 
 #[cfg(test)]

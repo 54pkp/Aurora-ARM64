@@ -345,3 +345,58 @@ mod m53a_shifted_same_second_cut {
         }
     }
 }
+
+#[cfg(test)]
+mod m57h_cancelled_restore_paging {
+    use super::*;
+
+    #[test]
+    fn cancelled_restore_keeps_the_exact_cut_across_same_second_and_previous_second_retries() {
+        let (mut actor, mut view) = (Window::default(), Window::default());
+        let recent = actor.recent(10, 4, 20, 40).unwrap();
+        assert!(view.observe(recent));
+        for reader in [&mut actor, &mut view] {
+            assert_eq!(reader.finish(recent, Some((80, 2)), true, true), Some(true));
+        }
+
+        let start = view.at((80, 2)).unwrap();
+        let restore = actor.older(start, 41).unwrap();
+        assert!(view.observe(restore));
+        for reader in [&mut actor, &mut view] {
+            // A cancelled fetch is the host's failed-read boundary, not an
+            // accepted empty page or a new cursor. Expose only the original cut.
+            assert_eq!(reader.finish(restore, None, false, false), Some(false));
+            assert_eq!(reader.view(), (Some((80, 2)), true, Some(41)));
+            assert_eq!(reader.revision(), Some(40));
+            assert_eq!(reader.at((80, 2)), Some(start));
+            assert_eq!(reader.at((80, 1)), None);
+        }
+
+        let retry = actor.older(view.at((80, 2)).unwrap(), 42).unwrap();
+        assert!(view.observe(retry));
+        for reader in [&mut actor, &mut view] {
+            // Delayed result from the cancelled request must not end an
+            // active retry, even if its page would itself look well-formed.
+            assert_eq!(reader.finish(restore, Some((79, 9)), false, true), None);
+            assert!(reader.pending(retry));
+            assert_eq!(reader.finish(retry, Some((80, 0)), true, true), Some(true));
+            assert_eq!(reader.view(), (Some((80, 0)), true, None));
+            assert_eq!(reader.revision(), Some(42));
+            assert_eq!(reader.older(start, 43), None);
+        }
+
+        let zero = view.at((80, 0)).unwrap();
+        let previous = actor.older(zero, 43).unwrap();
+        assert!(view.observe(previous));
+        for reader in [&mut actor, &mut view] {
+            // Across seconds time dominates the ordinal, even at extremes.
+            assert_eq!(
+                reader.finish(previous, Some((79, u32::MAX)), true, true),
+                Some(true)
+            );
+            assert_eq!(reader.view(), (Some((79, u32::MAX)), true, None));
+            assert_eq!(reader.revision(), Some(43));
+            assert_eq!(reader.at((80, 0)), None);
+        }
+    }
+}

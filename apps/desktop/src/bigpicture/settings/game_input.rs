@@ -274,15 +274,10 @@ impl PolicyRead {
             .then_some(VirtualReviewChoice::InheritFace)
     }
     pub(in crate::bigpicture) fn effective_face(&self) -> FaceButtonLayout {
-        use client::device_emulation::FaceButtonLayout::{Xbox, Nintendo};
-        match self.device.face_layout {
-            Some(Xbox) => FaceButtonLayout::XboxABXY,
-            Some(Nintendo) => FaceButtonLayout::NintendoABXY,
-            None => self.review.face_layout(),
-        }
+        device_face_layout_override(&self.device).unwrap_or_else(|| self.review.face_layout())
     }
     pub(in crate::bigpicture) fn device_face_override(&self) -> bool {
-        self.device.face_layout.is_some()
+        device_face_layout_override(&self.device).is_some()
     }
 }
 
@@ -1368,14 +1363,35 @@ pub(in crate::bigpicture) fn face_layout_label(layout: FaceButtonLayout) -> &'st
     }
 }
 
-pub(in crate::bigpicture) fn effective_game_face_label(app_id: model::AppId) -> &'static str {
-    use client::device_emulation::FaceButtonLayout::{Xbox, Nintendo};
-    match client::device_emulation::effective_policy(app_id).face_layout {
-        Some(Xbox) => face_layout_label(FaceButtonLayout::XboxABXY),
-        Some(Nintendo) => face_layout_label(FaceButtonLayout::NintendoABXY),
-        None => face_layout_label(virtual_face_layout(app_id)),
+// Match the launch policy's precedence without treating preset defaults as
+// explicit: the saved face preference still outranks a non-Custom preset default.
+// A Custom value is authoritative only when the effective environment emits an
+// exact supported SDL convention. Unknown custom values retain the saved readout.
+fn device_face_layout_override(
+    policy: &client::device_emulation::DeviceEmulationPolicy,
+) -> Option<FaceButtonLayout> {
+    use client::device_emulation::{
+        DeviceEmulationPreset, FaceButtonLayout::{Xbox, Nintendo}, ENV_SDL_BUTTON_LABELS,
+    };
+    match policy.face_layout {
+        Some(Xbox) => Some(FaceButtonLayout::XboxABXY),
+        Some(Nintendo) => Some(FaceButtonLayout::NintendoABXY),
+        None if policy.preset == DeviceEmulationPreset::Custom => {
+            match policy.base_env_overrides().get(ENV_SDL_BUTTON_LABELS).map(String::as_str) {
+                Some("0") => Some(FaceButtonLayout::XboxABXY),
+                Some("1") => Some(FaceButtonLayout::NintendoABXY),
+                _ => None,
+            }
+        }
+        None => None,
     }
 }
+
+pub(in crate::bigpicture) fn effective_game_face_label(app_id: model::AppId) -> &'static str {
+    let policy = client::device_emulation::effective_policy(app_id);
+    face_layout_label(device_face_layout_override(&policy).unwrap_or_else(|| virtual_face_layout(app_id)))
+}
+
 
 /// A preference describes an emulated interface, not an observed physical sensor.
 pub(in crate::bigpicture) fn target_capability_hint(target: EmulatedDevice) -> &'static str {
@@ -2364,6 +2380,102 @@ mod tests {
         assert_eq!(loaded.resolved_target(999, EmulatedDevice::DeckUhid), EmulatedDevice::Xbox360);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+
+    #[test]
+    fn m58k_custom_canonical_device_face_overrides_saved_labels_and_owns_properties() {
+        use client::device_emulation::{DeviceEmulationPolicy, ENV_SDL_BUTTON_LABELS};
+        use FaceButtonLayout::{NintendoABXY, XboxABXY};
+        for (saved, marker, expected) in [
+            (NintendoABXY, "0", XboxABXY),
+            (XboxABXY, "1", NintendoABXY),
+        ] {
+            let store = GameVirtualControllerStore {
+                global_face_layout: saved,
+                ..Default::default()
+            };
+            for per_game in [false, true] {
+                let mut store = store.clone();
+                if per_game {
+                    assert!(store.set_face_layout(42, saved));
+                }
+                let device = DeviceEmulationPolicy::custom(BTreeMap::from([
+                    (ENV_SDL_BUTTON_LABELS.into(), marker.into()),
+                ]));
+                assert_eq!(device.base_env_overrides()[ENV_SDL_BUTTON_LABELS], marker);
+                let read = PolicyRead {
+                    generation: 1, bytes: None,
+                    review: VirtualReviewSnapshot::new(&store, 42),
+                    default_target: None, device,
+                };
+                assert_eq!(read.effective_face(), expected);
+                assert!(read.device_face_override());
+                assert_eq!(read.face_scope_label(), t!("Per-game override"));
+                assert_eq!(read.face_reset_choice(), None);
+                assert_eq!(read.review.face_layout(), saved, "readout never rewrites the saved choice");
+            }
+        }
+    }
+
+    #[test]
+    fn m58k_explicit_layout_and_noncanonical_custom_preserve_previous_authority() {
+        use client::device_emulation::{DeviceEmulationPolicy, DeviceEmulationPreset, FaceButtonLayout as DeviceFace, ENV_SDL_BUTTON_LABELS};
+        use FaceButtonLayout::{NintendoABXY, XboxABXY};
+        for (saved, explicit, expected, owned) in [
+            (NintendoABXY, Some(DeviceFace::Xbox), XboxABXY, true),
+            (XboxABXY, Some(DeviceFace::Nintendo), NintendoABXY, true),
+            (NintendoABXY, None, NintendoABXY, false),
+            (XboxABXY, None, XboxABXY, false),
+        ] {
+            let mut store = GameVirtualControllerStore::default();
+            assert!(store.set_face_layout(42, saved));
+            let cases = [
+                (DeviceEmulationPreset::Custom, Some("01")),
+                (DeviceEmulationPreset::Custom, Some(" 1")),
+                (DeviceEmulationPreset::Custom, Some("true")),
+                (DeviceEmulationPreset::Custom, Some("")),
+                (DeviceEmulationPreset::Custom, Some("1\n")),
+                (DeviceEmulationPreset::Custom, None),
+                (DeviceEmulationPreset::NativeOdin3, Some("0")),
+                (DeviceEmulationPreset::SteamDeckOled, Some("1")),
+                (DeviceEmulationPreset::SteamDeckLcd, None),
+                (DeviceEmulationPreset::GenericLinuxHandheld, None),
+            ];
+            for (preset, marker) in cases {
+                let device = DeviceEmulationPolicy {
+                    preset, face_layout: explicit,
+                    custom_env: marker.map(|value| BTreeMap::from([
+                        (ENV_SDL_BUTTON_LABELS.into(), value.into()),
+                    ])).unwrap_or_default(),
+                };
+                let read = PolicyRead {
+                    generation: 1, bytes: None,
+                    review: VirtualReviewSnapshot::new(&store, 42),
+                    default_target: None, device,
+                };
+                assert_eq!(read.effective_face(), expected, "{preset:?}/{marker:?}");
+                assert_eq!(read.device_face_override(), owned);
+                assert_eq!(read.face_reset_choice(), (!owned).then_some(VirtualReviewChoice::InheritFace));
+            }
+        }
+        for (layout, marker, expected) in [
+            (DeviceFace::Xbox, "1", XboxABXY),
+            (DeviceFace::Nintendo, "0", NintendoABXY),
+        ] {
+            let device = DeviceEmulationPolicy::custom(BTreeMap::from([
+                (ENV_SDL_BUTTON_LABELS.into(), marker.into()),
+            ])).with_face_layout(layout);
+            assert_eq!(device.base_env_overrides()[ENV_SDL_BUTTON_LABELS], layout.sdl_button_labels_value());
+            let read = PolicyRead {
+                generation: 1, bytes: None,
+                review: VirtualReviewSnapshot::new(&GameVirtualControllerStore::default(), 42),
+                default_target: None, device,
+            };
+            assert_eq!(read.effective_face(), expected);
+            assert!(read.device_face_override());
+        }
+    }
+
 
     #[test]
     fn m5_game_face_labels_target_only_edit_and_explicit_override_round_trip_through_launch_loader() {
