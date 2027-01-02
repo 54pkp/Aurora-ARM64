@@ -649,4 +649,87 @@ mod tests {
         }
     }
 
+    #[test]
+    fn m56w_pinyin_selection_replacement_and_clipped_touch_follow_current_clusters() {
+        // Synthetic committed draft (not a command), and a distinct transient
+        // pinyin spelling. The shared leaf owns scalar geometry only; actual
+        // composition/commit ownership remains at the OSK caller.
+        let prefix = "fixture ".repeat(24);
+        let pinyin = "lu\u{0308}\u{030c}";
+        let selected = "u\u{0308}\u{030c}\u{1f469}\u{1f3fd}\u{200d}\u{1f4bb}";
+        let old = format!("{prefix}L{selected}Z");
+        let a = prefix.chars().count() + 1;
+        let b = a + selected.chars().count();
+        let selected_range = launcher_selection_bounds(&old, b - 1..a + 1).unwrap();
+        assert_eq!(selected_range, a..b);
+        assert_eq!(launcher_selection_bounds(&old, a + 1..b - 1), Some(a..b));
+        let cursor = ActivityCursor::capture(&old, a, Some(b), false);
+        assert!(cursor.current(&old));
+        assert_eq!((cursor.caret, cursor.anchor), (a, Some(b)));
+        let commit = "\u{7eff}\u{302b}\u{1f468}\u{200d}\u{1f4bb}";
+        let byte = |i| old.char_indices().nth(i).map_or(old.len(), |(n, _)| n);
+        let mut current = old.clone();
+        current.replace_range(byte(selected_range.start)..byte(selected_range.end), commit);
+        let end = a + commit.chars().count();
+        assert_eq!(current, format!("{prefix}L{commit}Z"));
+        assert!(!cursor.current(&current), "a prior selection cannot be reapplied");
+        assert_eq!(osk_cluster(&current, a + 1, false), Some((a, a + 2)));
+        assert_eq!(osk_cluster(&current, end - 1, false), Some((a + 2, end)));
+        assert_eq!(osk_cluster_spans(pinyin), [(0, 1), (1, 4)]);
+        let mut observations = 0usize;
+        for (scale, dpr) in [(1.0, 1.0), (1.42, 1.25), (1.5, 1.5)] {
+            for width in [76.0, 260.0] {
+                let ctx = egui::Context::default();
+                ctx.set_pixels_per_point(dpr);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                for (draft, starts) in [(&old, [a, a + 3, b]),
+                    (&current, [a, a + 2, end])] {
+                    for pair in starts.windows(2) {
+                        let mut measurements = Vec::new();
+                        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+                            let galley = ui.painter().layout_no_wrap(draft.clone(),
+                                egui::FontId::proportional(18.0 * scale), egui::Color32::WHITE);
+                            let field = egui::Rect::from_min_size(egui::pos2(70.0, 40.0),
+                                egui::vec2(width * scale, 43.0 * scale));
+                            let clip = field.intersect(egui::Rect::from_min_max(
+                                egui::pos2(field.left() + 11.0 * scale, field.top() + 2.0),
+                                egui::pos2(field.right() - 5.0 * scale, field.bottom() - 2.0)));
+                            let x = |i| galley.pos_from_cursor(egui::text::CCursor::new(i)).min.x;
+                            let stroke = 2.5;
+                            let origin = egui::pos2(visible_single_line_origin(
+                                field.left(), x(pair[1]), clip, stroke, stroke * 0.5),
+                                field.center().y - galley.size().y * 0.5);
+                            assert!(origin.x < field.left());
+                            for step in 0..=16 {
+                                let column = origin.x + x(pair[0])
+                                    + (x(pair[1]) - x(pair[0])) * step as f32 / 16.0;
+                                if column < clip.left() || column > clip.right() { continue; }
+                                for y in [clip.top() + 0.1, clip.center().y, clip.bottom() - 0.1] {
+                                    let picked = launcher_caret_from_paint(draft, &galley, origin,
+                                        egui::pos2(column, y));
+                                    let saved = ActivityCursor::capture(draft, picked, None, false);
+                                    measurements.push((picked, saved.caret, column, x(picked),
+                                        x(pair[0]), x(pair[1]), origin.x));
+                                }
+                            }
+                        });
+                        textures.finish(&mut frame);
+                        assert!(!measurements.is_empty(), "both widths must exercise actual visible hits");
+                        for (picked, saved, column, local, left, right, origin) in measurements {
+                            assert!(pair.contains(&picked), "hit split a committed cluster");
+                            assert_eq!(picked, saved);
+                            // On positive-width clusters, the nearest legal
+                            // shaped endpoint is the insertion stop. Tolerance
+                            // only covers floating-point ties, not text offset.
+                            let nearest = (column - origin - left).abs().min((column - origin - right).abs());
+                            assert!((column - origin - local).abs() <= nearest + 0.02);
+                            observations += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(observations >= 300);
+    }
+
 }

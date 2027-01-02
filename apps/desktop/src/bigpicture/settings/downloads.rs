@@ -1525,6 +1525,126 @@ mod extension_availability_tests {
         }).expect("the Steam launcher cap is a real editor, not a preset")
     }
 
+
+    #[test]
+    fn m56w_midnight_window_cancelled_cap_and_unit_reentry_keep_canonical_policy() {
+        use crate::builtin::downloads::admits_update;
+        let lang = i18n::Lang::French;
+        let mut s = DownloadSettings { region:"fixture".into(), connections:12,
+            schedule:true, schedule_from:23, schedule_to:0,
+            limit_bandwidth:true, limit_kbps:712, show_bits:false, ..Default::default() };
+        let observe = |prior: Option<DownloadScope>, state:&DownloadSettings| {
+            DownloadScope::next(prior, 17, true, 9)
+                .with_preference_origin(Some(DownloadPreferenceOrigin::from_settings(state)))
+        };
+        let make_offer = |scope:DownloadScope, state:&DownloadSettings| DownloadCapOffer {
+            scope, before:state.limit_kbps, unit:DownloadRateUnit::for_bits(state.show_bits), lang,
+        };
+        let admission = |state:&DownloadSettings, hm| {
+            admits_update(state.schedule.then_some((state.schedule_from,state.schedule_to)),hm)
+        };
+        let a = observe(None,&s);
+        let old = make_offer(a,&s);
+        assert!(old.editable());
+        assert_eq!(old.display(),"729,088 KB/s");
+        assert!(admission(&s,"23:59"));
+        assert!(!admission(&s,"00:00"),"end midnight is excluded");
+        assert_eq!(old.confirm("",s.clone(), |_| panic!("empty cap wrote")),DownloadCapConfirmation::Invalid);
+        // Cancel discards the invalid draft; no provider callback has run.
+        assert_eq!(s.limit_kbps,712);
+        let end = DownloadEdit::ScheduleHours {from:23,to:0,next_from:23,
+            next_to:download_hour_pick(0,ChoiceChange::Pick(1)).unwrap()};
+        assert!(end.apply(&mut s));
+        assert!(!end.apply(&mut s));
+        let b=observe(Some(a),&s);
+        assert!(!a.accepts_policy_origin(b));
+        assert!(admission(&s,"00:59") && !admission(&s,"01:00"));
+        assert_eq!(old.confirm("729,088",s.clone(), |_| panic!("old window offer wrote")),DownloadCapConfirmation::Stale);
+        assert!(DownloadEdit::ShowBits(false).apply(&mut s));
+        assert_eq!(s.limit_kbps,712);
+        let c=observe(Some(b),&s);
+        let bits=make_offer(c,&s);
+        assert_eq!(bits.display(),"5832,704 Kbps");
+        assert_eq!(old.confirm("729,088",s.clone(), |_| panic!("old unit offer wrote")),DownloadCapConfirmation::Stale);
+        assert_eq!(bits.confirm("",s.clone(), |_| panic!("empty bit draft wrote")),DownloadCapConfirmation::Invalid);
+        // A failed/abandoned edit and return to the exact old value cannot
+        // resurrect a retired list/editor generation.
+        assert!(DownloadEdit::ShowBits(true).apply(&mut s));
+        let d=observe(Some(c),&s);
+        assert!(DownloadEdit::ScheduleHours{from:23,to:1,next_from:23,next_to:0}.apply(&mut s));
+        let returned=observe(Some(d),&s);
+        assert!(old.matches(&s));
+        assert!(!a.accepts_policy_origin(returned));
+        assert_ne!(a.policy_key("to:23:0:1"),returned.policy_key("to:23:0:1"));
+        assert_eq!(make_offer(returned,&s).display(),"729,088 KB/s");
+        assert!(DownloadEdit::ShowBits(false).apply(&mut s));
+        let current=observe(Some(returned),&s);
+        let fresh=make_offer(current,&s);
+        let mut writes=0;
+        let mut seen=None;
+        let result=fresh.confirm("8008",s.clone(), |next| {
+            writes+=1;
+            assert_eq!(next.limit_kbps,977,"8008 Kbps is a ceiling, not rounded up");
+            assert_eq!((next.schedule_from,next.schedule_to),(23,0));
+            assert_eq!((next.region.as_str(),next.connections),("fixture",12));
+            // The selected value is not itself the returned authoritative value.
+            let actual=DownloadSettings {limit_kbps:976,..next};
+            seen=Some(actual.clone());actual
+        });
+        assert_eq!(writes,1);
+        assert_eq!(result,DownloadCapConfirmation::Readback("7995,392 Kbps".into()));
+        s=seen.unwrap();
+        let final_scope=observe(Some(current),&s);
+        assert!(!current.accepts_policy_origin(final_scope));
+        assert_eq!(make_offer(final_scope,&s).display(),"7995,392 Kbps");
+        assert_eq!(fresh.confirm("8008",s.clone(), |_| panic!("stale draft wrote twice")),DownloadCapConfirmation::Stale);
+        assert!(admission(&s,"23:59") && !admission(&s,"00:00"));
+        assert_eq!(s.limit_kbps,976);
+    }
+
+    #[test]
+    fn m56w_clear_cap_cancel_and_reopen_after_midnight_and_unit_change() {
+        use super::super::super::{Press,osk::OverlayAction};
+        let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let mut bp=BigPicture::default();
+        bp.open_settings_at(DOWNLOADS,0.0);
+        apply_live_skin_with_path(&ctx,&mut bp.settings,ActiveSkin::SteamGameMode,None);
+        bp.sync_skin_with_ctx(&ctx);
+        bp.active=true;
+        let mut settings=DownloadSettings {schedule:true,schedule_from:23,schedule_to:0,
+            limit_bandwidth:true,limit_kbps:712,show_bits:false,..Default::default()};
+        let old=cap_offer_for(&settings);
+        let visit=CapVisit::current(&bp,&ctx);
+        let mut draft=DownloadCapEditor::new(old,visit,cap_row_id());
+        let mut frame=ctx.run_ui(egui::RawInput::default(),|ui|{
+            assert_eq!(edit_cap_frame(&mut draft,ui.ctx(), |_|vec![OverlayAction::SelectAll,OverlayAction::Backspace]),(false,false,false));
+            assert!(draft.text.is_empty());
+            assert_eq!(old.confirm(&draft.text,settings.clone(), |_|panic!("blank draft wrote")),DownloadCapConfirmation::Invalid);
+            draft.invalid=true;
+            assert_eq!(edit_cap_frame(&mut draft,ui.ctx(), |_|vec![OverlayAction::Submit,OverlayAction::Hide]),(false,true,false));
+        });
+        textures.finish(&mut frame);
+        bp.settings.download_cap_editor=Some(draft);
+        assert!(consume_active_settings_back(&mut bp));
+        let mut presses=vec![(Press::A,false),(Press::B,false)];
+        assert!(capture_cap_editor(&mut bp,&ctx,&mut presses,true,true));
+        assert!(presses.is_empty() && bp.settings.download_cap_editor.is_none());
+        assert_eq!(bp.focus.current,Some(cap_row_id()));
+        assert_eq!((settings.limit_kbps,settings.show_bits,settings.schedule_to),(712,false,0));
+        assert!(DownloadEdit::ScheduleHours{from:23,to:0,next_from:23,next_to:1}.apply(&mut settings));
+        assert!(DownloadEdit::ShowBits(false).apply(&mut settings));
+        bp.open_settings_at(GENERAL,1.0);
+        bp.open_settings_at(DOWNLOADS,2.0);
+        let fresh=cap_offer_for(&settings);
+        let reopened=DownloadCapEditor::new(fresh,CapVisit::current(&bp,&ctx),cap_row_id());
+        assert!(!reopened.invalid && reopened.keyboard.selected_all);
+        assert_eq!(reopened.text,"5832.704");
+        assert_eq!(fresh.display(),"5832.704 Kbps");
+        assert_eq!(old.confirm("729.088",settings.clone(), |_|panic!("retired draft wrote")),DownloadCapConfirmation::Stale);
+        assert_eq!((settings.limit_kbps,settings.schedule_from,settings.schedule_to),(712,23,1));
+    }
+
     #[test]
     fn w52_cap_confirms_arbitrary_rate_once_and_shows_only_the_reread() {
         let old = DownloadSettings {

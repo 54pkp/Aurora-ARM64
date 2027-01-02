@@ -27,12 +27,27 @@ enum Acceptance {
 
 impl Acceptance {
     fn output_current(self, sampled: Option<OutputOrigin>,
-        current: impl FnOnce() -> Option<OutputOrigin>) -> Option<Self> {
+        current: impl FnOnce() -> Option<OutputOrigin>,
+        arrival: impl FnOnce() -> (tokio::time::Instant, std::time::Instant, std::time::SystemTime),
+    ) -> Option<Self> {
         // Output transitions use their own native lock. The capture permit
         // closes the input side, but does not pin the speaker activation.
-        // The same unique output observed before/after the pure capture
-        // acceptance proves that it survived that acceptance point.
-        (matches!(self, Self::Expired(_)) || current() == sampled).then_some(self)
+        if matches!(self, Self::Expired(_)) {
+            return Some(self);
+        }
+        if current() != sampled {
+            return None;
+        }
+        // The final output witness takes a separate lock after the capture
+        // gate. Its wait can invalidate a sample accepted inside that gate,
+        // even when the exact output activation was preserved.
+        if let Self::Observed(read) = self {
+            let (retry_from, now, wall) = arrival();
+            if !read.fresh_at(now, wall) {
+                return Some(Self::Expired(retry_from));
+            }
+        }
+        Some(self)
     }
 }
 
@@ -236,7 +251,8 @@ impl Runner {
             // and key permit are already held. Check the exact output again
             // after their release; a replacement in the handoff retires the
             // tentative observation (including the cached fast path).
-            accepted.output_current(sampled_output, || output_origin(engine))
+            accepted.output_current(sampled_output, || output_origin(engine), ||
+                (tokio::time::Instant::now(), std::time::Instant::now(), std::time::SystemTime::now()))
         }).flatten();
         self.duplex = tracker;
         let observed = match acceptance {
@@ -570,25 +586,97 @@ mod tests {
         let displayed = tracker.observe_readback(call, first.clone(), read, now,
             mono, wall, mono, wall).unwrap();
         assert!(displayed.echo_applied);
+        let arrival = || (now, mono, wall);
         let same_name_new_pipe = Some((None, 12, 13, 2));
         // The engine read succeeded before the capture acceptance point.
         // Both a fresh receipt and a cached early frame must lose authority
         // if the speaker activation changed before that point.
         assert!(Acceptance::Observed(displayed)
-            .output_current(first.output, || same_name_new_pipe).is_none());
+            .output_current(first.output, || same_name_new_pipe, arrival).is_none());
         assert!(Acceptance::Unchanged
-            .output_current(first.output, || same_name_new_pipe).is_none());
+            .output_current(first.output, || same_name_new_pipe, arrival).is_none());
         assert!(Acceptance::Unchanged
-            .output_current(first.output, || None).is_none());
+            .output_current(first.output, || None, arrival).is_none());
         assert!(Acceptance::Unchanged
-            .output_current(None, || same_name_new_pipe).is_none());
+            .output_current(None, || same_name_new_pipe, arrival).is_none());
         assert!(matches!(Acceptance::Unchanged
-            .output_current(first.output, || first.output), Some(Acceptance::Unchanged)));
+            .output_current(first.output, || first.output, arrival), Some(Acceptance::Unchanged)));
         assert!(matches!(Acceptance::Observed(displayed)
-            .output_current(first.output, || first.output), Some(Acceptance::Observed(r)) if r == displayed));
+            .output_current(first.output, || first.output, arrival), Some(Acceptance::Observed(r)) if r == displayed));
         assert!(matches!(Acceptance::Expired(now)
-            .output_current(first.output, || panic!("expired evidence must not read output")),
+            .output_current(first.output, || panic!("expired evidence must not read output"),
+                || panic!("already expired evidence must not read clocks")),
             Some(Acceptance::Expired(at)) if at == now));
+    }
+
+    #[test]
+    fn m57c_duplex_output_handoff_cannot_publish_a_sample_that_expired_on_the_last_lock() {
+        let call = fixture_call();
+        let speaker = fixture_origin(call);
+        let now = tokio::time::Instant::now();
+        let mono = std::time::Instant::now();
+        let wall = std::time::SystemTime::now();
+        let read = DuplexReadback {
+            selected: DuplexConfig { noise_suppression: true, echo_cancellation: true },
+            noise_applied: true,
+            echo_applied: true,
+        };
+        let mut tracker = Tracker::default();
+        let earliest = Duration::from_millis(111);
+        let deadline = Duration::from_millis(120);
+        let observed = tracker.observe_readback(call, speaker.clone(), read, now + earliest,
+            mono, wall, mono + earliest, wall + earliest).unwrap();
+        assert!(observed.noise_applied && observed.echo_applied);
+        let reached_output = std::cell::Cell::new(false);
+        let exact_output_after_wait = || {
+            reached_output.set(true);
+            speaker.output
+        };
+        for (elapsed, wall_elapsed) in [
+            (deadline, deadline),
+            (Duration::from_millis(112), deadline),
+            (deadline, Duration::from_millis(112)),
+            (Duration::from_millis(112), Duration::from_millis(96)),
+        ] {
+            reached_output.set(false);
+            assert!(matches!(Acceptance::Observed(observed).output_current(speaker.output,
+                exact_output_after_wait, || {
+                    // Premature sampling would still observe the gate's
+                    // clocks, not the post-output-lock publication clocks.
+                    let (elapsed, wall_elapsed) = if reached_output.get() {
+                        (elapsed, wall_elapsed)
+                    } else { (earliest, earliest) };
+                    (now + elapsed, mono + elapsed, wall + wall_elapsed)
+                }), Some(Acceptance::Expired(at)) if at == now + elapsed),
+                "A gate-accepted sample must not survive the final output proof wait");
+        }
+
+        // Output loss, then reselect of the same device through a fresh
+        // activation; old evidence still cannot claim the new target.
+        let headset = Some((Some(18), 12, 13, 2));
+        for next in [None, headset] {
+            assert!(Acceptance::Observed(observed).output_current(speaker.output,
+                || next, || panic!("a foreign activation is never a timing retry")).is_none());
+        }
+        tracker.retire();
+        let recovered = now + deadline;
+        let new_mono = mono + deadline;
+        let new_wall = wall + deadline;
+        let lost = tracker.observe_readback(call, Origin { output: None, ..speaker.clone() },
+            read, recovered, new_mono, new_wall, new_mono, new_wall).unwrap();
+        assert!(lost.noise_applied && !lost.echo_applied);
+        assert_ne!(lost.scope.stream, observed.scope.stream);
+        let newly_selected = tracker.observe_readback(call, Origin { output: headset, ..speaker.clone() },
+            read, recovered, new_mono, new_wall, new_mono, new_wall).unwrap();
+        assert!(newly_selected.noise_applied && !newly_selected.echo_applied);
+        assert_eq!(newly_selected.scope.capture, observed.scope.capture);
+        assert_ne!(newly_selected.scope.stream, lost.scope.stream);
+        let later = recovered + POLL;
+        let fresh = tracker.observe_readback(call, Origin { output: headset, ..speaker }, read, later,
+            new_mono + POLL, new_wall + POLL, new_mono + POLL, new_wall + POLL).unwrap();
+        assert!(matches!(Acceptance::Observed(fresh).output_current(headset, || headset,
+            || (later, new_mono + POLL, new_wall + POLL)), Some(Acceptance::Observed(r))
+            if r.scope == newly_selected.scope && r.noise_applied && r.echo_applied));
     }
 
 }

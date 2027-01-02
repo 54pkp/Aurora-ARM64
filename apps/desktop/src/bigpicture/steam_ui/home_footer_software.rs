@@ -189,4 +189,36 @@ mod footer_software_tests {
             }
         }
     }
+    #[test]
+    fn m56n_software_footer_fractional_band_keeps_adjacent_card_pixels() {
+        for (w, h) in [(91_usize, 53_usize), (123, 77)] {
+            let input: Vec<u8> = (0..w*h).flat_map(|i| {
+                [(i * 197 % 253) as u8, (i * 51 % 251) as u8,
+                 (i * 17 % 211) as u8, (i * 47 % 256) as u8]
+            }).collect();
+            let full_rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(w as f32, h as f32));
+            let band = Rect::from_min_max(pos2(2.75, h as f32 - 9.25),
+                pos2(w as f32 + 1.0, h as f32 + 2.0));
+            for dpr in [0.75, 1.25, 2.0] {
+                let mut reference = input.clone();
+                let mut local = input.clone();
+                blur_footer(&mut reference, w, h, full_rect, dpr);
+                blur_footer(&mut local, w, h, band, dpr);
+                let mut changed = false;
+                for y in 0..h {
+                    for x in 0..w {
+                        let i = 4 * (y * w + x);
+                        let p = pos2(x as f32 + 0.5, y as f32 + 0.5);
+                        let expected = if band.contains(p) { &reference } else { &input };
+                        assert_eq!(&local[i..i+4], &expected[i..i+4],
+                            "band boundary {x},{y}, DPR {dpr}");
+                        assert_eq!(local[i+3], input[i+3], "alpha");
+                        changed |= local[i..i+3] != input[i..i+3];
+                    }
+                }
+                assert!(changed, "blur must not become a no-op");
+            }
+        }
+    }
+
 }

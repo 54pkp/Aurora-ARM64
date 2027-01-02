@@ -103,4 +103,17 @@ mod tests {
             (Some(1.0),1080.0,0.0,true,false,true),(Some(1.0),1080.0,0.0,true,true,false),
         ] { assert_eq!(installed_entry(u,h,y,recent,first,text),None); }
     }
+    #[test]
+    fn m56n_news_banner_reserve_boundary_at_multiple_text_scales() {
+        for (w, s) in [(1280.0_f32, 1.0_f32), (1920.0, 1.5), (1920.0, 2.0)] {
+            let u = NewsBands::picture_unit(w, 4096.0, s).unwrap();
+            let bands = NewsBands::fit(w, u).unwrap();
+            let limit = bands.tab_h + bands.tab_gap + bands.banner_h + 10.0 * u;
+            assert_eq!(NewsBands::picture_unit(w, limit, s), Some(u));
+            assert_eq!(NewsBands::picture_unit(w, limit - 1.0, s), None,
+                "a short remaining body must use the ordinary news layout");
+            assert!(bands.story_w <= bands.width);
+        }
+    }
+
 }

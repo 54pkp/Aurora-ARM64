@@ -406,6 +406,7 @@ mod tests {
         retired: Arc<AtomicBool>,
         input_failure: Arc<AtomicBool>,
         fail_input_on_confirm: bool,
+        retired_before_drop: Option<Arc<AtomicBool>>,
     }
     impl FakeStream {
         fn retirement(&self) -> OutputRetirement {
@@ -441,7 +442,12 @@ mod tests {
         }
     }
     impl Drop for FakeStream {
-        fn drop(&mut self) { self.retired.store(true, Ordering::Release); }
+        fn drop(&mut self) {
+            if let Some(witness) = &self.retired_before_drop {
+                witness.store(self.retired.load(Ordering::Acquire), Ordering::Release);
+            }
+            self.retired.store(true, Ordering::Release);
+        }
     }
 
     #[derive(Default)]
@@ -455,6 +461,8 @@ mod tests {
         wrong_output_route: bool,
         input_failure: Arc<AtomicBool>,
         fail_input_on_confirm: bool,
+        before_output_return: Option<Box<dyn Fn() + Send + Sync>>,
+        output_retired_before_drop: Arc<AtomicBool>,
     }
     impl Fake {
         fn input_device(&self) -> &str { self.input_device.unwrap_or("fixture-mic") }
@@ -482,6 +490,7 @@ mod tests {
                 retired: self.input_retired.clone(),
                 input_failure: self.input_failure.clone(),
                 fail_input_on_confirm: false,
+                retired_before_drop: None,
             }))
         }
         fn open_input(&self, _: Option<&str>, _: OnFrame) -> Result<Box<dyn Stream>, String> {
@@ -506,12 +515,14 @@ mod tests {
             *self.pull.lock().unwrap() = Some(pull);
             let mut observed = route(device);
             if self.wrong_output_route { observed.serial += 1; }
+            if let Some(before_return) = &self.before_output_return { before_return(); }
             Ok(Box::new(FakeStream {
                 route: observed,
                 input: false,
                 retired: self.output_retired.clone(),
                 input_failure: self.input_failure.clone(),
                 fail_input_on_confirm: self.fail_input_on_confirm,
+                retired_before_drop: Some(self.output_retired_before_drop.clone()),
             }))
         }
     }
@@ -751,6 +762,67 @@ mod tests {
         fresh.emit(&[0.4; SAMPLES]);
         assert!(fresh.play().iter().all(|&x| (x - 0.4 * MONITOR_GAIN).abs() < 0.0001));
         assert_eq!(fresh.play(), [0.0; SAMPLES]);
+    }
+
+    #[test]
+    fn m57c_late_output_after_stop_or_timeout_retires_before_replacement() {
+        for timeout in [false, true] {
+            let now = PcmTime::now();
+            let old_gate = Arc::new(Gate::fixture(true, now));
+            let old_monitor = Monitor { gate: old_gate.clone() };
+            let worker = WorkerDone(old_gate.clone());
+            let callback_gate = old_gate.clone();
+            let cancelled_at = if timeout { after(now, VIEW_LEASE) } else { now };
+            let old = Fake {
+                // Model a backend returning a stream after the stop edge:
+                // input is attached, the backend owns the output callbacks,
+                // but the worker has not yet received its retirement handle.
+                before_output_return: Some(Box::new(move || {
+                    let monitor = Monitor { gate: callback_gate.clone() };
+                    if timeout {
+                        assert!(!callback_gate.check_at(cancelled_at));
+                    } else {
+                        monitor.stop();
+                    }
+                    assert!(!monitor.released(), "stop is not the worker's reap receipt");
+                    assert_eq!(callback_gate.readback(cancelled_at), Readback {
+                        phase: Phase::Stopped, level: None, monitoring: false, released: false,
+                    });
+                })),
+                ..Fake::default()
+            };
+
+            assert!(open_pair(&old, old_gate.clone(), "fixture-mic", Some("fixture-out")).is_err());
+            assert_eq!(old.output_opens.load(Ordering::Relaxed), 1);
+            assert!(old.input_retired.load(Ordering::Acquire));
+            assert!(old.output_retired_before_drop.load(Ordering::Acquire),
+                "a late output must be sealed before its stream destructor can block");
+            assert!(!old_monitor.released(), "even dropping the late pair is not worker done");
+            drop(worker);
+            assert!(old_monitor.released());
+
+            let replacement_at = after(cancelled_at, TICK);
+            let current_gate = Arc::new(Gate::fixture(true, replacement_at));
+            let current = Fake::default();
+            let _pair = open_pair(&current, current_gate.clone(), "fixture-mic", Some("fixture-out")).unwrap();
+            let previous_read = old_gate.readback(replacement_at);
+            assert_eq!(previous_read, Readback {
+                phase: Phase::Stopped, level: None, monitoring: false, released: true,
+            });
+            old_monitor.stop(); // delayed repeat of the original off edge
+            old.emit(&[1.0; SAMPLES]); // callbacks still held by the old backend
+            assert_eq!(old.play(), [0.0; SAMPLES]);
+            assert_eq!(current.play(), [0.0; SAMPLES]);
+            assert_eq!(current_gate.readback(replacement_at).level, None);
+            current.emit(&[0.3; SAMPLES]);
+            assert_eq!(current_gate.readback(replacement_at), Readback {
+                phase: Phase::Running, level: Some(30), monitoring: true, released: false,
+            });
+            assert!(current.play().iter().all(|&v| (v - 0.3 * MONITOR_GAIN).abs() < 0.0001));
+            assert_eq!(current.play(), [0.0; SAMPLES]);
+            assert!(!current.input_retired.load(Ordering::Acquire));
+            assert!(!current.output_retired.load(Ordering::Acquire));
+        }
     }
 
     fn after(at: PcmTime, delta: Duration) -> PcmTime {

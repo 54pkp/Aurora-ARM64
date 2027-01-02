@@ -367,8 +367,19 @@ impl From<depot::Error> for Failure {
         }
         let class = error.classify();
         if class == depot::ErrorClass::Integrity {
+            // Both installers emit this fixed diagnostic for a local copy that
+            // differs from an unchanged manifest. Keep the explicit recovery
+            // step without granting a retry ticket or exposing arbitrary details.
+            let message = match &error {
+                depot::Error::Format(detail)
+                    if detail == "Local file differs from the unchanged manifest. Verify game files before retrying." =>
+                {
+                    detail.as_str()
+                }
+                _ => "Download data could not be verified.",
+            };
             return Self {
-                message: "Download data could not be verified.".to_owned(),
+                message: message.to_owned(),
                 kind: FailureKind::Integrity,
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 storage: None,
@@ -1172,4 +1183,41 @@ fn m30zb_cancel_race_normalizes_worker_error_to_cancelled() {
         }
     }
     assert_eq!(Failure::finish_worker(Ok(42), true), Ok(42));
+}
+
+#[cfg(test)]
+#[test]
+fn m57c_unchanged_manifest_preserves_verify_notice_without_reconnect_authority() {
+    use crate::DownloadFinishError::{Cancelled, Failed};
+    let verify = "Local file differs from the unchanged manifest. Verify game files before retrying.";
+    let generic = "Download data could not be verified.";
+    for (detail, message) in [
+        (verify.to_owned(), verify),
+        (format!("{verify} private-path"), generic),
+        ("chunk length or digest differs from manifest".to_owned(), generic),
+    ] {
+        for accepted_cancel in [false, true] {
+            let failure = Failure::from(depot::Error::Format(detail.clone()));
+            assert_eq!(failure.kind, FailureKind::Integrity);
+            assert!(!failure.is_storage() && !failure.is_resumable_hold());
+            assert!(!failure.is_transient_network() && failure.preserves_verified_files());
+            assert_eq!(failure.message, message);
+            assert_eq!(
+                Failure::finish_worker::<()>(Err(failure), accepted_cancel),
+                Err(if accepted_cancel { Cancelled } else { Failed(message.into()) }),
+            );
+        }
+    }
+
+    // A real disconnection holds for reconnect; local storage holds only
+    // through the storage path. Text alone never grants either authority.
+    let disconnected = Failure::from(depot::Error::Io(io::ErrorKind::ConnectionReset.into()));
+    assert!(disconnected.is_transient_network() && disconnected.is_resumable_hold());
+    assert!(disconnected.preserves_verified_files() && !disconnected.is_storage());
+    assert_eq!(Failure::finish_worker::<()>(Err(disconnected), true), Err(Cancelled));
+    let full = Failure::from(depot::Error::Io(io::ErrorKind::StorageFull.into()));
+    assert!(full.is_storage() && full.preserves_verified_files());
+    assert!(!full.is_transient_network() && !full.is_resumable_hold());
+    assert_eq!(Failure::finish_worker::<()>(Err(full), true), Err(Cancelled));
+    assert_eq!(Failure::from(verify).kind, FailureKind::Other);
 }

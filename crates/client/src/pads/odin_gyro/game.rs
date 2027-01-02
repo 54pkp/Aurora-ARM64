@@ -1383,6 +1383,104 @@ fn arm_for_target<'a>(
     arm.as_mut()
 }
 
+fn authorized_arm_for_target<'a>(
+    arm: &'a mut Option<Arm>, output: &Mutex<pads::GyroOutputState>,
+    key: Key, device: &pads::GyroInputEndpoint, target: (&str, u32, u32),
+    available: impl FnOnce(u64, Key) -> bool, live: impl FnOnce() -> bool,
+) -> Option<&'a mut Arm> {
+    let s = arm.as_ref()?.selection;
+    // A stale request is not authority to revoke a newer arm. In particular
+    // the observer's live gate can close after its preceding focus check.
+    // Check the exact claim before treating a different target as a verified
+    // replacement. A verified replacement still retires the old arm.
+    if !exact_managed_endpoint(s, key, device)
+        || !supported(s.config)
+        || !available(s.generation, key)
+        || !live()
+    {
+        return None;
+    }
+    arm_for_target(arm, target, output)
+}
+
+#[cfg(test)]
+#[test]
+fn m57c_retired_game_or_covered_claim_cannot_retire_new_arm() {
+    use std::sync::{atomic::AtomicBool, mpsc};
+    use std::time::Duration;
+    let now = Instant::now();
+    let old_key = (1, 2, 42, 10);
+    // Same AppID re-launch and distinct App B use different exact keys.
+    for key in [(1, 2, 42, 11), (1, 2, 43, 12)] {
+        let config = GyroConfig { behavior: GyroBehavior::AsMouse,
+            activation: GyroActivation::RightTriggerPull, sensitivity: 2.5, ..Default::default() };
+        let old = Selection { key: old_key, generation: 7,
+            config: GyroConfig { activation: GyroActivation::LeftTriggerPull, sensitivity: 1.25, ..config } };
+        let s = Selection { key, generation: 7, config };
+        assert!(old.config_for(7, key, |_, _| true).is_none());
+        let current_target = ("new-launch", 20, 21);
+        let old_target = ("old-launch", 10, 11);
+        let endpoint = pads::GyroInputEndpoint { app: key.2, device_generation: 7,
+            id: "odin-deck-motion:7".into() };
+        let stale_endpoint = pads::GyroInputEndpoint { app: old_key.2, ..endpoint.clone() };
+        let local = Mutex::new(pads::GyroOutputState::default());
+        let mut arm = Some(Arm { selection: s, live: Some(Arc::new(|| true)),
+            target: Some((current_target.0.into(), current_target.1, current_target.2)),
+            source_revision: 1, bias: GameBias::default() });
+        let gate = Arc::new(AtomicBool::new(true));
+        let (ack, proof) = mpsc::channel();
+        {
+            let mut out = local.lock().unwrap();
+            out.observe(key.2, 7, &endpoint.id, true);
+            out.target = Some(pads::GyroOutputTarget { epoch: 12, session: key.3,
+                app: key.2, device: 7, id: endpoint.id.clone(),
+                expires: now + Duration::from_secs(5), relative: Some(Arc::new(|_, _, _| panic!("authorization must not emit motion"))) });
+            out.pending_relative = Some(pads::GyroRelativePending::new(
+                now + Duration::from_secs(5), proof, gate.clone()));
+        }
+
+        // A delayed authorization from A is not a current target witness.
+        // A closed overlay/foreground gate with an otherwise current key
+        // is equally unable to replace the live arm. Neither may spend its
+        // pending request or mutate the new configuration.
+        assert!(authorized_arm_for_target(&mut arm, &local, old_key, &stale_endpoint,
+            old_target, |_, _| true, || true).is_none());
+        assert!(arm.is_some(), "stale launch cannot retire the current arm");
+        assert!(authorized_arm_for_target(&mut arm, &local, key, &endpoint,
+            old_target, |_, _| true, || false).is_none());
+        assert!(arm.is_some(), "revoked observer cannot retire the current arm");
+        let wrong_device = pads::GyroInputEndpoint { id: "foreign-source".into(), ..endpoint.clone() };
+        assert!(authorized_arm_for_target(&mut arm, &local, key, &wrong_device,
+            old_target, |_, _| true, || true).is_none());
+        assert!(authorized_arm_for_target(&mut arm, &local, key, &endpoint,
+            old_target, |_, _| false, || true).is_none());
+        assert_eq!(arm.as_ref().unwrap().selection.config_for(7, key, |_, _| true), Some(config));
+        assert!(arm.as_ref().unwrap().selection.config_for(7, old_key, |_, _| true).is_none());
+        assert!(gate.load(Ordering::Acquire));
+        assert!(local.lock().unwrap().pending_relative.is_some());
+
+        // A live same-target observation remains valid. A live exact
+        // replacement must still revoke the prior selection and ACK.
+        assert!(authorized_arm_for_target(&mut arm, &local, key, &endpoint,
+            current_target, |_, _| true, || true).is_some());
+        assert!(authorized_arm_for_target(&mut arm, &local, key, &endpoint,
+            ("verified-other-window", 22, 21), |_, _| true, || true).is_none());
+        assert!(arm.is_none() && !gate.load(Ordering::Acquire));
+        assert!(ack.send(Some(now)).is_err());
+        assert_eq!(local.lock().unwrap().readback(12, now), Default::default());
+
+        // Only fresh explicit selection can restore the same exact key
+        // under this independently verified replacement; old settings
+        // and old in-flight mouse request are gone.
+        arm = Some(Arm { selection: s, live: None, target: None,
+            source_revision: 1, bias: GameBias::default() });
+        assert!(authorized_arm_for_target(&mut arm, &local, key, &endpoint,
+            ("verified-other-window", 22, 21), |_, _| true, || true).is_some());
+        assert_eq!(arm.as_ref().unwrap().selection.config, config);
+        assert!(local.lock().unwrap().pending_relative.is_none());
+    }
+}
+
 pub fn authorize_odin_gyro_game(
     key: Key,
     device: &pads::GyroInputEndpoint,
@@ -1391,15 +1489,8 @@ pub fn authorize_odin_gyro_game(
     live: Live,
 ) -> Option<pads::GyroForegroundLease> {
     let mut arm = ARMED.lock().ok()?;
-    let arm = arm_for_target(&mut arm, target, output())?;
-    let s = arm.selection;
-    if !exact_managed_endpoint(s, key, device)
-        || !supported(s.config)
-        || !odin_gyro_game_available(s.generation, key)
-        || !live()
-    {
-        return None;
-    }
+    let arm = authorized_arm_for_target(&mut arm, output(), key, device, target,
+        odin_gyro_game_available, || live())?;
     let lease = pads::authorize_gyro_output(
         output(),
         key.2,

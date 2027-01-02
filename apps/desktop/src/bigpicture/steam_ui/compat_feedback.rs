@@ -201,10 +201,23 @@ fn begin_feedback_paint(presented: &mut Option<Presented>, intent: &mut Option<I
 
 // A replacement pass may omit the feedback body entirely. Its host still
 // reaches finish, where a discarded/covered pass cannot certify old rows.
-fn finish_feedback_paint(presented: &mut Option<Presented>, permitted: bool) -> bool {
+fn finish_feedback_paint(presented: &mut Option<Presented>, permitted: bool, ctx: &egui::Context) -> bool {
+    // The host can request a replacement pass after the row was painted.
+    // Re-check at the actual consuming boundary, even if the replacement
+    // omits the feedback body entirely.
+    let permitted = permitted && ctx.current_pass_index() == 0 && !ctx.will_discard();
     if !permitted { *presented = None; }
     permitted
 }
+
+fn feedback_row_id(host: Host, scope: Scope, revision: u64, index: usize) -> Id {
+    let tag = match host { Host::Detail => "detail-compat-feedback", Host::Properties => "properties-compat-feedback" };
+    // Even when the host reuses a page-focus epoch, the input identity
+    // belongs to the exact account/login/app/viewport and revision.
+    Id::new((tag, scope.owner, scope.login, scope.launch, scope.app, scope.visit,
+        scope.viewport, revision, index))
+}
+
 
 /// One non-cloneable visit, held by the actual BigPicture owner. A retired
 /// visit remains marked until navigation; reconnect or redraw cannot retry it.
@@ -439,8 +452,7 @@ impl DetailVisit {
     }
 
     fn row_id(&self, index: usize) -> Id {
-        let tag = match self.host { Host::Detail => "detail-compat-feedback", Host::Properties => "properties-compat-feedback" };
-        Id::new((tag, self.scope.visit, self.revision, index))
+        feedback_row_id(self.host, self.scope, self.revision, index)
     }
     fn action_row_id(&self, index: usize, intent: Intent) -> Id {
         let id = self.row_id(index);
@@ -1186,7 +1198,7 @@ pub(super) fn finish(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, allow: boo
         return;
     }
     let permitted = allow && feedback_ui_clear(ui);
-    if finish_feedback_paint(&mut visit.presented, permitted) {
+    if finish_feedback_paint(&mut visit.presented, permitted, ui.ctx()) {
         let live = Scope::current(bp, f.app, ui.ctx(), visit.scope.app);
         if let Some(intent) = intent {
             let revision = visit.revision;
@@ -1668,7 +1680,7 @@ pub(super) fn finish_properties(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>)
     let live = properties_live(bp, f.app, ui.ctx(), visit.flow.scope).then_some(visit.flow.scope);
     let permitted = live.is_some() && visit.selected && !visit.blocked && visit.surface_clear && feedback_ui_clear(ui)
         && bp.manage.property_tab == GamePropertiesTab::Feedback;
-    if finish_feedback_paint(&mut visit.flow.presented, permitted) && let Some(intent) = intent {
+    if finish_feedback_paint(&mut visit.flow.presented, permitted, ui.ctx()) && let Some(intent) = intent {
         let revision = visit.flow.revision;
         visit.poll(bp, &f.app.state, ui.ctx());
         if visit.flow.revision == revision {
@@ -3051,6 +3063,97 @@ mod tests {
             assert!(old.review(&changed,42,Choice::Ignore).is_none());
         }
     }
+    #[test]
+    fn m56w_feedback_row_identity_cannot_follow_an_old_scope_contact() {
+        use egui::{Event as InputEvent, PointerButton, Modifiers, RawInput, Sense};
+        let scope = Scope { owner: 1, login: 10, launch: 7, app: 42, visit: 11,
+            viewport: egui::ViewportId::ROOT };
+        let rect = Rect::from_min_size(pos2(20.0,40.0),vec2(240.0,48.0));
+        let screen = Rect::from_min_size(pos2(0.0,0.0),vec2(800.0,600.0));
+        let at = rect.center();
+        let click = |pressed| InputEvent::PointerButton {
+            pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let mut checks = Vec::new();
+        for host in [Host::Detail, Host::Properties] {
+            let old = feedback_row_id(host, scope, 2, 1);
+            assert_eq!(old, feedback_row_id(host, scope, 2, 1));
+            for next in different_scopes(scope) {
+                let new = feedback_row_id(host, next, 2, 1);
+                let ctx = egui::Context::default();
+                let mut clicks = Vec::new();
+                // Old down, newly scoped same physical row, then new down/up.
+                for (id, events) in [
+                    (old, vec![]),
+                    (old, vec![InputEvent::PointerMoved(at),click(true)]),
+                    (new, vec![click(false)]),
+                    (new, vec![click(true)]),
+                    (new, vec![click(false)]),
+                ] {
+                    let mut output = ctx.run_ui(RawInput { screen_rect: Some(screen),events,..Default::default() }, |ui| {
+                        clicks.push(ui.interact(rect,id,Sense::click()).clicked_by(PointerButton::Primary));
+                    });
+                    crate::test_textures::finish_frame(&ctx, &mut output);
+                }
+                let prior = Presented { frame: 8, rows: vec![RowProof { id: old, rect }] };
+                let reused = continuing(Some(&prior),9,&[RowProof { id: new, rect }]);
+                checks.push((old == new,reused,clicks));
+            }
+            assert_ne!(old, feedback_row_id(host, scope, 3, 1));
+            assert_ne!(old, feedback_row_id(host, scope, 2, 2));
+        }
+        assert_ne!(feedback_row_id(Host::Detail,scope,2,1),feedback_row_id(Host::Properties,scope,2,1));
+        assert_eq!(checks.len(),12);
+        for (same,reused,clicks) in checks {
+            assert!(!same && !reused, "old feedback scope must not retain input/focus identity; clicks={clicks:?}");
+            assert_eq!(clicks, [false,false,false,false,true], "old release must not click replacement; fresh click works");
+        }
+    }
+
+    #[test]
+    fn m56w_finish_retires_late_discard_before_either_host_consumes_intent() {
+        for intent in [Intent::Toggle(1), Intent::Confirm, Intent::Close] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
+            let row = RowProof { id: Id::new("synthetic-feedback-row"),
+                rect: Rect::from_min_size(pos2(20.,40.),vec2(240.,48.)) };
+            let mut presented = None;
+            let mut pending = None;
+            let mut local_consumptions = 0;
+            let mut checks = Vec::new();
+            // Both real hosts take intent and call this same final gate before
+            // applying selection, closing or consuming a one-use Review.
+            // Replacement pass deliberately omits the feedback painter.
+            for step in 0..4 {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let c = ui.ctx();
+                    let pass = c.current_pass_index();
+                    let frame = c.cumulative_frame_nr();
+                    let mut stable = false;
+                    if pass == 0 {
+                        let old = begin_feedback_paint(&mut presented,&mut pending,true);
+                        stable = continuing(old.as_ref(),frame,&[row]);
+                        if step == 0 || step == 2 || stable {
+                            presented = Some(Presented {frame,rows:vec![row]});
+                        }
+                        if step == 1 || step == 3 { if stable { pending = Some(intent); } }
+                        if step == 1 { c.request_discard("synthetic late host reflow"); }
+                    }
+                    let action = pending.take();
+                    let allowed = finish_feedback_paint(&mut presented,true,c);
+                    if allowed && action.is_some() { local_consumptions += 1; }
+                    checks.push((step,pass,stable,c.will_discard(),allowed,presented.is_some(),local_consumptions));
+                });
+                crate::test_textures::finish_frame(&ctx,&mut output);
+            }
+            assert_eq!(checks.len(),5);
+            assert_eq!(checks[1],(1,0,true,true,false,false,0),"late discard has no local action or witness");
+            assert_eq!(checks[2],(1,1,false,false,false,false,0),"replacement without body cannot revive witness");
+            assert_eq!(checks[3],(2,0,false,false,true,true,0),"a fresh neutral frame is needed");
+            assert_eq!(checks[4],(3,0,true,false,true,true,1),"a fresh stable action is accepted once");
+        }
+    }
+
     #[test]
     fn w52_store_feedback_detail_witness_rejects_same_frame_clipped_reflow_and_old_stage() {
         let id = Id::new("synthetic feedback confirm");
