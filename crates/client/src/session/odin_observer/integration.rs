@@ -107,6 +107,8 @@ struct Case {
     leader: Actor,
     game: Actor,
     dir: PathBuf,
+    repopulate_after_empty: Arc<std::sync::atomic::AtomicU32>,
+    samples: mpsc::UnboundedReceiver<(Scope, Windows)>,
     _root: tempfile::TempDir,
 }
 
@@ -127,6 +129,7 @@ impl Case {
             // SAFETY: geteuid takes no arguments.
             uid: unsafe { libc::geteuid() },
             views: Views::default(),
+            after_sample: None,
         };
         (root, listener, probe)
     }
@@ -141,8 +144,25 @@ impl Case {
     }
 
     fn with_extra(active: bool, status: u8, with_replacement: bool) -> (Self, Option<Actor>) {
-        let (root, listener, probe) = Self::endpoints();
+        let (root, listener, mut probe) = Self::endpoints();
         let dir = probe.dir.clone();
+        let (observed, samples) = mpsc::unbounded_channel();
+        let repopulate_after_empty = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        if with_replacement {
+            let next = Arc::clone(&repopulate_after_empty);
+            let scope_dir = dir.clone();
+            probe.after_sample = Some(Box::new(move |scope, windows| {
+                if (scope, windows) == (Scope::Empty, Windows::Empty) {
+                    let pid = next.swap(0, Ordering::AcqRel);
+                    if pid != 0 {
+                        // Repopulate after the empty observation commits,
+                        // before the worker can sample a second empty scope.
+                        Self::publish(&scope_dir, Some(pid));
+                    }
+                }
+                let _ = observed.send((scope, windows));
+            }));
+        }
         let mut leader = Actor::new(root.path(), status);
         let game = Actor::new(root.path(), 0);
         let replacement = with_replacement.then(|| Actor::new(root.path(), 0));
@@ -176,6 +196,8 @@ impl Case {
                 leader,
                 game,
                 dir,
+                repopulate_after_empty,
+                samples,
                 _root: root,
             },
             replacement,
@@ -243,6 +265,19 @@ impl Case {
     async fn leader_exit(&mut self) {
         self.leader.release();
         assert!(matches!(self.event().await, LaunchUpdate::LeaderExited(pid) if pid == self.leader.pid));
+    }
+
+    fn discard_samples(&mut self) {
+        while self.samples.try_recv().is_ok() {}
+    }
+
+    async fn sample(&mut self, scope: Scope, windows: Windows) {
+        bounded(async {
+            while let Some(sample) = self.samples.recv().await {
+                if sample == (scope, windows) { return; }
+            }
+            panic!("observer stopped before sample {scope:?} / {windows:?}");
+        }).await;
     }
 
     async fn finish(mut self) {
@@ -402,6 +437,15 @@ async fn replaced_scope_during_ipc_cannot_confirm_or_finish_a_game() {
 
 #[tokio::test]
 async fn w53_brief_scope_restart_retracks_replacement_surface_before_exit() {
+    restart_retracks_replacement_surface(false).await;
+}
+
+#[tokio::test]
+async fn w53_stale_empty_reply_retracks_replacement_despite_retained_surface() {
+    restart_retracks_replacement_surface(true).await;
+}
+
+async fn restart_retracks_replacement_surface(stale_empty: bool) {
     let (mut case, mut replacement) = Case::with_replacement(false, 0);
     // 1. Leader exits early, original game starts and registers container 39.
     case.leader_exit().await;
@@ -409,23 +453,31 @@ async fn w53_brief_scope_restart_retracks_replacement_surface_before_exit() {
     case.query().await.reply(case.main_view("xdg_shell")).await;
     assert!(matches!(case.event().await, LaunchUpdate::Started(None)));
 
-    // 2. Original game exits and cgroup briefly becomes empty. The empty Sway
-    //    tree retires container 39 and clears views.known.
+    // 2. Wait for the empty-scope GET_TREE to be outstanding, then publish the
+    //    replacement either just before or immediately after verification.
     case.close_game();
-    case.query().await.reply_and_drain(json!([])).await;
-    // Let Probe::windows() complete verified_reply(Scope::Empty, ...) and clear
-    // views.known before switching back to Scope::Active within the 250ms grace.
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    let empty = case.query().await;
+    case.discard_samples();
+    if stale_empty {
+        // Force Empty -> Active while GET_TREE is in flight. The reply
+        // must not clear container 39 even though it contains no nodes.
+        Case::publish(&case.dir, Some(replacement.pid));
+    } else {
+        case.repopulate_after_empty.store(replacement.pid, Ordering::Release);
+    }
+    empty.reply_and_drain(json!([])).await;
+    case.sample(Scope::Empty, if stale_empty { Windows::Unknown } else { Windows::Empty }).await;
 
-    // 3. Within the 250ms exit grace window, a replacement process enters the
-    //    same scope. Because views.known is empty, the observer must re-issue
-    //    GET_TREE on Scope::Active until the replacement container (id 40) maps.
-    Case::publish(&case.dir, Some(replacement.pid));
-    // Replacement process is active before its window maps; views.known stays empty.
+    // 3. Repopulation must reissue GET_TREE until container 40 is verified,
+    //    including while an old surface without a PID remains mapped.
+    if stale_empty {
+        case.query().await.reply(json!([{"id":39,"type":"con"}])).await;
+        case.sample(Scope::Active, Windows::Other).await;
+    }
     case.query().await.reply(json!([])).await;
-    // Next active poll must still query GET_TREE and register container 40.
+    case.sample(Scope::Active, Windows::Empty).await;
     case.query().await.reply_and_drain(Case::view_for(40, replacement.pid, "xdg_shell")).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    case.sample(Scope::Active, Windows::Game).await;
     assert!(
         matches!(case.rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
         "retracking replacement surface must not emit duplicate start or premature exit"

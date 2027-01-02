@@ -287,6 +287,39 @@ pub(super) fn report_clean_unverified(
     }
 }
 
+#[derive(Default)]
+struct SurfaceTracking {
+    needs_active_sample: bool,
+}
+
+impl SurfaceTracking {
+    fn windows(
+        &mut self, scope: Scope, started: bool, just_exited: bool, known: bool,
+        sample: impl FnOnce() -> (Scope, Windows),
+    ) -> (Scope, Windows) {
+        let (observed, windows) = match scope {
+            Scope::Unknown => (scope, Windows::Unknown),
+            Scope::Active if started && !just_exited && known && !self.needs_active_sample =>
+                (scope, Windows::Other),
+            _ => sample(),
+        };
+        if started {
+            // Scope liveness can resume before an in-flight empty tree is
+            // validated. Keep the old key for delayed unmap, but do not use
+            // it to suppress active queries after the population gap.
+            if scope != Scope::Active || observed != Scope::Active {
+                self.needs_active_sample = true;
+            } else if windows == Windows::Game {
+                self.needs_active_sample = false;
+            }
+        }
+        (observed, windows)
+    }
+}
+
+#[cfg(test)]
+type SampleHook = Box<dyn Fn(Scope, Windows) + Send + Sync>;
+
 pub(super) struct Probe {
     app_id: AppId,
     unit: String,
@@ -296,6 +329,8 @@ pub(super) struct Probe {
     sway: i32,
     uid: u32,
     views: Views,
+    #[cfg(test)]
+    after_sample: Option<SampleHook>,
 }
 
 // Views::inspect replaces its remembered surface keys. A hand-off while
@@ -495,6 +530,8 @@ impl Probe {
             sway,
             uid,
             views: Views::default(),
+            #[cfg(test)]
+            after_sample: None,
         }))
     }
 
@@ -627,6 +664,7 @@ impl Probe {
         group: impl Fn(u32, &str, &str) -> Option<PathBuf>) {
         let start = Instant::now();
         let mut state = State::default();
+        let mut surface_tracking = SurfaceTracking::default();
         let mut warned = false;
         let mut leader = Leader::Live;
         let mut leader_signal = None;
@@ -676,22 +714,19 @@ impl Probe {
             let births = std::cell::RefCell::new(BTreeMap::new());
             let collect = (!state.started() && owned.is_some()).then_some(&births);
             let sample = Instant::now();
-            let windows = match scope {
-                Scope::Unknown => Windows::Unknown,
-                // Once confirmed the kernel owns liveness. Do not query
-                // Sway every second while a detached game is running and a
-                // tracked surface is still known; re-sample if a brief
-                // empty-scope restart cleared views.known.
-                Scope::Active if state.started() && !just_exited && self.views.known() => Windows::Other,
-                _ => self.windows(scope, leader, events.as_ref(), &group, collect).unwrap_or(Windows::Unknown),
-            };
-            // A positive start also needs the original check after the
-            // individual window ownership reads.
-            let scope = if windows == Windows::Game && self.scope(None) != Scope::Active {
-                Scope::Unknown
-            } else {
-                scope
-            };
+            let (scope, windows) = surface_tracking.windows(
+                scope, state.started(), just_exited, self.views.known(), || {
+                    let windows = self.windows(scope, leader, events.as_ref(), &group, collect)
+                        .unwrap_or(Windows::Unknown);
+                    // Keep the final check after individual ownership reads.
+                    let observed = if windows == Windows::Game && self.scope(None) != Scope::Active {
+                        Scope::Unknown
+                    } else {
+                        scope
+                    };
+                    (observed, windows)
+                },
+            );
             let peer = if collect.is_some() && scope == Scope::Active && windows == Windows::Game {
                 owned.as_ref().filter(|s| s.matches(&self.dir, self.identity)).and_then(|s| {
                     let births = births.borrow();
@@ -710,7 +745,12 @@ impl Probe {
                 tracing::warn!(app_id, "game ownership unavailable; deferring launch or exit");
             }
             warned = unknown;
-            match state.observe_scoped(start.elapsed(), leader, scope, windows, cancelled, peer.is_some()) {
+            let change = state.observe_scoped(start.elapsed(), leader, scope, windows, cancelled, peer.is_some());
+            #[cfg(test)]
+            if let Some(after_sample) = &self.after_sample {
+                after_sample(scope, windows);
+            }
+            match change {
                 Some(Change::Started) => {
                     let target = owned.take().filter(|scope| scope.matches(&self.dir, self.identity));
                     let (reply, decision) = std::sync::mpsc::channel();
@@ -811,7 +851,7 @@ mod receipts {
             let probe = super::Probe {
                 app_id: APP, unit: "m33c-synthetic.scope".into(), dir,
                 identity: Some((meta.dev(), meta.ino())), socket: fixture.path().join("no-sway"),
-                sway: 0, uid: 0, views: super::Views::default(),
+                sway: 0, uid: 0, views: super::Views::default(), after_sample: None,
             };
             let mut cmd = Command::new("/bin/sh");
             cmd.env_clear().args(["-c", "exit 0"])

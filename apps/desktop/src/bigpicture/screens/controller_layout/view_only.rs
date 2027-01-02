@@ -5037,14 +5037,45 @@ Details"}else{"Ready"};
         let occupied = view_rows(&original, old_scope, picked);
         let vacant = view_rows(&original, old_scope, empty);
         let other = view_rows(&new_device, fresh_scope, picked);
-        let previous_binding = occupied.1[1].1.unwrap();
-        let empty_status = vacant.1[1].1.unwrap();
-        let current_binding = other.1[1].1.unwrap();
-        assert_eq!(occupied.1.len(), 2);
-        assert_eq!(vacant.1.len(), 2);
-        assert_eq!(other.1.len(), 2);
-        assert_eq!(vacant.1[1].0.text, t!("Unassigned"));
-        assert!(occupied.1[1].0.text.ends_with("END_MARKER"), "{:?}", occupied.1[1].0.text);
+        // ARM64's read-only native gyro projection appends two section/value
+        // pairs even without a saved override. The mapping row roster remains
+        // exact: one heading + one binding/status, not "at least two rows".
+        let target_row = |rows: &(Id, Vec<(Row, Option<Id>)>), empty: bool| {
+            let entries = &rows.1;
+            let gyro_tail = if client::STANDALONE_ARM {
+                vec![
+                    (format!("{} · {}", t!("Gyro"), t!("Source layout")), true),
+                    (t!("No binding").to_owned(), false),
+                    (format!("{} · {}", t!("Gyro"), t!("Local override (saved)")), true),
+                    (t!("Unavailable").to_owned(), false),
+                ]
+            } else { Vec::new() };
+            assert_eq!(entries.len(), 2 + gyro_tail.len());
+            assert!(entries[0].0.section && entries[0].1.is_none());
+            assert!(entries[0].0.text.contains("SAME SET NAME"));
+            let matches: Vec<_> = entries.iter().enumerate().filter(|(_, (row, _))|
+                !row.section && (row.text.ends_with("END_MARKER") || row.text == t!("Unassigned")))
+                .map(|(index, _)| index).collect();
+            assert_eq!(matches, vec![1], "exactly one semantic mapping/status target");
+            let target = &entries[1].0;
+            if empty { assert_eq!(target.text, t!("Unassigned")); }
+            else { assert!(target.text.ends_with("END_MARKER"), "{:?}", target.text); }
+            for ((row, _), (text, section)) in entries[2..].iter().zip(gyro_tail) {
+                assert_eq!((&row.text, row.section), (&text, section));
+            }
+            let mut ids = std::collections::HashSet::new();
+            for (row, id) in entries {
+                assert_eq!(id.is_none(), row.section, "only value rows own focus");
+                if let Some(id) = id { assert!(ids.insert(*id), "duplicate focus identity"); }
+            }
+            (entries[1].1.unwrap(), ids)
+        };
+        let (previous_binding, occupied_ids) = target_row(&occupied, false);
+        let (empty_status, vacant_ids) = target_row(&vacant, true);
+        let (current_binding, other_ids) = target_row(&other, false);
+        assert!(occupied_ids.is_disjoint(&vacant_ids));
+        assert!(occupied_ids.is_disjoint(&other_ids));
+        assert!(vacant_ids.is_disjoint(&other_ids));
         assert_eq!(occupied.1[1].0.text, other.1[1].0.text, "identical visible mappings are intentional");
         assert_ne!(occupied.0, vacant.0);
         assert_ne!(occupied.0, other.0);
