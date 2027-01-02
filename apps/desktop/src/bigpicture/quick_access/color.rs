@@ -979,4 +979,93 @@ mod tests {
         assert_eq!(engine.settings, prefs, "drawer/readback must not modify the global preference");
         assert_eq!(engine.to_pass_params(true, 0.7).with_confirmed_night_target(3400), grade);
     }
+
+    #[test]
+    fn m56i_qam_legacy_boosted_receipt_cancel_and_hdr_return_preserve_single_basic_grade() {
+        use crate::bigpicture::color_pass::{
+            ColorGamutProfile, ColorPassPlan, ColorPreset, DisplayColorEngine,
+            evaluate_color_pipeline_for_scanout,
+        };
+        use crate::odin_sway::feedback::{DrmOutputFlip, DsiAppliedMode};
+
+        // A legacy Boosted receipt is deliberately not its UI projection.
+        // The historical note must keep the exact persistent bytes/values;
+        // projecting 1.15 for the controls must not silently normalize the
+        // receipt or scale the preset a second time in the color pass.
+        let mut root = DisplayColorEngine::default();
+        root.settings.set_vibrancy(1.4);
+        root.settings.set_temperature_k(5700);
+        root.settings.apply_preset(ColorPreset::Boosted);
+        root.settings.vibrancy = 1.25;
+        let confirmed = root.settings;
+        let shown = confirmed.for_controls();
+        assert_eq!(shown.preset, ColorPreset::Boosted);
+        assert_eq!(shown.vibrancy, 1.15);
+        assert_ne!(confirmed, shown);
+        let daytime = root.to_pass_params(false, 0.0);
+        assert_eq!(daytime.color_profile, ColorGamutProfile::Boosted);
+        assert_eq!(daytime.vibrancy, 1.0);
+        let night = root.to_pass_params(true, 0.75).with_confirmed_night_target(4200);
+        assert_eq!(night.temperature_k, 4200);
+        assert!(!night.night_mode_enabled);
+        assert_eq!(night.night_mode_strength, 0.0);
+        assert_eq!(night.with_confirmed_night_target(4200), night);
+        let single_grade = evaluate_color_pipeline_for_scanout(&night, false, false, false);
+        let ColorPassPlan::Tier2ViewportOverlay { tint_rgba, night: curve, saturation_hint } = single_grade
+            else { panic!("expected one composited basic tint") };
+        assert_eq!(tint_rgba[3], 58);
+        assert_eq!(curve, None);
+        assert_eq!(saturation_hint, 1.15);
+
+        let mut panel = Panel::default();
+        let owner = egui::Id::unique(("QAM", "legacy boosted"));
+        let output = EditOutput::Sdr { wake: 37, identity: (12, 4) };
+        let fresh = EditOutput::Sdr { wake: 37, identity: (12, 5) };
+        let flip = DrmOutputFlip { output_node: 8, activation: 10, commit_seq: 5,
+            present_ns: 100, asynchronous: false };
+        let sdr = LiveDisplayFeedback { managed: true, hdr: Some(false),
+            direct_scanout: Some(false), output_flip: Some(flip), ..Default::default() };
+        let hdr = LiveDisplayFeedback { dsi_applied: Some(DsiAppliedMode::Auto), ..sdr };
+        let unknown_mapping = LiveDisplayFeedback { dsi_mapping_unconfirmed: true, ..sdr };
+
+        let scope = panel.prepare_view(false, 37);
+        assert_eq!(panel.historical_preference(owner, Some(output), Some(confirmed)), None);
+        assert_eq!(panel.historical_preference(owner, Some(output), None), Some(confirmed));
+        // A different transient projection with the same visible preset is
+        // not evidence of the original revision, even on the same output.
+        assert!(!current_readback(Some((output, 41)), || Some((output, 42))));
+        panel.clear_check(); // Cancel / leave
+        assert_eq!(panel.historical_preference(owner, Some(output), None), None);
+        for protected in [hdr, unknown_mapping] {
+            let mut observations = [Some(sdr), Some(protected)].into_iter();
+            assert!(!sampled_labels(scope, |_| observations.next().unwrap(), || 37).2);
+            assert_eq!(
+                evaluate_color_pipeline_for_scanout(
+                    &night, protected.color_observation().hdr_protected(false, false), false, false,
+                ),
+                ColorPassPlan::BypassedForHdr,
+            );
+            assert_eq!(panel.historical_preference(owner, None, Some(confirmed)), None);
+        }
+
+        // Returning to same menu and same wake, but new output generation,
+        // cannot revive the cancelled disclosure. Fresh SDR can read again.
+        panel.prepare_view(false, 37);
+        assert_eq!(panel.historical_preference(owner, Some(fresh), None), None);
+        assert!(!current_readback(Some(output), || Some(fresh)));
+        assert!(current_readback(Some(fresh), || Some(fresh)));
+        assert_eq!(panel.historical_preference(owner, Some(fresh), Some(confirmed)), None);
+        assert_eq!(panel.historical_preference(owner, Some(fresh), None), Some(confirmed));
+        let reread = root.to_pass_params(true, 0.75).with_confirmed_night_target(4200);
+        assert_eq!(reread, night);
+        assert_eq!(evaluate_color_pipeline_for_scanout(&reread, false, false, false), single_grade);
+        assert_eq!(evaluate_color_pipeline_for_scanout(&reread, false, false, true),
+            ColorPassPlan::BypassedForDirectScanout);
+        assert_eq!(root.settings, confirmed);
+        // The saved Custom controls survived both preset selection and
+        // read-only return. Only an explicit later selection restores them.
+        let mut chosen = root.settings;
+        chosen.apply_preset(ColorPreset::Custom);
+        assert_eq!((chosen.vibrancy, chosen.temperature_k), (1.4, 5700));
+    }
 }

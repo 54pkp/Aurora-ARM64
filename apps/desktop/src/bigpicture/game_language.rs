@@ -3048,4 +3048,62 @@ mod tests {
         assert_eq!(scaled.follows(Some(switched)), (false, false));
         assert_eq!(PreferenceReview::stage(zh_100, 2, 22).confirmed(zh_125, 23), None);
     }
+
+    #[test]
+    fn m56i_saved_content_identity_survives_catalog_retirement_and_refresh() {
+        use i18n::Lang;
+        let mut app = OwnedApp {
+            app_id: 42,
+            supported_languages: ["english", "schinese", "tchinese", "japanese", "arabic"]
+                .map(str::to_owned).to_vec(),
+            ..Default::default()
+        };
+        let full = choices(&app);
+        assert_eq!(full, ["english", "schinese", "tchinese", "japanese", "arabic"]);
+        let visit = Id::unique(("m56i-lang", app.app_id));
+        for locale in Lang::ALL {
+            assert_ne!(property_option_label(locale, "schinese"), property_option_label(locale, "tchinese"));
+            assert_eq!(property_option_label(locale, "zh-Hans"), property_option_label(locale, "schinese"));
+            assert_eq!(property_option_label(locale, "zh-Hant"), property_option_label(locale, "tchinese"));
+            assert!(property_option_label(locale, "japanese").starts_with("日本語"));
+            assert!(property_option_label(locale, "arabic").starts_with("العربية"));
+        }
+        // A known library alias is not necessarily an admitted content alias.
+        assert!(i18n::library_languages_match("en", "english"));
+        assert_eq!(client::game_language::canonical_token("en").as_deref(), Some("en"));
+        // A readback can survive without becoming a writable choice.
+        for (saved, canonical) in [
+            ("zh-Hant", "tchinese"), ("zh-Hans", "schinese"),
+            ("english", "english"), ("japanese", "japanese"),
+            ("arabic", "arabic"), ("en", "en"), ("zh-Hant-extra", "zh-hant-extra"),
+        ] {
+            app.supported_languages = full.clone();
+            let before = choices(&app);
+            let raw = saved.to_owned();
+            let stamp = visit.with((&before, &raw, Lang::English as u8));
+            let old_index = before.iter().position(|v| v == canonical);
+            let staged = old_index.map(|idx| PreferenceReview::stage(stamp, idx, 20));
+            app.supported_languages.retain(|v| v != canonical);
+            app.supported_languages.reverse();
+            let now = choices(&app);
+            assert!(!now.iter().any(|v| v == canonical));
+            let new_stamp = visit.with((&now, &raw, Lang::English as u8));
+            if let Some(staged) = staged {
+                assert_eq!(staged.confirmed(new_stamp, 21), None);
+            }
+            let resolved = client::game_language::resolve(Some(&app), &raw, Some("english"), Some("schinese"));
+            assert_eq!(resolved.current, canonical);
+            // A changed raw preference defeats even an otherwise identical
+            // observed key; the CAS callback must not be run.
+            let stale = commit_property_value(&raw, Some("other_title_value".to_owned()), "english".into(),
+                |_| -> Result<Option<String>, ()> { panic!("stale language must not write") });
+            assert!(matches!(stale, PropertyCommit::Stale));
+            assert_eq!(raw, saved);
+            app.supported_languages = full.clone();
+            let restored = choices(&app);
+            let readback = client::game_language::resolve(Some(&app), &raw, None, Some("schinese"));
+            assert_eq!(readback.current, canonical);
+            assert_eq!(restored.contains(&canonical.to_owned()), old_index.is_some());
+        }
+    }
 }

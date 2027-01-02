@@ -6034,6 +6034,83 @@ mod tests {
     }
 
     #[test]
+    fn m56i_storage_tail_repaints_measured_zero_and_overflow_without_stale_ink() {
+        use crate::bigpicture::focus::Scroller;
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.set_pixels_per_point(1.42);
+        let title = "Synthetic unbroken local title StorageInventoryFixture123 ".repeat(48);
+        let facts = [StorageFact::Shader("512 B".into()), StorageFact::Workshop("8 MB".into())];
+        let zero = list_amount(0);
+        let exact_limit = list_amount(u128::from(u64::MAX));
+        let overflow = list_amount(u128::from(u64::MAX) + 1);
+        assert_eq!(zero, ui::bytes(0));
+        assert!(!exact_limit.starts_with('\u{2265}'));
+        assert!(overflow.starts_with("\u{2265} "));
+        assert_ne!(zero, overflow);
+
+        let scale = 1.5;
+        let origin = pos2(18.0, 31.0);
+        let view = 92.0;
+        let width = 210.0;
+        let clip = Rect::from_min_size(origin, egui::vec2(width, view));
+        let mut scroll = Scroller::default();
+        let mut old_amount = None;
+        for amount in [&zero, &overflow, &zero] {
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(300.0, 190.0))),
+                ..Default::default()
+            }, |ui| {
+                let painter = ui.painter();
+                let (card, reader) = StorageCopyLayout::for_viewport(
+                    painter, width, scale, &title, &facts, amount,
+                    FontId::proportional(16.0 * scale), FontId::proportional(12.0 * scale), view,
+                );
+                let reader = reader.expect("long title needs a full, passive readout");
+                assert_eq!(reader.title.job.text, title);
+                assert!(!reader.title.elided && !reader.total.elided);
+                assert_eq!(reader.total.job.text, *amount);
+                let start = 790.0;
+                let reader_start = start + card.height + 6.0 * scale;
+                let end = reader_start + reader.height;
+                let margin = 9.0;
+                scroll.reveal(start, start + card.height, view, margin);
+                scroll.clamp(end, view);
+                let action = Rect::from_min_size(
+                    origin + egui::vec2(0.0, start - scroll.target),
+                    egui::vec2(width, card.height),
+                );
+                assert!(clip.contains_rect(action));
+                assert!(action.height() >= paint::MIN_HIT_TARGET_PX);
+
+                scroll.target = end;
+                scroll.clamp(end, view);
+                let reader_rect = Rect::from_min_size(
+                    origin + egui::vec2(0.0, reader_start - scroll.target),
+                    egui::vec2(width, reader.height),
+                );
+                let (name, meta, total) = reader.text_rects(reader_rect);
+                assert!(name.top() < clip.top(), "fixture must scroll");
+                assert!(meta.unwrap().bottom() < total.top());
+                assert!(clip.contains_rect(total));
+                let ink = reader.total.mesh_bounds.translate(total.min.to_vec2());
+                assert!(ink.is_positive() && clip.contains_rect(ink));
+                reader.paint_text(&painter.with_clip_rect(clip), reader_rect, false);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            let amounts = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if &text.galley.job.text == amount
+                    || old_amount.is_some_and(|old| &text.galley.job.text == old) => Some(text),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(amounts.len(), 1, "only the latest amount may be drawn");
+            assert_eq!(amounts[0].galley.job.text, *amount);
+            old_amount = Some(amount);
+        }
+    }
+
+
+    #[test]
     fn w48_storage_copy_layout_keeps_cover_title_details_and_total_disjoint() {
         let ctx = egui::Context::default();
         let title = "A synthetic storage title with many words ".repeat(10);

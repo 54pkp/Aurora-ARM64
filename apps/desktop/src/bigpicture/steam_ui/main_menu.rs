@@ -3729,6 +3729,194 @@ mod tests {
         assert_eq!(row(&running), t!("Game Recording"));
     }
 
+
+    #[test]
+    fn m56i_static_control_geometry_cannot_transfer_between_launches_or_readers() {
+        use MainMenuTarget as Target;
+
+        let owner = 7;
+        let ticket = std::time::Instant::now();
+        let playing = |app_id, launch_serial, guide_generation| MainMenuRunningGame {
+            app_id,
+            name: "Identical synthetic title".into(),
+            icon_uri: None,
+            in_game: true,
+            can_resume: true,
+            closing: false,
+            controls_available: true,
+            guides: Ok(Some(guide_generation)),
+            achievement_notice: None,
+            notes_available: true,
+            recording_available: true,
+            recording: Some(RunningRecording {
+                launch: (owner, app_id, launch_serial),
+                sealed_ticket: Some(ticket),
+                savable_ms: Some(3000),
+                recent: None,
+            }),
+            can_switch_windows: false,
+        };
+        let make_frame = |game: &MainMenuRunningGame, frame, revision| MenuPresentation {
+            frame,
+            scope: MainMenuScope {
+                owner,
+                login: 2,
+                playing_revision: revision,
+                page: 4,
+                account: None,
+            },
+            viewport: egui::ViewportId::ROOT,
+            running: Some((game.app_id, game.in_game, game.can_resume, game.closing)),
+            shortcut: None,
+            right_pane: true,
+            in_game_drawer: true,
+        };
+        let exercise = |selection: &mut MainMenuSelection,
+                        game: &MainMenuRunningGame,
+                        now,
+                        footer: Option<Id>,
+                        expected: &[bool],
+                        allow_footer: bool| {
+            let rows = build_running_game_rows(game);
+            assert_eq!(rows.len(), expected.len());
+            selection.native_footer_row = footer;
+            let mut admission = selection.observe(now, true, true);
+            let mut footer_claims = 0;
+            for (n, (row, &can_select)) in rows.iter().zip(expected).enumerate() {
+                let rect =
+                    Rect::from_min_size(pos2(245.0, 50.0 + n as f32 * 48.0), vec2(220.0, 48.0));
+                let (selectable, geometry_only) = admission.presented(row, rect, true);
+                assert_eq!(
+                    (selectable, geometry_only),
+                    (can_select, false),
+                    "{:?}",
+                    row.target
+                );
+                if admission.take_native_footer_select(row.id, footer, selectable, true) {
+                    assert_eq!(row.target, Target::ExitGame(game.app_id));
+                    footer_claims += 1;
+                    assert!(!admission.take_native_footer_select(row.id, footer, selectable, true));
+                }
+            }
+            assert_eq!(footer_claims, usize::from(allow_footer));
+            selection.publish(now, true, false);
+        };
+
+        let a = playing(42, 11, 21);
+        let b = playing(43, 12, 21);
+        let b_relaunched = playing(43, 13, 21);
+        let b_reader_replaced = playing(43, 13, 22);
+        let stop = main_menu_item_id("stop");
+        let opener = running_game_item_id();
+
+        assert_eq!(
+            running_game_entry(&a, false).target,
+            Target::OpenRunningGame(42)
+        );
+        assert_eq!(
+            running_game_entry(&b, false).target,
+            Target::OpenRunningGame(43)
+        );
+        assert_eq!(running_game_entry(&b, false).id, opener);
+        let targets_b = build_running_game_rows(&b);
+        assert_eq!(
+            targets_b.iter().map(|r| r.target).collect::<Vec<_>>(),
+            vec![
+                Target::ResumeGame(43),
+                Target::ControllerSettings(43),
+                Target::GameDetails(43),
+                Target::Achievements(43),
+                Target::Guides(43, Some(21)),
+                Target::Notes(43),
+                Target::GameRecording(43),
+                Target::SaveRecentRecording((owner, 43, 12), ticket),
+                Target::ExitGame(43),
+            ]
+        );
+        assert_eq!(
+            build_idle_menu_rows(&sample_idle_model(MainMenuRoute::Library)).map(|r| r.id),
+            [
+                "home",
+                "library",
+                "store",
+                "friends",
+                "media",
+                "downloads",
+                "settings",
+                "power"
+            ]
+            .map(main_menu_item_id)
+        );
+
+        let mut selection = MainMenuSelection::default();
+        exercise(
+            &mut selection,
+            &a,
+            make_frame(&a, 1, 6),
+            None,
+            &[false; 9],
+            false,
+        );
+        exercise(
+            &mut selection,
+            &b,
+            make_frame(&b, 2, 7),
+            Some(stop),
+            &[false; 9],
+            false,
+        );
+        exercise(
+            &mut selection,
+            &b,
+            make_frame(&b, 3, 7),
+            Some(stop),
+            &[true; 9],
+            true,
+        );
+
+        // Same AppId, same geometry and same ordinary targets: only the
+        // launch scope distinguishes an old Exit contact from the new run.
+        assert_ne!(
+            targets_b[7].id,
+            build_running_game_rows(&b_relaunched)[7].id
+        );
+        exercise(
+            &mut selection,
+            &b_relaunched,
+            make_frame(&b_relaunched, 4, 8),
+            Some(stop),
+            &[false; 9],
+            false,
+        );
+        exercise(
+            &mut selection,
+            &b_relaunched,
+            make_frame(&b_relaunched, 5, 8),
+            Some(stop),
+            &[true; 9],
+            true,
+        );
+
+        // The new guide reader changes only one target under the same stamp.
+        // The guide's old visible row is not selectable despite unchanged ID.
+        exercise(
+            &mut selection,
+            &b_reader_replaced,
+            make_frame(&b_reader_replaced, 6, 8),
+            None,
+            &[true, true, true, true, false, true, true, true, true],
+            false,
+        );
+        exercise(
+            &mut selection,
+            &b_reader_replaced,
+            make_frame(&b_reader_replaced, 7, 8),
+            None,
+            &[true; 9],
+            false,
+        );
+    }
+
     #[test]
     fn running_game_renders_one_root_entry_and_ordered_right_controls() {
         use MainMenuTarget as Target;

@@ -785,6 +785,86 @@ mod tests {
     }
 
 
+
+    #[test]
+    fn m56i_menu_alternation_retires_unreleased_hold_across_scope_loss() {
+        let ctx = Context::default();
+        let mut textures = FrameTextures::default();
+        let pair = MenuChords::default();
+        let guide = Modifiers::SHIFT;
+        let quick = Modifiers { shift: true, ctrl: true, command: true, ..Modifiers::NONE };
+        let tap = |mods| vec![Event::ModifiersChanged(mods),
+            runtime_key(Key::Tab, mods, true), runtime_key(Key::Tab, mods, false),
+            Event::ModifiersChanged(Modifiers::NONE)];
+        let begin = |mods| vec![Event::ModifiersChanged(mods), runtime_key(Key::Tab, mods, true)];
+        let end = |mods| vec![runtime_key(Key::Tab, mods, false),
+            Event::ModifiersChanged(Modifiers::NONE)];
+        let old = Some((ScreenshotUiScope::synthetic(42, 1, Some(2)), &pair));
+        let new = Some((ScreenshotUiScope::synthetic(42, 2, Some(3)), &pair));
+        runtime_frame(&ctx, &mut textures, old, vec![], true, false);
+        // Alternating fully released holds may act without an invented idle frame.
+        for (mods, expected) in [(guide, Press::Guide), (quick, Press::QuickAccess),
+                                (guide, Press::Guide)] {
+            let (action, residual) = runtime_frame(&ctx, &mut textures, old, tap(mods), true, false);
+            assert_eq!(action, Some(expected));
+            assert!(!residual.iter().any(|e| matches!(e, Event::Key { pressed: true, .. })));
+        }
+        assert_eq!(runtime_frame(&ctx, &mut textures, old, begin(quick), true, false).0,
+            Some(Press::QuickAccess));
+        // Focus loss and replacement scope clear the visible drawer, but they
+        // are not physical release evidence. A new owner must not inherit it.
+        assert_eq!(runtime_frame(&ctx, &mut textures, None,
+            vec![Event::WindowFocused(false)], false, false).0, None);
+        assert_eq!(runtime_frame(&ctx, &mut textures, new,
+            vec![Event::WindowFocused(true)], true, false).0, None);
+        runtime_frame(&ctx, &mut textures, new, vec![], true, false);
+        let (stale, residual) = runtime_frame(&ctx, &mut textures, new, begin(guide), true, false);
+        assert_eq!(stale, None, "a lost hold must not open the replacement drawer");
+        assert!(!residual.iter().any(|e| matches!(e, Event::Key { key: Key::Tab, pressed: true, .. })));
+        assert_eq!(runtime_frame(&ctx, &mut textures, new, end(guide), true, false).0, None);
+        runtime_frame(&ctx, &mut textures, new, vec![], true, false);
+        for (mods, expected) in [(quick, Press::QuickAccess), (guide, Press::Guide)] {
+            let (action, residual) = runtime_frame(&ctx, &mut textures, new, tap(mods), true, false);
+            assert_eq!(action, Some(expected), "real neutral enables fresh alternating gestures");
+            assert!(!residual.iter().any(|e| matches!(e, Event::Key { pressed: true, .. })));
+        }
+    }
+
+    #[test]
+    fn m56i_sheet_release_consumes_new_drawer_key_then_fresh_alternation_recovers() {
+        let ctx = Context::default();
+        let mut textures = FrameTextures::default();
+        let pair = MenuChords::default();
+        let guide = Modifiers::SHIFT;
+        let quick = Modifiers { shift: true, ctrl: true, command: true, ..Modifiers::NONE };
+        let mut visible = false;
+        let mut origin = None;
+        let route = Some((ScreenshotUiScope::synthetic(42, 1, Some(2)), &pair));
+        let frames = [
+            (7, Some(true), guide, None),
+            (8, None, quick, None),  // old visit retires on draw
+            (8, Some(false), guide, None), // old owner's physical release still owns this frame
+            (8, Some(false), Modifiers::NONE, None), // duplicate false + quiet recovery is no new dismissal
+            (8, None, quick, Some(Press::QuickAccess)),
+            (8, None, guide, Some(Press::Guide)),
+        ];
+        for (step, (visit, signal, mods, expected)) in frames.into_iter().enumerate() {
+            let events = if mods == Modifiers::NONE { vec![] } else { vec![Event::ModifiersChanged(mods), runtime_key(Key::Tab, mods, true),
+                runtime_key(Key::Tab, mods, false), Event::ModifiersChanged(Modifiers::NONE)] };
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                let ctx = ui.ctx();
+                if ctx.current_pass_index() != 0 { return; }
+                set_guide_sheet(ctx, &mut visible, &mut origin, visit, signal);
+                let owns = guide_owns_frame(ctx, visible);
+                assert_eq!(owns, step < 3);
+                if owns { super::super::super::retire_root_return_events(ctx); }
+                assert_eq!(take_scoped_press(ctx, if owns { None } else { route }), expected);
+            });
+            textures.finish(&mut out);
+        }
+        assert!(origin.is_none());
+    }
+
     #[test]
     fn m46u_rapid_released_menu_taps_rearm_without_an_idle_frame() {
         let pair = MenuChords::default();

@@ -882,6 +882,45 @@ mod tests {
     }
 
     #[test]
+    fn m56i_storage_overflow_cutoff_tracks_current_removable_root_and_app_identity() {
+        let main = entry(
+            "/fixture/same-mount/Steam",
+            (100..125).map(|id| copy(id, u64::MAX, "Same app title")).collect(),
+            (100..124).map(|id| (id, aux(id, 1, 0, 0))),
+        );
+        let mut removable = entry(
+            "/fixture/same-mount/External/Steam",
+            vec![copy(124, 2, "Same app title")],
+            [],
+        );
+        let id_snapshot = |rows: &[TopApp<'_>]| {
+            rows.iter().map(|row| row.app_id).collect::<Vec<_>>()
+        };
+        let absent = (100..124).collect::<Vec<_>>();
+        let present = std::iter::once(124).chain(100..123).collect::<Vec<_>>();
+        for (observed_root, free, want) in [
+            ("/fixture/same-mount/External/Steam", Some(0), &present),
+            ("/fixture/same-mount/External/Steam", None, &absent),
+            ("/fixture/retired/Steam", Some(0), &absent),
+            ("/fixture/same-mount/External/Steam", Some(0), &present),
+        ] {
+            removable.breakdown.library = PathBuf::from(observed_root);
+            removable.breakdown.free_space_bytes = free;
+            for entries in [[main.clone(), removable.clone()], [removable.clone(), main.clone()]] {
+                let rows = project(&entries);
+                assert_eq!(&id_snapshot(&rows), want, "rank-cutoff follows only the current receipt");
+                assert!(rows.iter().all(|row| row.measured_bytes() == u64::MAX));
+                assert!(rows.iter().all(|row| recorded_bytes_label(row.measured_rank()).starts_with("\u{2265} ")));
+                if let Some(target) = rows.iter().find(|row| row.app_id == 124) {
+                    assert_eq!(row_key(target.app_id), "storage-game-124");
+                    assert_eq!((target.copy_count, target.measured_rank()), (2, u128::from(u64::MAX) + 2));
+                }
+            }
+        }
+    }
+
+
+    #[test]
     fn m5_storage_top_apps_does_not_count_duplicate_roots_or_ambiguous_copy_keys() {
         let mut other_dir = copy(42, 50, "Other directory");
         other_dir.install_dir = PathBuf::from("fixtures/steamapps/common/conflict");

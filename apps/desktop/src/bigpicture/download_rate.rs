@@ -56,7 +56,6 @@ pub(crate) fn rate_decimal_separator(lang: i18n::Lang) -> char {
     }
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn rate_one_decimal(value: u128, scale: u128, unit: &str, lang: i18n::Lang) -> String {
     let tenths = (value * 10 + scale / 2) / scale;
     let radix = rate_decimal_separator(lang);
@@ -88,8 +87,7 @@ pub(crate) fn observed_rate_label_in(bytes_per_sec: u64, show_bits: bool, lang: 
     format!("{bytes} B/s")
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-fn slow_wire_rate(bytes_per_sec: u64, show_bits: bool, lang: i18n::Lang) -> Option<String> {
+pub(crate) fn slow_wire_rate(bytes_per_sec: u64, show_bits: bool, lang: i18n::Lang) -> Option<String> {
     if !show_bits || !(1..=6_250).contains(&bytes_per_sec) {
         return None;
     }
@@ -388,5 +386,66 @@ mod rate_boundary_tests {
                 "1 KiB/s",
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod m56d_combined_rate_tests {
+    use super::*;
+    use client::download::{TransferPause, transfer_readback};
+    use model::{DownloadPhase, DownloadStatus};
+
+    #[test]
+    fn pause_counter_reset_and_target_switch_never_reuse_old_window_or_eta() {
+        use i18n::Lang::{English, French};
+        let mut worker = DownloadStatus {
+            app_id: 41, phase: DownloadPhase::Downloading,
+            downloaded: 50, download_total: 100, disk_done: 25, disk_total: u64::MAX,
+            speed: 10, disk_speed: u64::MAX, ..Default::default()
+        };
+        let before = transfer_readback(&worker, true, None);
+        let live = qualify_transfer_rates(before, Some((10, u64::MAX)));
+        assert_eq!(live.eta_seconds, Some(5));
+        assert_eq!(observed_rate_label_in(live.network_bps, true, English), "80 bps");
+        assert_eq!(observed_rate_label_in(live.disk_bps, false, English), "18446744.1 TB/s");
+        assert_eq!(observed_rate_label_in(live.disk_bps, true, French), "147573952589676,4 Mbps");
+
+        let paused = transfer_readback(&worker, true, Some(TransferPause::Gameplay));
+        let q = qualify_transfer_rates(paused, Some((10, u64::MAX)));
+        assert_eq!((q.network_bps, q.disk_bps, q.eta_seconds), (0, 0, None));
+        // Counter reset/replan of this job; only the provider owns the new
+        // admission. The old exact numeric rates are not a fresh window.
+        worker.downloaded = 0;
+        worker.disk_done = 0;
+        worker.download_total = 70;
+        let reset = transfer_readback(&worker, true, None);
+        let unavailable = qualify_transfer_rates(reset, None);
+        assert_eq!((unavailable.network.done, unavailable.network.total), (0, Some(70)));
+        assert_eq!((unavailable.disk.done, unavailable.disk.total), (0, Some(u64::MAX)));
+        assert_eq!((unavailable.network_bps, unavailable.disk_bps, unavailable.eta_seconds), (0, 0, None));
+        let confirmed = qualify_transfer_rates(reset, Some((10, u64::MAX)));
+        assert_eq!(confirmed.eta_seconds, Some(7));
+        assert_eq!(observed_rate_label_in(confirmed.network_bps, false, English), "10 B/s");
+        assert_eq!(observed_rate_label_in(confirmed.network_bps, true, English), "80 bps");
+        assert_eq!(confirmed.network, reset.network);
+
+        // A new game/aggregate view cannot hand this leaf an old provider
+        // admission: test the documented unavailable input, not guessed IDs.
+        let next = DownloadStatus { app_id: 42, downloaded: 0, download_total: 1_000,
+            disk_done: 0, disk_total: 100, speed: 1, disk_speed: 5, ..worker };
+        let raw = transfer_readback(&next, true, None);
+        let absent = qualify_transfer_rates(raw, None);
+        assert_eq!((absent.network_bps, absent.disk_bps, absent.eta_seconds), (0, 0, None));
+        assert_eq!((absent.network, absent.disk), (raw.network,raw.disk));
+        let mismatch = qualify_transfer_rates(raw, Some((10, u64::MAX)));
+        assert_eq!(mismatch, absent);
+        let admitted = qualify_transfer_rates(raw, Some((1,5)));
+        assert_eq!(admitted.eta_seconds, Some(1_000));
+        assert_eq!(observed_rate_label_in(admitted.network_bps, true, English), "8 bps");
+        assert_eq!(observed_rate_label_in(admitted.disk_bps, false, English), "5 B/s");
+        let idle = transfer_readback(&DownloadStatus { phase: DownloadPhase::Queued, ..next }, true, None);
+        let idle = qualify_transfer_rates(idle, None);
+        assert_eq!((idle.network_bps,idle.disk_bps,idle.eta_seconds), (0,0,None));
+        assert_eq!(idle.phase, TransferActivity::Queued);
     }
 }

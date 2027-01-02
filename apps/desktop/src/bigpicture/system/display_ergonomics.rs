@@ -2863,19 +2863,16 @@ fn with_accessibility_root_using<T>(
     Ok(result)
 }
 
-pub(crate) fn read_accessibility_preferences_at(
-    path: &Path, allow_missing: bool, qa: bool,
-) -> std::io::Result<AccessibilityConfig> {
+fn read_accessibility_observation_at(path: &Path, qa: bool) -> std::io::Result<Option<AccessibilityConfig>> {
     use std::io::{Error, ErrorKind};
     let json = if qa {
         match read_qa_accessibility_bytes(path)? {
             Some(bytes) => String::from_utf8(bytes).map_err(|e| Error::new(ErrorKind::InvalidData, e))?,
-            None if allow_missing => return Ok(AccessibilityConfig::default()),
-            None => return Err(ErrorKind::NotFound.into()),
+            None => return Ok(None),
         }
     } else {
         match std::fs::symlink_metadata(path) {
-            Err(error) if allow_missing && error.kind() == ErrorKind::NotFound => return Ok(AccessibilityConfig::default()),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
             Ok(meta) if !meta.is_file() || meta.len() > PREFERENCE_FILE_LIMIT =>
                 return Err(Error::new(ErrorKind::InvalidData, "invalid accessibility preference file")),
@@ -2888,7 +2885,46 @@ pub(crate) fn read_accessibility_preferences_at(
     if config.ui_view_scale.is_some_and(|value| !value.valid()) {
         return Err(Error::new(ErrorKind::InvalidData, "invalid view scale preference"));
     }
-    Ok(config)
+    Ok(Some(config))
+}
+
+pub(crate) fn read_accessibility_preferences_at(
+    path: &Path, allow_missing: bool, qa: bool,
+) -> std::io::Result<AccessibilityConfig> {
+    match read_accessibility_observation_at(path, qa)? {
+        Some(cfg) => Ok(cfg),
+        None if allow_missing => Ok(AccessibilityConfig::default()),
+        None => Err(std::io::ErrorKind::NotFound.into()),
+    }
+}
+
+/// Files that predate the scale keys still count as observed documents.
+/// Only pristine first use may synthesize defaults, never a failed-write readback.
+pub(crate) fn read_live_scale_preferences(
+    ctx: &egui::Context, allow_first_use: bool,
+) -> std::io::Result<AccessibilityConfig> {
+    let (key, observed) = with_accessibility_root(observe_scale_document)?;
+    resolve_live_scale_observation(ctx, key, observed, allow_first_use)
+}
+
+fn observe_scale_document(dir: &Path, qa: bool) -> std::io::Result<(egui::Id, Option<AccessibilityConfig>)> {
+    let key = egui::Id::new(("accessibility-scale-file-observed", dir, qa));
+    Ok((key, read_accessibility_observation_at(&dir.join("accessibility.json"), qa)?))
+}
+
+fn resolve_live_scale_observation(
+    ctx: &egui::Context, key: egui::Id, observed: Option<AccessibilityConfig>, allow_first_use: bool,
+) -> std::io::Result<AccessibilityConfig> {
+    ctx.data_mut(|data| match observed {
+        Some(cfg) => {
+            data.insert_temp(key, true);
+            Ok(cfg)
+        }
+        None if allow_first_use && !data.get_temp::<bool>(key).unwrap_or(false) => {
+            Ok(AccessibilityConfig::default())
+        }
+        None => Err(std::io::ErrorKind::NotFound.into()),
+    })
 }
 
 pub(crate) fn view_scale_preference(
@@ -4178,5 +4214,61 @@ mod hdr_mapping_preference_tests {
             );
             assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
         }
+    }
+}
+
+#[cfg(test)]
+mod m56j_live_scale_tests {
+    use super::*;
+
+    #[test]
+    fn live_refresh_keeps_verified_scale_until_a_real_document_resets_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let path = root.join("accessibility.json");
+        let ctx = egui::Context::default();
+        let read = |allow_first_use| {
+            let (key, observed) = observe_scale_document(root, false)?;
+            resolve_live_scale_observation(&ctx, key, observed, allow_first_use)
+        };
+        // The missing file on first paint is not created or mistaken for
+        // a persisted post-save readback, even in the same egui frame.
+        let mut live = read(true).unwrap();
+        assert_eq!(live, AccessibilityConfig::default());
+        assert!(!path.exists());
+        assert_eq!(read(false).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        std::fs::write(&path, r#"{"ui_text_scale_pct":145,"ui_view_scale":{"manual":1.35},"future":{"keep":7}}"#).unwrap();
+        live = read(true).unwrap();
+        let confirmed = live.clone();
+        assert_eq!(confirmed.ui_text_scale_pct, 145);
+        assert_eq!(confirmed.ui_view_scale, Some(ViewScalePreference::Manual(1.35)));
+        std::fs::remove_file(&path).unwrap();
+        for allow_first_use in [true, false] {
+            assert_eq!(read(allow_first_use).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+            if let Ok(cfg) = read(allow_first_use) { live = cfg; }
+            assert_eq!(live, confirmed);
+        }
+        for invalid in [b"{".as_slice(), b"x", b"{\"ui_text_scale_pct\":\"unset\"}"] {
+            std::fs::write(&path, invalid).unwrap();
+            assert_eq!(read(false).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+            if let Ok(cfg) = read(true) { live = cfg; }
+            assert_eq!(live, confirmed);
+        }
+        std::fs::write(&path, br#"{"ui_text_scale_pct":100,"future":{"keep":7}}"#).unwrap();
+        live = read(false).unwrap();
+        assert_eq!(live.ui_text_scale_pct, 100);
+        assert_eq!(live.ui_view_scale, None);
+        assert_eq!(view_scale_preference(&live, 1.25), Some(ViewScalePreference::Manual(1.25)));
+        let json: serde_json::Value = serde_json::from_str(&live.to_json_pretty().unwrap()).unwrap();
+        assert_eq!(json["future"]["keep"], 7);
+        // A valid legacy {} is an explicit document with defaults. Later
+        // absence cannot masquerade as another successful read of those values.
+        std::fs::write(&path, b"{}").unwrap();
+        assert_eq!(read(false).unwrap(), AccessibilityConfig::default());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(read(true).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        let other = tempfile::tempdir().unwrap();
+        let (key, value) = observe_scale_document(other.path(), false).unwrap();
+        assert_eq!(resolve_live_scale_observation(&ctx, key, value, true).unwrap(), AccessibilityConfig::default());
     }
 }

@@ -4126,6 +4126,117 @@ fn spawn_hardware_charge_limit(f: &Frame, ctx: &egui::Context, gate: ChargeGate,
 #[cfg(test)]
 mod w16_charge_pref_tests{
     use super::*;
+
+    #[test]
+    fn m56i_charge_cancelled_follow_and_unknown_refresh_keep_confirmed_value_separate() {
+        use armada_power::{ChargeCapability, ChargeLimitPolicy, ChargeProbe, ChargeResult, ChargeSettingsProbe};
+        use hardware_info::BatteryStatus;
+        let now = Instant::now();
+        let boundary = ChargeScope { visit: 31, wake: 7, input: None, power: ChargePowerStamp::default() };
+        let origin = ChargeScope { power: ChargePowerStamp { revision: 2, source: Some(IdlePowerSource::Ac) }, ..boundary };
+        let old = ChargeLimitPolicy { enabled: true, threshold_pct: 99 };
+        let requested = adjust_charge_threshold(old, 1).unwrap();
+        assert_eq!(requested.threshold_pct, 100);
+        assert_eq!(requested.effective_dbus_level(), 0);
+        assert_eq!(requested.expected_readback_pct(), 100);
+        assert!(adjust_charge_threshold(requested, 1).is_none());
+        assert_eq!(adjust_charge_threshold(requested, -1), Some(old));
+        assert!(adjust_charge_threshold(old, 2).is_none(), "A/Enter cannot change the 1pp threshold");
+        let mut prefs = PowerPreferenceReadback { visit: boundary.visit, wake: boundary.wake,
+            sampled: now, charge_revision: 7, sleep_revision: 3, charge: Some(old), sleep: None };
+        let saved = prefs;
+        let cap = ChargeCapability::for_test(12, 99);
+        let view = ChargeView::Probe(ChargeSettingsProbe { capability: ChargeProbe::Writable(cap.clone()),
+            status: BatteryStatus::NotCharging });
+        let mut io = PowerPreferenceIo::default();
+        assert!(io.present(Some(boundary), 40));
+        let old_epoch = io.charge_contact_epoch(origin, 40).unwrap();
+        let mk_work = || PowerPreferenceWork::Charge { before: old, after: requested, scope: origin,
+            apply: Some(ChargePreferenceApply { scope: origin, before: cap.clone(), policy: requested, hardware_epoch: 91 }) };
+        let first = io.start(mk_work(), now).unwrap();
+        assert!(io.start(mk_work(), now).is_none(), "rapid repeat cannot replace the first admitted target");
+        assert_eq!(io.saving_charge(origin, saved, now, 40), Some(requested));
+        assert_eq!(prefs.charge, Some(old), "requested 100% is not a confirmed preference");
+        let pending = ChargePendingView::project(Some((origin, saved)), origin, prefs, true);
+        assert_eq!(pending, ChargePendingView::Current);
+        assert_eq!(view.readback(true, pending), (None, BatteryStatus::Unknown));
+        assert_eq!(charge_control_note(pending, prefs.charge, Some(99), &view, false),
+            t!("Charge limit request pending"));
+
+        // Closing/covering the editor retires the hardware follow, not the
+        // honest result of the already admitted local save. A failed save
+        // retains the last confirmed 99%, without replaying the discarded 100.
+        io.cancel_charge_follow();
+        assert!(io.pending.is_some(), "cancellation cannot release an in-flight write");
+        assert!(io.charge_follow.is_none());
+        assert!(!io.charge_view_live(first.view, old_epoch.2, 40));
+        assert!(io.complete(first.id, PowerPreferenceResult::Charge { observed: Some(old), saved: false }));
+        let (settled, result) = io.take(now, 40).unwrap();
+        assert!(matches!(settled.work, PowerPreferenceWork::Charge { apply: None, .. }),
+            "cancelled local save must never reauthorize its hardware follow");
+        let PowerPreferenceResult::Charge { observed, saved: confirmed } = result else { panic!("wrong receipt") };
+        assert!(!confirmed);
+        prefs.charge = observed;
+        prefs.revise_from(Some(saved));
+        assert_eq!(prefs.charge, Some(old));
+        assert!(prefs.same_charge(saved));
+        assert_eq!(io.saving_charge(origin, prefs, now, 40), None);
+        let fresh_epoch = io.charge_contact_epoch(origin, 40).unwrap();
+        assert_ne!(fresh_epoch, old_epoch);
+
+        // Fresh request, then an unconfirmed result: an old receipt cannot
+        // consume the successor's mailbox. Unknown must become unknown even
+        // though the cached and requested values were previously exact.
+        let second = io.start(mk_work(), now + Duration::from_millis(5)).unwrap();
+        assert_ne!(first.id, second.id);
+        assert!(!io.complete(first.id, PowerPreferenceResult::Charge { observed: Some(requested), saved: true }));
+        assert!(io.complete(second.id, PowerPreferenceResult::Unconfirmed));
+        let (settled, result) = io.take(now + Duration::from_millis(6), 40).unwrap();
+        assert!(matches!(result, PowerPreferenceResult::Unconfirmed));
+        let ctx = egui::Context::default();
+        let previous = prefs;
+        ctx.data_mut(|data| {
+            retire_unconfirmed_power_preference(&settled.work, origin, &mut prefs, previous, &mut io, data);
+            let failure = data.get_temp::<ChargeSaveFailure>(Id::unique(CHARGE_SAVE_ERROR)).unwrap();
+            assert!(failure.is_current(origin, prefs, true));
+        });
+        assert_eq!(prefs.charge, None);
+        assert!(!prefs.same_charge(saved));
+        assert!(charge_threshold_visible(prefs.charge));
+        assert_eq!(charge_control_note(ChargePendingView::Idle, prefs.charge, None, &ChargeView::Waiting, false),
+            t!("Charge limit preference could not be read"));
+        assert_eq!(ChargePendingView::project(Some((origin, saved)), origin, prefs, true), ChargePendingView::Retiring);
+        assert_eq!(view.readback(true, ChargePendingView::Retiring), (None, BatteryStatus::Unknown));
+
+        // An ordinary confirmed refresh may report 99 again, but it is
+        // a new revision. It does not promote a failed/cancelled transaction
+        // to Applied, or make the old cached input witness current.
+        let read = io.start(PowerPreferenceWork::Read, now + Duration::from_secs(3)).unwrap();
+        assert!(io.complete(read.id, PowerPreferenceResult::Read { charge: Some(old), sleep: None, battery_known: false }));
+        let (_, result) = io.take(now + Duration::from_secs(3), 40).unwrap();
+        let PowerPreferenceResult::Read { charge, .. } = result else { panic!("wrong ordinary read") };
+        let unknown = prefs;
+        prefs.charge = charge;
+        prefs.revise_from(Some(unknown));
+        assert_eq!(prefs.charge, Some(old));
+        assert!(!prefs.same_charge(saved));
+        assert_ne!(io.charge_contact_epoch(origin, 40).unwrap(), fresh_epoch);
+        let mut evidence = ChargeReceiptEvidence::default();
+        assert_eq!(evidence.project_for_expected(Some(ChargeResult::Unconfirmed(Some(99))), 100,
+            true, Some((true, 99)), false), ChargeReceiptView::Outcome(ChargeResult::Unconfirmed(Some(99))));
+        assert_eq!(evidence.project_for_expected(Some(ChargeResult::Unconfirmed(Some(99))), 100,
+            false, Some((true, 100)), false), ChargeReceiptView::Expired);
+        assert_eq!(evidence.project_for_expected(Some(ChargeResult::Unconfirmed(Some(99))), 100,
+            true, Some((true, 100)), false), ChargeReceiptView::Expired);
+
+        // Even a valid percentage policy cannot create a mW control.
+        use armada_power::managed_limit::{power_limit_readout, PowerDomain};
+        for domain in [PowerDomain::Cpu, PowerDomain::Gpu, PowerDomain::System] {
+            let readout = power_limit_readout(domain);
+            assert!(!readout.writable && readout.readback_mw.is_none() && readout.legal_range_mw.is_none());
+        }
+    }
+
     use std::{cell::Cell,io::{Error,ErrorKind}};
     #[test]
     fn w16_charge_save_conflict_and_failure_cannot_be_success(){

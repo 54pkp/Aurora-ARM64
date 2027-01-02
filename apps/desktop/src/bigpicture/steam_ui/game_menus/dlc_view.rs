@@ -2094,3 +2094,109 @@ mod tests{
         textures.finish(&mut out);
     }
 }
+
+
+#[cfg(test)]
+#[test]
+fn m56i_multilingual_query_clear_reflow_and_controller_readback_receipts() {
+    // Same parent fields as draw_inner + draw_properties_inner, but only
+    // synthetic catalog, installation status and complete-row receipts.
+    // Neither a controller edge nor a pointer event performs a DLC action.
+    let parent = 42;
+    let selected = 102;
+    let peer = 103;
+    let rows = vec![
+        (101, "Expansion ".repeat(24)),
+        (selected, "扩展 Édition ".repeat(24)),
+        (peer, "扩展 Édition ".repeat(24)),
+        (104, "Дополнение ".repeat(24)),
+    ];
+    let sizes = [Some(4096), None, Some(8192), None];
+    for s in [1.0_f32, 1.5] {
+        for odin_body in [false, true] {
+            let mut cache = dlc_filter::ProjectionCache::default();
+            let sort = Sort::DiskDesc;
+            let query = "扩展";
+            let initial = cache.project(&rows, &sizes, query, sort);
+            assert_eq!(initial.as_ref(), &[2, 1]); // installed peer and pending selected
+            let copy = Id::new(("fixture-copy", parent));
+            let selected_id = dlc_payload_row_id(parent, selected);
+            let peer_id = dlc_payload_row_id(parent, peer);
+            assert_ne!(selected_id, peer_id);
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 500.0));
+            let clip = Rect::from_min_size(pos2(20.0, 40.0), vec2(320.0, 112.0));
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                // Real fitted layout/track, not fixed synthetic row heights.
+                let layout = dlc_fitting_row_layout(
+                    ui.painter(), clip.width(), 60.0 * s, &rows[1].1,
+                    Some("Size on disk: 8 KiB / 已安装 / Установлено"), odin_body, s, clip.height(),
+                );
+                assert!(layout.height <= clip.height(), "a fitting row must be revealable");
+                let row = Rect::from_min_size(clip.min, vec2(clip.width(), layout.height));
+                let track = dlc_row_track_rect(row, &layout, true, s);
+                assert!(row.contains_rect(track));
+                assert!(row.left() + layout.text_x + layout.text_w < track.left(),
+                    "the title lane cannot cover the checkbox lane");
+                let clipped = row.translate(vec2(0.0, clip.height() - row.height() * 0.5));
+                assert!(!complete_row_clip(clipped, clip));
+                let geom = RowGeometry::measured(row, clip, 0.0);
+                let translation = clipped.top() - row.top();
+                assert!(geom.needs_reveal(false, clipped, clip, 0.0),
+                    "content reflow can reveal the exact child");
+                assert!(!geom.needs_reveal(false, clipped, clip, translation),
+                    "equal page movement is scrolling, not reflow");
+
+                let painted = PaintedOrder {
+                    frame: 10, copy, sort, query: query.to_owned(), child: selected,
+                    index: unique_child_rank(&rows, &initial, selected).unwrap(), geometry: geom,
+                };
+                let narrow = cache.project(&rows, &sizes, "102", sort);
+                assert_eq!(narrow.as_ref(), &[1]);
+                assert_eq!(unique_child_rank(&rows, &narrow, selected), Some(0));
+                assert!(!painted.remains_current(Some(copy), 11, sort, "102"),
+                    "an explicit search edit cannot spend the old passive scroll receipt");
+                let no_match = cache.project(&rows, &sizes, "missing", sort);
+                assert_eq!(dlc_filter::status(true, rows.len(), no_match.len()), Status::NoMatch);
+                assert_eq!(dlc_filter::restore_anchor(Some(selected), &rows, &no_match), None);
+                let cleared = cache.project(&rows, &sizes, "", sort);
+                assert_eq!(cleared.len(), rows.len());
+                assert_eq!(dlc_filter::restore_anchor(Some(selected), &rows, &cleared), Some(selected));
+
+                // The actual parent CompleteRowInput observes row scope and
+                // geometry. Mirror the draw's scope ingredients: projection,
+                // locale, child AppId and latest on/read-back, even if rank
+                // and geometry did not change between two frames.
+                let signature = |child, on, locale, rect: Rect| {
+                    Id::new((parent, "", sort, cleared.as_ref(), cache.presented_rows(),
+                        locale, child, on, s.to_bits(),
+                        (rect.min.x.to_bits(), rect.min.y.to_bits(), rect.max.x.to_bits(), rect.max.y.to_bits())))
+                };
+                let old = signature(selected, false, "zh", row);
+                let new = signature(selected, true, "ru", row);
+                let other = signature(peer, true, "ru", row);
+                let mut gate = super::CompleteRowInput::default();
+                let mut peer_gate = super::CompleteRowInput::default();
+                // Old paint and explicit controller confirm.
+                assert!(!gate.observe(Some(old), 20, false, false, false, false));
+                assert!(gate.observe(Some(old), 21, false, false, false, false));
+                gate.consume(21);
+                // Same row/id, new saved state/locale: cannot consume old A.
+                assert!(!gate.observe(Some(new), 22, false, false, false, false));
+                assert!(!peer_gate.observe(Some(other), 22, false, false, false, false));
+                assert!(!gate.observe(Some(new), 22, false, false, false, false),
+                    "another pass of the same frame is not a fresh paint");
+                // Manual wheel or a clipped fragment retires the row.
+                assert!(!gate.observe(Some(new), 23, false, false, false, true));
+                assert!(!gate.observe(None, 24, false, false, false, false));
+                // The fully revealed exact row is initially not actionable.
+                assert!(!gate.observe(Some(new), 25, false, false, false, false));
+                assert!(gate.observe(Some(new), 26, false, false, false, false),
+                    "a later independent controller gesture can use this exact visible child");
+            });
+            crate::test_textures::finish_frame(&ctx, &mut output);
+        }
+    }
+}

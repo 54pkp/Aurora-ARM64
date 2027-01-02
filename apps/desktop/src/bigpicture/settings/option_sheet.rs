@@ -514,4 +514,93 @@ mod tests {
         assert_eq!(bp.settings.last_focus,Some(survivor));
         assert_eq!(bp.focus.current,Some(survivor));
     }
+
+    #[test]
+    fn m56i_live_scale_locale_tail_contact_b_does_not_select_or_lose_saved_value() {
+        use crate::bigpicture::{focus::{Dir, Focus}, steam_ui::{gap5_picker, primitives::SpDropdownOutcome, settings_paint}};
+        use egui::{Context, Event, Key, Modifiers, PointerButton, RawInput, TouchDeviceId, TouchId, TouchPhase, ViewportId, pos2, vec2};
+        use SpDropdownOutcome::{Open, Cancelled, Selected};
+        let english = ["Option zero", "Option one", "Option two", "Option three", "Option four",
+            "Option five", "Option six", "Saved option", "Option eight", "Final option", "Cancel"];
+        let french = ["Choix zero", "Premier choix", "Deuxieme choix", "Troisieme choix",
+            "Quatrieme choix", "Cinquieme choix", "Sixieme choix",
+            "Choix enregistre\nDescription plus longue", "Huitieme choix", "Dernier choix", "Annuler"];
+        for (dpr, large_scale) in [(1., 1.5), (1.42, 1.42), (2., 1.5)] {
+            let ctx = Context::default();
+            ::ui::install_fonts(&ctx);
+            ctx.options_mut(|o| o.max_passes=1.try_into().unwrap());
+            let mut textures=crate::test_textures::FrameTextures::default();
+            let mut focus=Focus::default();
+            let screen=Rect::from_min_size(pos2(0.,0.),vec2(460.,300.));
+            let owner=Id::unique(("bp-set-row", DOWNLOADS, "dl-region"));
+            assert!(applies(DOWNLOADS,owner));
+            let old=owner.with(("listed-options",DOWNLOADS,1_u64));
+            let localized=owner.with(("listed-options",DOWNLOADS,2_u64));
+            let reopened=owner.with(("listed-options",DOWNLOADS,3_u64));
+            let mut time=0.;
+            let mut frame=|focus:&mut Focus,id,rows:&[&str],scale:f32,pct:u8,dir:Option<Dir>,confirm,events:Vec<Event>|{
+                time+=0.1;
+                let mut raw=RawInput {screen_rect:Some(screen),time:Some(time),focused:true,events,..Default::default()};
+                raw.viewports.entry(ViewportId::ROOT).or_default().native_pixels_per_point=Some(dpr);
+                let mut outcome=Open;
+                let mut out=ctx.run_ui(raw,|ui|{
+                    settings_paint::publish_native_text_scale(ui.ctx(),pct);
+                    focus.begin_drawer(ui,dir,confirm,|_|false,false);
+                    outcome=gap5_picker::show_settings_options(ui,focus,screen,id,rows,Some(7),
+                        css_unit(screen,scale,ui.ctx().pixels_per_point()),scale,Some(rows.len()-1));
+                });
+                textures.finish(&mut out);
+                let hits=(0..rows.len()).map(|i|crate::test_textures::last_pass_widget(&ctx,id.with(i))
+                    .map(|w|w.interact_rect).filter(|r|r.is_positive()&&screen.contains_rect(*r))).collect::<Vec<_>>();
+                let text=out.shapes.iter().filter_map(|s|match &s.shape{
+                    egui::Shape::Text(t) if !t.galley.elided=>Some(t.galley.job.text.clone()), _=>None
+                }).collect::<Vec<_>>();
+                (outcome,hits,text)
+            };
+            let touch=|serial,down,pos|vec![
+                Event::PointerMoved(pos), Event::Touch{device_id:TouchDeviceId(1),id:TouchId(serial),
+                    phase:if down{TouchPhase::Start}else{TouchPhase::End},pos,force:None},
+                Event::PointerButton{pos,button:PointerButton::Primary,pressed:down,modifiers:Modifiers::NONE},
+            ];
+            let esc=||Event::Key{key:Key::Escape,physical_key:None,pressed:true,repeat:false,modifiers:Modifiers::NONE};
+            assert_eq!(frame(&mut focus,old,&english,1.,100,None,true,vec![]).0,Open);
+            assert_eq!(focus.current,Some(old.with(7usize)));
+            let before=frame(&mut focus,old,&english,1.,100,None,false,vec![]);
+            let old_hit=before.1[7].expect("saved row visible");
+            assert_eq!(frame(&mut focus,old,&english,1.,100,None,false,touch(1,true,old_hit.center())).0,Open);
+            // Resize in-place while old contact is pressed; the prior release cannot commit.
+            assert_eq!(frame(&mut focus,old,&english,large_scale,150,None,false,vec![]).0,Open);
+            assert_eq!(focus.current,Some(old.with(7usize)));
+            assert_eq!(frame(&mut focus,old,&english,large_scale,150,None,true,touch(1,false,old_hit.center())).0,Open);
+            assert_eq!(focus.current,Some(old.with(7usize)));
+            assert_eq!(frame(&mut focus,old,&english,large_scale,150,None,false,vec![]).0,Open);
+            assert_eq!(frame(&mut focus,old,&english,large_scale,150,None,false,vec![esc()]).0,Cancelled);
+            // Locale change retires the parent catalogue; reopening is a fresh sheet
+            // with the same saved value, not an old pointer/label or an index-zero default.
+            focus=Focus::default();
+            assert_eq!(frame(&mut focus,localized,&french,large_scale,150,None,true,vec![]).0,Open);
+            assert_eq!(focus.current,Some(localized.with(7usize)));
+            let settled=frame(&mut focus,localized,&french,large_scale,150,None,false,vec![]);
+            assert!(settled.2.iter().any(|label|label==french[7]));
+            assert!(!settled.2.iter().any(|label|label==english[7]));
+            for i in 8..=9 {
+                assert_eq!(frame(&mut focus,localized,&french,large_scale,150,Some(Dir::Down),false,vec![]).0,Open);
+                assert_eq!(focus.current,Some(localized.with(i)));
+            }
+            let bottom=frame(&mut focus,localized,&french,large_scale,150,None,false,vec![]);
+            let tail=bottom.1[9].expect("last actual value is fully reachable");
+            assert!(tail.height()>=crate::bigpicture::paint::MIN_HIT_TARGET_PX);
+            assert_eq!(frame(&mut focus,localized,&french,large_scale,150,None,false,touch(2,true,tail.center())).0,Open);
+            let mut back=touch(2,false,tail.center());back.push(esc());
+            // B / Escape wins even when touch release and A arrive on the last visible row.
+            assert_eq!(frame(&mut focus,localized,&french,large_scale,150,None,true,back).0,Cancelled);
+            focus=Focus::default();
+            assert_eq!(frame(&mut focus,reopened,&french,large_scale,150,None,true,vec![]).0,Open);
+            assert_eq!(focus.current,Some(reopened.with(7usize)));
+            let fresh=frame(&mut focus,reopened,&french,large_scale,150,None,false,vec![]).1[7].unwrap();
+            assert_eq!(frame(&mut focus,reopened,&french,large_scale,150,None,false,touch(3,true,fresh.center())).0,Open);
+            assert_eq!(frame(&mut focus,reopened,&french,large_scale,150,None,false,touch(3,false,fresh.center())).0,Selected(7));
+        }
+    }
+
 }

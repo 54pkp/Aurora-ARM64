@@ -330,10 +330,11 @@ impl ReceiptWatermark {
         let bytes = sample.meter.and_then(|(axis, (done, total))| {
             // Zero is unknown. Once payload is measured in this phase, a
             // missing payload observation cannot select the unrelated disk meter.
-            if total == 0 || (axis == MeterAxis::Disk && self.last_received.is_some()) {
+            if total == 0 || done > total || (axis == MeterAxis::Disk && self.last_received.is_some()) {
+                // An impossible observation is not a full meter or a floor
+                // for a later valid estimate.
                 return None;
             }
-            let done = done.min(total);
             if (axis == MeterAxis::Payload && self.last_received.is_some_and(|old| done < old))
                 || (axis == MeterAxis::PostWireDisk
                     && sample.received.zip(self.last_received).is_some_and(|(wire, old)| wire < old))
@@ -598,6 +599,13 @@ enum Summary {
     Incomplete,
 }
 
+// Validate raw producer pairs at the presentation admission boundary.
+// An active operation with unknown/inconsistent amounts stays active, but
+// must not be submitted to the historical saturating formatting helper.
+fn observed_progress_pair(done: u64, total: u64) -> BytePair {
+    if total > 0 && done <= total { (done, total) } else { (0, 0) }
+}
+
 impl Summary {
     fn storage(state: &client::State, id: model::AppId) -> Option<Self> {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -605,7 +613,7 @@ impl Summary {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some(p) = scoped {
             match move_receipt_stage(p.phase, state.moving.contains_key(&id)) {
-                MoveReceiptStage::Active => return Some(Self::Moving((p.done_bytes, p.total_bytes))),
+                MoveReceiptStage::Active => return Some(Self::Moving(observed_progress_pair(p.done_bytes, p.total_bytes))),
                 MoveReceiptStage::AwaitingTerminal => return Some(Self::MoveAwaitingReceipt),
                 MoveReceiptStage::Terminal => {}
             }
@@ -618,7 +626,7 @@ impl Summary {
         }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         if let Some(p) = state.moving.get(&id) {
-            return Some(Self::Moving((p.done_bytes, p.total_bytes)));
+            return Some(Self::Moving(observed_progress_pair(p.done_bytes, p.total_bytes)));
         }
         if let Some(p) = state.backing_up.get(&id) {
             return Some(Self::BackingUp((p.done_bytes, p.total_bytes)));
@@ -639,8 +647,8 @@ impl Summary {
         }
         // Local verification is independent of the network-worker queue and
         // must not inherit its pause, offline state, or wire denominator.
-        if let Some(d) = download.filter(|d| d.verifying()) {
-            return Some(Self::Transfer("Verifying files…", (d.disk_done, d.disk_total)));
+        if let Some(d) = download.filter(|d| d.verifying() && d.error.is_none()) {
+            return Some(Self::Transfer("Verifying files…", observed_progress_pair(d.disk_done, d.disk_total)));
         }
         if let Some(TransferPresentation::Observed(metrics)) = transfer {
             if let Some((label, disk)) = post_wire_disk(metrics) {
@@ -3612,4 +3620,68 @@ fn m54l_detached_source_keeps_pending_locations_without_reviving_progress() {
     assert_eq!(recovered, MoveTerminalScope::CheckOriginal);
     let label = move_phase_label(Cancelled);
     assert_eq!(move_terminal_text(recovered, label, label.into(), src, dst).as_deref(), Some(label));
+}
+
+#[cfg(test)]
+#[test]
+fn m56i_raw_verification_and_move_amount_admission_does_not_create_full_meter() {
+    let mut verify = DownloadStatus {
+        app_id: 71, phase: DownloadPhase::Verifying,
+        downloaded: 64, download_total: 64,
+        disk_done: 32, disk_total: 64, ..Default::default()
+    };
+    let read = |d: &DownloadStatus| Summary::read(None, Some(d), None, None, None).unwrap();
+    assert_eq!(read(&verify).progress_fraction(), Some(0.5));
+    // A contradictory/torn disk denominator cannot borrow the old wire
+    // total or become 100%; a later measured zero is a real zero.
+    for (done,total) in [(33,32),(u64::MAX,u64::MAX-1),(5,0),(0,0)] {
+        verify.disk_done=done;
+        verify.disk_total=total;
+        let row=read(&verify);
+        assert!(matches!(row,Summary::Transfer("Verifying files…",_)));
+        assert_eq!(row.bytes(),None);
+        assert_eq!(row.progress_fraction(),None);
+        assert_eq!(observed_progress_pair(done,total),(0,0));
+    }
+    verify.disk_done=0;
+    verify.disk_total=64;
+    assert_eq!(read(&verify).progress_fraction(),Some(0.0));
+    verify.disk_done=u64::MAX-1;
+    verify.disk_total=u64::MAX;
+    assert!(read(&verify).progress_fraction().unwrap()<1.0);
+    verify.disk_done=u64::MAX;
+    assert_eq!(read(&verify).progress_fraction(),Some(1.0));
+    verify.error=Some("operation cancelled.".into());
+    let cancelled=read(&verify);
+    assert_eq!(cancelled,Summary::Incomplete);
+    assert_eq!(cancelled.progress_fraction(),None);
+    // A cancelled verification removes its old status; no retained success.
+    assert!(Summary::read(None,None,None,None,None).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn m56i_contradictory_receipt_does_not_pin_full_progress_or_stop_return() {
+    let ctx=egui::Context::default();
+    let mut textures=crate::test_textures::FrameTextures::default();
+    let key=egui::Id::unique(("m56i-synthetic",7u64,4u64,71u32));
+    let target=std::path::Path::new("/fixture/target");
+    let mut step=|job,stage,label,pair:Option<BytePair>| {
+        let mut readback=None;
+        let mut out=ctx.run_ui(egui::RawInput::default(),|ui| {
+            readback=Some(observe_job_receipt(ui.ctx(),key,job,Some(target),
+                ReceiptSample {stage,label,meter:pair.map(|p|(MeterAxis::Disk,p)),received:None}));
+        });
+        textures.finish(&mut out);
+        readback.unwrap()
+    };
+    assert_eq!(step(9,1,"Copying",Some((60,100))).bytes,Some((60,100)));
+    assert_eq!(step(9,1,"Copying",Some((101,100))).bytes,None);
+    assert_eq!(step(9,1,"Copying",Some((80,100))).bytes,Some((80,100)));
+    let stopping=step(9,5,"Stopping",None);
+    assert_eq!(stopping.bytes,None);
+    let late=step(9,1,"Copying",Some((100,100)));
+    assert!(late.stale_stage && late.bytes.is_none());
+    assert_eq!(late.label,"Stopping");
+    assert_eq!(step(10,1,"Copying",Some((0,200))).bytes,Some((0,200)));
 }
