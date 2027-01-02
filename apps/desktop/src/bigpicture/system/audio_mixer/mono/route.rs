@@ -685,13 +685,21 @@ impl Plan {
         }
     }
 
-    // A coherent readback can name a new default legitimately. Only the
-    // old lease's exact node names matter; never claim the replacement.
+    // The two default aliases can agree after their node has disappeared.
+    // Require a current sink witness before declaring the cutover settled,
+    // but allow a legitimate external (including virtual) sink without
+    // acquiring any authority to change it.
     fn release_settled(&self, graph: Option<&Graph>) -> bool {
-        graph.is_some_and(|g| g.coherent() && g.default.as_deref() != Some(self.inlet.as_str()) && !g.rows.iter().any(|r| {
-            interface(r, "Node") && (props(r)["node.name"] == self.inlet
-                || props(r)["node.name"] == self.outlet)
-        }))
+        graph.is_some_and(|g| {
+            let Some(default) = g.default.as_deref() else { return false };
+            g.coherent() && default != self.inlet
+                && g.node_row(default).is_some_and(|r| matches!(
+                    props(r)["media.class"].as_str(), Some("Audio/Sink" | "Audio/Duplex")))
+                && !g.rows.iter().any(|r| {
+                    interface(r, "Node") && (props(r)["node.name"] == self.inlet
+                        || props(r)["node.name"] == self.outlet)
+                })
+        })
     }
 
     fn can_restore(&self, graph: &Graph, pid: u32, published: Option<&Node>) -> bool {
@@ -2182,5 +2190,131 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn m55z_reselect_requires_current_default_node_and_retires_old_command() {
+        use super::super::PhysicalOutput;
+        use crate::bigpicture::system::audio_mixer::{SettingsAudioKind, SettingsAudioServer, SettingsAudioTarget};
+        use std::sync::{Arc, atomic::{AtomicBool,Ordering}};
+        let a="alsa_output.card.stereo";
+        let b="alsa_output.dock.stereo";
+        let mut rows=graph_rows();
+        rows[3]["info"]["params"]["Route"]=json!([]);
+        rows.extend([
+            json!({"id":20,"type":"PipeWire:Interface:Device","info":{"props":{"object.serial":200,"device.api":"alsa"},"params":{"Route":[]}}}),
+            json!({"id":21,"type":"PipeWire:Interface:Node","info":{"props":{"object.serial":210,"device.id":20,"media.class":"Audio/Sink","node.name":b}}}),
+            port(22,21,"FL","in"),port(23,21,"FR","in"),
+        ]);
+        let at=Instant::now();
+        let witness=|name:&str,serial,index,epoch| PhysicalOutput {
+            target:SettingsAudioTarget {kind:SettingsAudioKind::Output,index,serial,name:name.into(),
+                server:SettingsAudioServer {cookie:7,socket_device:1,socket_inode:2}},
+            port:None,epoch,lease:Arc::new(AtomicBool::new(true)),sampled_at:at,
+        };
+        let wa=witness(a,50,70,1);
+        let pa=Plan::for_output(&graph(&rows,a).unwrap(),"44-1",&wa).unwrap();
+        create(&mut rows,&pa);
+        let late_a=graph(&rows,&pa.inlet).unwrap();
+        let (i,o)=late_a.pair(&pa,44,&pa.target).unwrap();
+        use super::super::{MixerRouteFence, State, MonoFailure};
+        let mut state=State::default();
+        let mut fence=MixerRouteFence::default();
+        assert!(state.request_if_current(state.snapshot(at),true,at));
+        let rev_a=state.revision;
+        assert!(state.confirm(rev_a,at));
+        let shown_a=state.snapshot(at);
+        let mut auth=RestoreAuthority::default();
+        auth.published();
+        assert_eq!(auth.observe(pa.readback(Some(&late_a),44,Some(&i),Some(&o))),Readback::Confirmed);
+        wa.lease.store(false,Ordering::Release);
+        let mut switched=rows.clone();
+        switched[2]["metadata"][0]["value"]["name"]=json!(b);
+        let split=Graph::sample(&serde_json::to_vec(&switched).unwrap(),7,&pa.inlet).unwrap();
+        assert_eq!(auth.observe(pa.readback(Some(&split),44,Some(&i),Some(&o))),Readback::Revoked);
+        assert!(auth.release_target(&pa,&late_a,44,Some(&i),Some(&o)).is_none());
+        assert!(!wa.current(at));
+        let cut=at+Duration::from_millis(1);
+        fence.begin(1,cut);
+        assert!(state.suspend_receipt(rev_a));
+        let pending=state.snapshot(cut);
+        assert!(!pending.enabled && pending.pending);
+        assert!(!state.request_if_current(shown_a,false,cut));
+        assert!(!state.request_if_current(pending,true,cut));
+        assert!(!fence.current(at));
+        // Both default names still echo B, but the dock node vanished.
+        // A matching pair of stale aliases is not settlement.
+        let mut torn=switched.clone();
+        torn.retain(|r| !matches!(id(r),Some(8..=16)|Some(21..=23)));
+        let missing=graph(&torn,b).unwrap();
+        assert!(!pa.release_settled(Some(&missing)));
+        let mut clean=switched.clone();
+        clean.retain(|r| !matches!(id(r),Some(8..=16)));
+        let gb=graph(&clean,b).unwrap();
+        assert!(pa.release_settled(Some(&gb)));
+        let elapsed=std::cell::Cell::new(0u64);
+        let mut probes=[&missing,&gb].into_iter();
+        assert!(poll_release(|| Duration::from_millis(1500-elapsed.get()),
+            || pa.release_settled(probes.next()),
+            |step| elapsed.set(elapsed.get()+step.as_millis() as u64)));
+        assert_eq!(elapsed.get(),40, "must not settle before the real default returns");
+        let settled=cut+Duration::from_millis(40);
+        state.finish_release(rev_a,Some(MonoFailure::Readback));
+        fence.settle(1,settled);
+        assert!(!state.confirm(rev_a,settled));
+        assert!(!fence.current(cut));
+        assert!(fence.current(settled));
+        assert!(state.request_if_current(state.snapshot(settled),true,settled));
+        let rev_b=state.revision;
+        assert!(!state.request_if_current(state.snapshot(settled),true,settled));
+        assert!(state.confirm(rev_b,settled));
+        let shown_b=state.snapshot(settled);
+        state.finish_release(rev_a,Some(MonoFailure::Cleanup));
+        assert_eq!(state.snapshot(settled),shown_b);
+        let mut virtual_sink=clean.clone();
+        virtual_sink.iter_mut().find(|r| id(r)==Some(21)).unwrap()["info"]["props"]["node.virtual"]=json!(true);
+        let gv=graph(&virtual_sink,b).unwrap();
+        assert!(pa.release_settled(Some(&gv)));
+        assert!(Plan::new(&gv,"44-foreign").is_none());
+        let mut ambiguous=clean.clone();
+        let mut duplicate=ambiguous.iter().find(|r| id(r)==Some(21)).unwrap().clone();
+        duplicate["id"]=json!(30);
+        duplicate["info"]["props"]["object.serial"]=json!(300);
+        ambiguous.push(duplicate);
+        assert!(!pa.release_settled(graph(&ambiguous,b).as_ref()));
+        let wb=witness(b,210,71,2);
+        assert!(Plan::for_output(&gb,"44-2",&wa).is_none());
+        let pb=Plan::for_output(&gb,"44-2",&wb).unwrap();
+        let props_b:Value=serde_json::from_str(&pb.argv()[11]).unwrap();
+        assert_eq!(props_b["target.object"],"210");
+        assert_eq!(serde_json::from_str::<Value>(&Plan::route_args(&pb.inlet).unwrap()[4]).unwrap()["name"],pb.inlet);
+        // Fast return to A rejects the B target and retired A lease.
+        wb.lease.store(false,Ordering::Release);
+        clean[2]["metadata"][0]["value"]["name"]=json!(a);
+        let ga=graph(&clean,a).unwrap();
+        assert!(Plan::for_output(&ga,"44-3",&wb).is_none());
+        let wa2=witness(a,50,70,3);
+        assert!(!wa.same_route(&wa2));
+        let fresh=Plan::for_output(&ga,"44-3",&wa2).unwrap();
+        let props_a:Value=serde_json::from_str(&fresh.argv()[11]).unwrap();
+        assert_eq!(props_a["target.object"],"50");
+        assert_ne!(fresh.inlet,pa.inlet);
+        assert_ne!(fresh.inlet,pb.inlet);
+        let returned=settled+Duration::from_millis(1);
+        fence.begin(1,returned);
+        assert!(state.suspend_receipt(rev_b));
+        state.finish_release(rev_b,Some(MonoFailure::Readback));
+        fence.settle(1,returned);
+        assert!(!state.request_if_current(shown_b,false,returned));
+        assert!(state.request_if_current(state.snapshot(returned),true,returned));
+        let rev_a2=state.revision;
+        assert!(state.confirm(rev_a2,returned));
+        let shown_a2=state.snapshot(returned);
+        assert_ne!(shown_a2.input_epoch,shown_a.input_epoch);
+        assert!(!state.confirm(rev_a,returned));
+        assert!(!state.confirm(rev_b,returned));
+        assert!(!state.request_if_current(shown_a,false,returned));
+        assert!(state.request_if_current(shown_a2,false,returned));
+        assert!(auth.release_target(&pa,&late_a,44,Some(&i),Some(&o)).is_none());
+    }
 
 }

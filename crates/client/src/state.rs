@@ -376,6 +376,8 @@ pub struct State {
     /// Games whose install script is running before they start: the step.
     pub install_script: HashMap<AppId, String>,
     pub comments: crate::read_cache::ReadCache<SteamId, Result<model::Comments, String>, 64>,
+    comment_pages: crate::social::CommentPages,
+    comment_page_login: Option<(SteamId, u64)>,
     /// Profile showcases, in the owner's order.
     pub showcases: crate::read_cache::ReadCache<SteamId, Result<Vec<model::Showcase>, String>, 64>,
     /// Steam's profile page data (right column, top friends, recent activity).
@@ -1418,6 +1420,20 @@ impl State {
         receipt.same_request(request).then_some(result)
     }
 
+    pub fn comment_page_scope(&self) -> Option<(SteamId, u64)> {
+        let identity = (self.steam_id, self.launch_epoch);
+        (self.phase == Phase::LoggedIn && self.account != "demo" && self.online()
+            && self.comment_page_login == Some(identity)).then_some(identity)
+    }
+
+    pub fn comment_page(&self, read: crate::social::CommentPageRead) -> Option<&Result<model::Comments, String>> {
+        self.comment_pages.result(self.comment_page_scope(), read)
+    }
+
+    pub fn comment_page_needs_refresh(&self, read: crate::social::CommentPageRead) -> bool {
+        self.comment_pages.needs_refresh(self.comment_page_scope(), read)
+    }
+
     fn retire_profile_page_reads(&mut self) {
         // Only retire a generation at an actual scope boundary. Independent
         // profiles may start in either order during a live connection.
@@ -1821,6 +1837,8 @@ impl State {
         {
             self.retire_profile_review_receipts();
             self.retire_profile_page_reads();
+            self.comment_page_login = None;
+            self.comment_pages.retire();
         } else if !self.scoped_profile_reviews.is_empty() {
             // A cancelled view cannot read its weak receipt even before
             // the next event; that event also drops its bounded cache data.
@@ -2082,6 +2100,18 @@ impl State {
             Event::Locations { .. } | Event::ProfileSaved { .. } => {}
             Event::Comments { steam_id, result } => {
                 self.comments.insert(*steam_id, result.clone());
+            }
+            Event::CommentPageStarted { read } => {
+                let scope = self.comment_page_scope();
+                self.comment_pages.start(scope, *read);
+            }
+            Event::CommentPageFinished { read, result } => {
+                let scope = self.comment_page_scope();
+                self.comment_pages.finish(scope, *read, result);
+            }
+            Event::ProfileCommentsChanged { owner, epoch, subject, order } => {
+                let scope = self.comment_page_scope();
+                self.comment_pages.changed(scope, *owner, *epoch, *subject, *order);
             }
             Event::Showcases { steam_id, result } => {
                 self.showcases.insert(*steam_id, result.clone());
@@ -3115,6 +3145,7 @@ impl State {
                     self.retire_properties_quota();
                     self.properties_quota_epoch = (*owner != 0 && self.account != "demo").then_some((*owner, *epoch));
                     self.profile_review_login = (*owner != 0 && self.account != "demo").then_some((*owner, *epoch));
+                    self.comment_page_login = (*owner != 0 && self.account != "demo").then_some((*owner, *epoch));
                     self.launch_epoch = *epoch;
                     self.support_reads = Default::default();
                     self.support_read_identity = None;
@@ -6875,6 +6906,72 @@ mod group_tests {
         assert_eq!(state.hub.home_activity(7,"english").unwrap().as_ref().unwrap().posts.len(),1);
         state.apply(&Event::Link(crate::Link::Offline));
         assert!(state.hub.home_activity(7,"english").is_none());
+    }
+
+    #[test]
+    fn m55r_comments_current_page_retry_visit_and_mutation_require_exact_source() {
+        use crate::{Link, social::{CommentPageRead, next_comment_start}};
+
+        fn session(state: &mut State, owner: SteamId, epoch: u64) {
+            state.apply(&Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+            state.apply(&Event::LaunchEpoch { owner, epoch });
+            state.apply(&Event::Link(Link::Online));
+        }
+        fn start(state: &mut State, read: CommentPageRead) {
+            state.apply(&Event::CommentPageStarted { read });
+        }
+        fn ok(state: &mut State, read: CommentPageRead, total: u32) {
+            state.apply(&Event::CommentPageFinished { read, result: Ok(model::Comments { total, items: vec![] }) });
+        }
+        fn total(state: &State, read: CommentPageRead) -> Option<u32> {
+            Some(state.comment_page(read)?.as_ref().ok()?.total)
+        }
+        let mut state = State::default();
+        session(&mut state, 7, 10);
+        let first = CommentPageRead::next(None, (7, 10), 42, 0);
+        let old_write = crate::session::community_order();
+        let older = CommentPageRead::next(Some(first), (7, 10), 42, 6);
+        let retry = CommentPageRead::next(Some(older), (7, 10), 42, 6);
+        let other = CommentPageRead::next(None, (7, 10), 43, 0);
+        for read in [first, older, retry, other] { start(&mut state, read); }
+        ok(&mut state, retry, 22);
+        ok(&mut state, first, 99);
+        state.apply(&Event::CommentPageFinished { read: older, result: Err("old error".into()) });
+        state.apply(&Event::ProfileCommentsChanged { owner: 7, epoch: 10, subject: 42, order: old_write });
+        ok(&mut state, other, 17);
+        assert_eq!(total(&state, retry), Some(22));
+        assert_eq!(total(&state, other), Some(17));
+        assert!(state.comment_page(first).is_none() && state.comment_page(older).is_none());
+        assert!(!state.comment_page_needs_refresh(retry));
+
+        let actual_write = crate::session::community_order();
+        state.apply(&Event::ProfileCommentsChanged { owner: 7, epoch: 10, subject: 42, order: actual_write });
+        assert_eq!(next_comment_start(&state, retry), Some(6));
+        assert_eq!(total(&state, other), Some(17));
+        assert!(state.comment_page(retry).is_none());
+
+        let fresh = CommentPageRead::next(Some(retry), (7, 10), 42, 6);
+        let return_visit = CommentPageRead::next(None, (7, 10), 42, 0);
+        start(&mut state, fresh);
+        start(&mut state, return_visit);
+        ok(&mut state, fresh, 3);
+        assert_eq!(next_comment_start(&state, fresh), Some(0));
+        assert!(state.comment_page(return_visit).is_none(), "do not borrow a previous visit's terminal");
+        ok(&mut state, return_visit, 3);
+        assert_eq!(total(&state, return_visit), Some(3));
+
+        state.apply(&Event::Link(Link::Reconnecting { attempt: 1, retry_in: 1 }));
+        assert!(state.comment_page(return_visit).is_none());
+        session(&mut state, 7, 11);
+        start(&mut state, return_visit);
+        ok(&mut state, return_visit, 100);
+        assert!(state.comment_page(return_visit).is_none());
+        let current = CommentPageRead::next(None, (7, 11), 42, 0);
+        start(&mut state, current);
+        ok(&mut state, current, 6);
+        assert_eq!(total(&state, current), Some(6));
+        session(&mut state, 8, 12);
+        assert!(state.comment_page(current).is_none());
     }
 
     #[test]

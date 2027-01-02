@@ -94,6 +94,7 @@ impl HistoryTurns {
 pub(super) struct LoginEvents {
     live: Arc<RwLock<bool>>,
     history: Arc<Mutex<HistoryTurns>>,
+    legacy_comments: Arc<Mutex<crate::social::LegacyCommentOrder>>,
     pub(super) events: Sink,
     pub(super) chat: Sink,
 }
@@ -124,7 +125,30 @@ impl LoginEvents {
                 forward(event);
             }
         });
-        Self { live, history: Default::default(), events, chat }
+        Self { live, history: Default::default(), legacy_comments: Default::default(), events, chat }
+    }
+
+    /// Keep the legacy event shape. Hold the ordering guard through the
+    /// exact transport's gated enqueue, never across request I/O.
+    pub(super) fn legacy_comments(
+        &self, subject: model::SteamId, order: u64, explicit: bool,
+    ) -> Option<Sink> {
+        {
+            let mut seen = self.legacy_comments.lock().ok()?;
+            if explicit {
+                if !seen.start(subject, order) { return None; }
+            } else {
+                seen.admit_mutation(subject, order);
+            }
+        }
+        let seen = self.legacy_comments.clone();
+        let enqueue = self.chat.clone();
+        Some(Arc::new(move |event| {
+            let Event::Comments { steam_id, .. } = &event else { return };
+            if *steam_id != subject { return; }
+            let Ok(mut seen) = seen.lock() else { return };
+            if seen.publish(subject, order, explicit) { enqueue(event); }
+        }))
     }
 
     pub(super) fn download_completion_notice(
@@ -363,6 +387,7 @@ fn account_event(event: &Event) -> bool {
             | Hub(_)
             | Profile(_)
             | Comments { .. }
+            | CommentPageStarted { .. } | CommentPageFinished { .. } | ProfileCommentsChanged { .. }
             | CommentPosted { .. }
             | Showcases { .. }
             | ProfilePage { .. }
@@ -1008,6 +1033,28 @@ mod tests {
         assert!(matches!(rejected, Event::DownloadFinished {
             result: Err(crate::DownloadFinishError::Cancelled), notice: None, ..
         }));
+    }
+
+    #[test]
+    fn m55r_legacy_comments_keep_event_shape_but_drop_old_terminals() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let out: Sink = Arc::new(move |e| { let _ = tx.send(e); });
+        let login = LoginEvents::new(&out);
+        let old = login.legacy_comments(42, 10, true).unwrap();
+        let write = login.legacy_comments(42, 11, false).unwrap();
+        let current = login.legacy_comments(42, 12, true).unwrap();
+        let err = |subject, msg: &str| Event::Comments { steam_id: subject, result: Err(msg.into()) };
+        current(err(43, "wrong subject"));
+        current(err(42, "current"));
+        old(err(42, "old page"));
+        write(err(42, "old write refresh"));
+        current(err(42, "duplicate"));
+        assert!(matches!(rx.try_recv(), Ok(Event::Comments { steam_id: 42, result: Err(e) }) if e == "current"));
+        assert!(rx.try_recv().is_err());
+        let in_flight = login.legacy_comments(42, 13, true).unwrap();
+        drop(login);
+        in_flight(err(42, "retired"));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

@@ -3341,6 +3341,7 @@ fn community_target(command: &Command) -> Option<CommunityTarget> {
         | Command::BlockFriend { steam_id, .. } | Command::SetNickname { steam_id, .. }
         | Command::Hub(crate::hub::Request::Achievements { steam_id, .. }) =>
             Some(CommunityTarget::Profile(*steam_id)),
+        Command::LoadCommentsForVisit { read } => Some(CommunityTarget::Profile(read.subject)),
         Command::LoadGroupHistory { group_id, chat_id, .. } =>
             Some(CommunityTarget::Room(*group_id, *chat_id)),
         Command::SetNicknameScoped(request) => Some(CommunityTarget::Profile(request.friend)),
@@ -15257,10 +15258,23 @@ async fn online(
                         });
                     });
                 }
-                Some(Command::LoadComments { steam_id, start }) => st.with_web(chat_sink, move |web, sink| async move {
-                    let result = crate::social::comments(web.as_deref().ok(), steam_id, start).await;
-                    sink(Event::Comments { steam_id, result });
-                }),
+                Some(Command::LoadComments { steam_id, start }) => {
+                    let Some(order) = community_stamp else { continue };
+                    let Some(result_sink) = st.profile_events.legacy_comments(steam_id, order, true) else { continue };
+                    st.with_web(&result_sink, move |web, sink| async move {
+                        let result = crate::social::comments(web.as_deref().ok(), steam_id, start).await;
+                        sink(Event::Comments { steam_id, result });
+                    });
+                }
+                Some(Command::LoadCommentsForVisit { read }) => {
+                    if st.account != "demo" && st.live_social() && read.admitted(st.me, st.launch_epoch, community_floor) {
+                        chat_sink(Event::CommentPageStarted { read });
+                        st.with_web(chat_sink, move |web, sink| async move {
+                            let result = crate::social::comments(web.as_deref().ok(), read.subject, read.start).await;
+                            sink(Event::CommentPageFinished { read, result });
+                        });
+                    }
+                }
                 Some(Command::LoadProfilePage { steam_id, language, read }) => {
                     if read.subject == steam_id && read.current(st.me, st.launch_epoch)
                         && st.live_social() && st.account != "demo"
@@ -15425,44 +15439,60 @@ async fn online(
                         });
                     }
                 }
-                Some(Command::PostComment { steam_id, text }) => st.with_web(chat_sink, move |web, sink| async move {
-                    let result = match web {
-                        Ok(w) => crate::social::post_comment(&w, steam_id, &text).await,
-                        Err(e) => Err(e),
-                    };
-                    let ok = result.is_ok();
-                    sink(Event::CommentPosted { steam_id, result: result.map(|_| ()) });
-                    if ok {
-                        let w = crate::market::Web::anonymous();
-                        sink(Event::Comments { steam_id, result: crate::social::comments(Some(&w), steam_id, 0).await });
-                    }
-                }),
-                Some(Command::DeleteComment { steam_id, comment_id }) => {
-                    let conn = st.conn.clone();
+                Some(Command::PostComment { steam_id, text }) => {
+                    let Some(order) = community_stamp else { continue };
+                    let (owner, epoch) = (st.me, st.launch_epoch);
+                    let legacy_refresh = st.profile_events.legacy_comments(steam_id, order, false);
                     st.with_web(chat_sink, move |web, sink| async move {
-                    // Steam's comment service first (what its web pages use
-                    // now), the old form endpoint if that fails.
-                    let result = match crate::social::delete_comment_service(&conn, steam_id, comment_id).await {
-                        Ok(()) => {
-                            let anon = crate::market::Web::anonymous();
-                            let w: &crate::market::Web = match &web {
-                                Ok(w) => w,
-                                Err(_) => &anon,
-                            };
-                            crate::social::comments(Some(w), steam_id, 0).await
-                        }
-                        Err(service) => {
-                            tracing::warn!("Community.DeleteCommentFromThread: {service}");
-                            match web {
-                                Ok(w) => crate::social::delete_comment(&w, steam_id, comment_id).await,
-                                Err(e) => Err(e),
+                        let result = match web {
+                            Ok(w) => crate::social::post_comment(&w, steam_id, &text).await,
+                            Err(e) => Err(e),
+                        };
+                        let ok = result.is_ok();
+                        sink(Event::CommentPosted { steam_id, result: result.map(|_| ()) });
+                        if ok {
+                            sink(Event::ProfileCommentsChanged { owner, epoch, subject: steam_id, order });
+                            if let Some(refresh) = legacy_refresh {
+                                let w = crate::market::Web::anonymous();
+                                refresh(Event::Comments { steam_id, result: crate::social::comments(Some(&w), steam_id, 0).await });
                             }
                         }
-                    };
-                    match result {
-                        Ok(page) => sink(Event::Comments { steam_id, result: Ok(page) }),
-                        Err(e) => sink(Event::Error(format!("Couldn't delete the comment: {e}"))),
-                    }
+                    });
+                }
+                Some(Command::DeleteComment { steam_id, comment_id }) => {
+                    let Some(order) = community_stamp else { continue };
+                    let (owner, epoch) = (st.me, st.launch_epoch);
+                    let legacy_refresh = st.profile_events.legacy_comments(steam_id, order, false);
+                    let conn = st.conn.clone();
+                    st.with_web(chat_sink, move |web, sink| async move {
+                        let changed = || sink(Event::ProfileCommentsChanged { owner, epoch, subject: steam_id, order });
+                        // Steam's comment service first, then the original web fallback.
+                        let result = match crate::social::delete_comment_service(&conn, steam_id, comment_id).await {
+                            Ok(()) => {
+                                changed();
+                                let anon = crate::market::Web::anonymous();
+                                let w: &crate::market::Web = match &web {
+                                    Ok(w) => w,
+                                    Err(_) => &anon,
+                                };
+                                crate::social::comments(Some(w), steam_id, 0).await
+                            }
+                            Err(service) => {
+                                tracing::warn!("Community.DeleteCommentFromThread: {service}");
+                                let result = match web {
+                                    Ok(w) => crate::social::delete_comment(&w, steam_id, comment_id).await,
+                                    Err(e) => Err(e),
+                                };
+                                if result.is_ok() { changed(); }
+                                result
+                            }
+                        };
+                        match result {
+                            Ok(page) => if let Some(refresh) = legacy_refresh {
+                                refresh(Event::Comments { steam_id, result: Ok(page) });
+                            },
+                            Err(e) => sink(Event::Error(format!("Couldn't delete the comment: {e}"))),
+                        }
                     });
                 }
                 Some(Command::LoadBadges { steam_id }) => st.with_web(chat_sink, move |web, sink| async move {

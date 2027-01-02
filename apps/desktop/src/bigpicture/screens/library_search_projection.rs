@@ -1451,6 +1451,64 @@ mod tests {
     }
 
     #[test]
+    fn m55z_new_multilingual_detail_return_keeps_local_focus_after_late_store_empty() {
+        for late_response in [Ok(vec![]), Ok(vec![42]), Err("old read failed".into())] {
+            let who = owner(7, "schinese");
+            let session = (8, 10);
+            let old_query = "\u{96ea} old";
+            let new_query = "\u{661f}\u{6cb3} \u{e9}toile";
+            let mut view = Visit::default();
+            view.sync_session(session);
+            view.sync(who.clone(), old_query, 1, 1, false);
+            view.scope = Scope::Store;
+            assert_eq!(view.store_poll(&who, session, old_query, 1, old_query, false), Some(true));
+            view.store_polled();
+            let retired_store = view.key(Source::Store, 42);
+            view.remember_focus(FocusAnchor::Row(retired_store));
+            let response = store_projection(Some(late_response), |id: &u32| *id, |_| Some(true));
+
+            assert_eq!(view.sync(who.clone(), "", 2, 1, false), (true, false));
+            assert!(view.focus_anchor().is_none());
+            assert_eq!(view.store_poll(&who, session, "", 2, old_query, false), None);
+            assert_eq!(view.pill_count(Scope::Store), None);
+
+            assert_eq!(view.sync(who.clone(), new_query, 3, 1, false), (true, false));
+            view.scope = Scope::Library;
+            assert_eq!(view.store_poll(&who, session, new_query, 3, old_query, false), None);
+            view.set_source_count(Source::Library, Some(2));
+            let row = view.key(Source::Library, 42);
+            let chosen = FocusAnchor::Row(row);
+            view.remember_focus(chosen);
+            assert_eq!(view.focus_anchor(), Some(chosen));
+            assert_eq!(view.sync(who.clone(), new_query, 3, 2, true), (false, true));
+            assert_eq!(view.scope, Scope::Library);
+            assert!(view.editor_edit_is(new_query, 3));
+            assert_eq!(view.focus_anchor(), Some(chosen));
+
+            // The old payload really is projectable (even Empty or Error).
+            // Only the current query is admitted to the current provider slot.
+            assert!(matches!(response, Projection::Empty | Projection::Ready(_) | Projection::Error(_)));
+            assert_eq!(view.store_poll(&who, session, new_query, 3, old_query, false), None);
+            assert_eq!(view.pill_count(Scope::Store), None);
+            assert_eq!(view.store_poll(&who, session, new_query, 3, new_query, false), Some(true));
+            view.update_store_response(true, &Projection::<Vec<u32>>::Empty, Some(0));
+            assert_eq!(view.pill_count(Scope::Store), Some(0));
+            assert_eq!(view.pill_count(Scope::Library), Some(2));
+
+            // Same AppID does not imply the same result or authorize a
+            // different category. A fresh empty Store result cannot take Back focus.
+            assert!(!view.current(retired_store, &who, new_query, 3));
+            let live_store = view.key(Source::Store, 42);
+            assert!(!view.current(live_store, &who, new_query, 3));
+            view.remember_focus(FocusAnchor::Row(live_store));
+            assert_eq!(view.focus_anchor(), Some(chosen));
+            assert_eq!(view.reconcile_focus(Some(chosen), true), None);
+            assert_eq!(view.focus_anchor(), Some(chosen));
+            assert!(view.current(row, &who, new_query, 3));
+        }
+    }
+
+    #[test]
     fn back_preserves_category_and_anchors_but_forward_reopen_does_not() {
         let scope_owner = owner(7, "english");
         let mut view = Visit::default();

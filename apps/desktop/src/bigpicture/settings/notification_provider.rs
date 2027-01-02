@@ -373,6 +373,17 @@ impl DeliveryEdit {
         self.channel.enabled(mask) != self.enabled && !self.channel.linked_feed(mask)
     }
 
+    fn retry_mask(self, rows: &[NotificationPreference], role: FamilyRole) -> Option<u32> {
+        let (_, mask) = supported(rows, role).find(|(category, _)| category.kind == self.kind)?;
+        self.applies_to(mask).then_some(mask)
+    }
+
+    fn retry_key(self) -> String {
+        // Changing notification type, target or intent exchanges the ordinary
+        // action row's identity. Do not lend its predecessor's focus/contact.
+        format!("notif-account-write-retry-{}-{}-{}", self.kind, self.channel as u32, self.enabled)
+    }
+
     fn pending_value(self, kind: i32, channel: Delivery) -> Option<bool> {
         (self.kind == kind && self.channel == channel).then_some(self.enabled)
     }
@@ -389,6 +400,20 @@ enum ViewNotice {
     Feedback(&'static str),
     WriteFailed(&'static str, DeliveryEdit),
     Verified(Snapshot),
+}
+
+// A coherent later observation can retire an old retry intent, not confirm
+// its SET. Once the target was satisfied, removed or made non-editable,
+// a subsequent update must not resurrect that historical Retry.
+fn retire_superseded_failure(notice: &mut Option<ViewNotice>,
+    current: Option<&[NotificationPreference]>, role: FamilyRole)
+{
+    if let Some(ViewNotice::WriteFailed(_, edit)) = notice.as_ref()
+        && let Some(rows) = current
+        && edit.retry_mask(rows, role).is_none()
+    {
+        *notice = None;
+    }
 }
 
 fn same_delivery_readback(
@@ -496,9 +521,8 @@ impl View {
         let Some(ViewNotice::WriteFailed(_, edit)) = self.notice.as_ref() else { return None; };
         let edit = *edit;
         if self.pending.is_some() || !current_snapshot(snapshot, lease) { return None; }
-        let (_, mask) = supported(snapshot.preferences(), role_for(lease.scope.family))
-            .find(|(category, _)| category.kind == edit.kind)?;
-        edit.applies_to(mask).then_some((edit, mask))
+        edit.retry_mask(snapshot.preferences(), role_for(lease.scope.family))
+            .map(|mask| (edit, mask))
     }
 
     fn begin_write(
@@ -643,7 +667,7 @@ fn retry_write_row(
         return info(t!("Account notification preferences"), "");
     };
     let label = format!("{}: {} · {}", t!("Try again"), (category.label)(), channel_name(edit.channel));
-    action_row("notif-account-write-retry", icons::BELL, &label, act(move |bp, f, ctx| {
+    action_row(&edit.retry_key(), icons::BELL, &label, act(move |bp, f, ctx| {
         if !activation_is_current(lease, bp, f, ctx) { return; }
         let Some(handle) = current_handle(ctx) else { return; };
         let Ok(mut guard) = handle.lock() else { return; };
@@ -738,11 +762,18 @@ pub(super) fn append(rows: &mut Vec<Row>, bp: &mut BigPicture, f: &mut Frame, ct
     // Sample the watch once after polling the result. Both the toast and
     // rows must use this projection, not two revisions straddling a push.
     let state = view.read();
-    let pending = view.pending.as_ref();
-    let notice = view.notice.as_ref().and_then(|notice| notice.text(&state, lease));
-    if received && let Some(receipt) = notice {
+    if received && let Some(receipt) = view.notice.as_ref().and_then(|notice| notice.text(&state, lease)) {
+        // Report the actual terminal outcome once. A later observation of
+        // the desired value is not proof that this failed write succeeded.
         f.actions.push(Action::Toast(receipt.into()));
     }
+    let current_rows = match &state {
+        PrefState::Ready(snap) if current_snapshot(snap, lease) => Some(snap.preferences()),
+        _ => None,
+    };
+    retire_superseded_failure(&mut view.notice, current_rows, role_for(lease.scope.family));
+    let notice = view.notice.as_ref().and_then(|notice| notice.text(&state, lease));
+    let pending = view.pending.as_ref();
     let (current, snapshot) = match (&state, pending) {
         (PrefState::Ready(snap), None) if current_snapshot(snap, lease) => {
             rows.push(info(title, notice.unwrap_or("")));
@@ -760,14 +791,14 @@ pub(super) fn append(rows: &mut Vec<Row>, bp: &mut BigPicture, f: &mut Frame, ct
             (current.preferences(), None)
         }
         (PrefState::Unavailable(_), None) => {
-            rows.push(info(title, notice.unwrap_or(t!("Could not read account notification preferences from Steam."))));
+            rows.push(info(title, t!("Could not read account notification preferences from Steam.")));
             rows.push(retry_row(lease, view.mount.clone()));
             drop(guard);
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
             return;
         }
         (_, None) => {
-            rows.push(info(title, notice.unwrap_or(t!("Loading account notification preferences from Steam."))));
+            rows.push(info(title, t!("Loading account notification preferences from Steam.")));
             drop(guard);
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
             return;
@@ -1140,6 +1171,72 @@ mod tests {
             Scope { family: Some(FamilyBinding { id: 5, role: FamilyRole::Adult, joined: 9 }), ..scope },
         ] {
             assert!(!seen.continues(Lease { scope: changed, ..seen }));
+        }
+    }
+}
+
+#[cfg(test)]
+mod m55z_delivery_ack_tests {
+    use super::*;
+
+    fn row(notification_type: i32, notification_targets: u32) -> NotificationPreference {
+        NotificationPreference { notification_type, notification_targets }
+    }
+
+    #[test]
+    fn satisfied_removed_or_linked_failure_cannot_reappear_after_later_type_changes() {
+        let first = DeliveryEdit { kind: 6, channel: Delivery::Mobile, enabled: true };
+        let second = DeliveryEdit { kind: 5, channel: Delivery::Popup, enabled: false };
+        let before = [row(6, 1), row(5, 9)];
+        let other_changed = [row(6, 1), row(5, 1)];
+        let fulfilled = [row(6, 3), row(5, 1)];
+        let unknown = FamilyRole::Unknown;
+        let mut notice = Some(ViewNotice::WriteFailed("not confirmed", first));
+        assert_eq!(first.retry_mask(&before, unknown), Some(1));
+        // No coherent readback, or changing a different type, is not consent
+        // to retry the old write automatically and does not fabricate success.
+        retire_superseded_failure(&mut notice, None, unknown);
+        retire_superseded_failure(&mut notice, Some(&other_changed), unknown);
+        assert!(matches!(notice, Some(ViewNotice::WriteFailed(_, edit)) if edit == first));
+        retire_superseded_failure(&mut notice, Some(&fulfilled), unknown);
+        assert!(notice.is_none(), "observed fulfilled intent retires historical Retry, never saved");
+        retire_superseded_failure(&mut notice, Some(&before), unknown);
+        assert!(notice.is_none(), "new external change cannot revive old failure intent");
+        // A second explicit request owns its own failed type.
+        notice = Some(ViewNotice::WriteFailed("second failure", second));
+        retire_superseded_failure(&mut notice, Some(&before), unknown);
+        assert!(matches!(notice, Some(ViewNotice::WriteFailed(_, edit)) if edit == second));
+        retire_superseded_failure(&mut notice, Some(&[row(6, 1)]), unknown);
+        assert!(notice.is_none(), "removed type retires the retry even if it returns");
+        retire_superseded_failure(&mut notice, Some(&before), unknown);
+        assert!(notice.is_none());
+
+        let feed = DeliveryEdit { kind: 6, channel: Delivery::Feed, enabled: false };
+        notice = Some(ViewNotice::WriteFailed("feed failure", feed));
+        retire_superseded_failure(&mut notice, Some(&before), unknown);
+        assert!(notice.is_some());
+        retire_superseded_failure(&mut notice, Some(&[row(6, 9)]), unknown);
+        assert!(notice.is_none(), "new prerequisite cannot keep obsolete retry");
+        retire_superseded_failure(&mut notice, Some(&before), unknown);
+        assert!(notice.is_none());
+        let family = DeliveryEdit { kind: 16, channel: Delivery::Mobile, enabled: true };
+        notice = Some(ViewNotice::WriteFailed("family failure", family));
+        retire_superseded_failure(&mut notice, Some(&[row(16, 1)]), FamilyRole::Child);
+        assert!(notice.is_none());
+    }
+
+    #[test]
+    fn retry_row_identity_is_exact_type_target_and_direction() {
+        let first = DeliveryEdit { kind: 6, channel: Delivery::Mobile, enabled: true };
+        let key = first.retry_key();
+        assert_eq!(key, first.retry_key());
+        for other in [
+            DeliveryEdit { kind: 5, ..first },
+            DeliveryEdit { channel: Delivery::Popup, ..first },
+            DeliveryEdit { enabled: false, ..first },
+        ] {
+            assert_ne!(key, other.retry_key());
+            assert_ne!(egui::Id::unique(&key), egui::Id::unique(other.retry_key()));
         }
     }
 }

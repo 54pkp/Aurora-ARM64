@@ -873,4 +873,148 @@ mod tests {
         assert!(observed_at(&state, read.sampled_at, read.sampled_wall).is_none());
     }
 
+
+    #[test]
+    fn m55z_default_hotplug_leave_rejoin_retires_old_device_failure() {
+        use model::voice::{VoiceSettingsReceipt, VoiceEvent};
+        let original = VoiceDuplexReadback { echo_applied: true, ..sample() };
+        let a = original.scope.call;
+        let b = VoiceCallScope { generation: a.generation + 1, ..a };
+        let view = View::Friend(Some(3));
+        let visit = 9;
+        let mut s = friend_fixture(original);
+        s.link = client::Link::Online;
+        s.voice_settings.input = None;
+        s.voice_settings.output = None;
+        s.voice_settings.output_volume = 1.0;
+        s.voice_settings.readback.inventory_revision = Some(3);
+        s.voice_settings.readback.input_device.verified_route = Some((a, "old-mic".into()));
+        s.voice_settings.readback.output_device.verified_route = Some((a, "old-out".into()));
+        let inventory = |state: &mut State, input: Option<&str>, output: Option<&str>| {
+            let item = |id: &str| AudioDevice { id: id.into(), name: "Same headset".into() };
+            state.apply(&client::Event::Voice(VoiceEvent::Devices {
+                inputs: input.into_iter().map(item).collect(),
+                outputs: output.into_iter().map(item).collect(),
+            }));
+        };
+        inventory(&mut s, Some("old-mic"), Some("old-out"));
+        let input = |s: &State| devices(&s.voice_devices.as_ref().unwrap().0);
+        let output = |s: &State| devices(&s.voice_devices.as_ref().unwrap().1);
+        let a_ticket = VoiceSettingsTicket { session: a.session, call: Some(a), revision: 3, request: 20 };
+        let b_ticket = VoiceSettingsTicket { session: b.session, call: Some(b), revision: 4, request: 21 };
+        let noise = VoiceSettingsChange::NoiseSuppression { enabled: false, scope: original.scope };
+        let receipt = |ticket, input| VoiceSettingsReceipt {
+            ticket, change: if input { VoiceSettingsChange::Input(None) } else { VoiceSettingsChange::Output(None) },
+            outcome: VoiceSettingsOutcome::Unavailable,
+        };
+        let fresh = VoiceDuplexReadback {
+            scope: VoiceDuplexScope { call: b, capture: original.scope.capture + 1, stream: original.scope.stream + 1 },
+            ..original
+        };
+        let ctx = egui::Context::default();
+        assert!(microphone_permission_current(&s, a));
+        assert_eq!(call_playback_readout(&s, a), Some(CallPlaybackReadout::Ready));
+        assert!(observed_at(&s, original.sampled_at, original.sampled_wall).is_some());
+        note_request(&ctx, view, visit, a_ticket, &noise, 1.0);
+        assert_eq!(pending_feedback(&ctx, view, visit, &s, 1.1),
+            (Some(t!("Waiting for confirmation")), true));
+
+        // Unplug is a synthetic inventory event; the actor independently
+        // publishes the directional fault and retires the route. Enumeration
+        // alone is not a capture authorization or a failed Leave receipt.
+        inventory(&mut s, None, None);
+        s.voice.call.as_mut().unwrap().mic_problem = Some("synthetic old input fault".into());
+        s.voice.call.as_mut().unwrap().speaker_problem = Some("synthetic old output fault".into());
+        s.voice_settings.readback.input_device.verified_route = None;
+        s.voice_settings.readback.output_device.verified_route = None;
+        assert!(observed_at(&s, original.sampled_at, original.sampled_wall).is_none());
+        assert_eq!(call_playback_readout(&s, a), Some(CallPlaybackReadout::Unavailable));
+        assert!(device_route_feedback(&s, a.session, true, &input(&s)).problem);
+        let retired = s.voice_settings.clone();
+
+        // Split State/Scope departure: the old pending edit must retire even
+        // before an independent settings/failure event completes.
+        s.voice.call = None;
+        assert_eq!(pending_feedback(&ctx, view, visit, &s, 1.2), (None, false));
+        assert_eq!(call_playback_readout(&s, a), None);
+        s.voice_call_scope = None;
+        s.voice_settings.readback.input_device.receipt = Some(receipt(a_ticket, true));
+        s.voice_settings.readback.output_device.receipt = Some(receipt(a_ticket, false));
+        assert!(device_route_feedback(&s, a.session, true, &input(&s)).receipt.is_none());
+        assert!(device_route_feedback(&s, a.session, false, &output(&s)).receipt.is_none());
+
+        // Rejoin same friend, same default preference, different generation.
+        // No navigation change is required for retiring the old presentation.
+        s.voice_call_scope = Some(b);
+        s.voice.call = Some(Call { target: b.target, phase: CallPhase::InCall, muted: true, deaf: true,
+            people: vec![], mic_problem: None, speaker_problem: None });
+        inventory(&mut s, Some("new-mic"), Some("new-out"));
+        let mut late = retired;
+        late.readback.input_device.receipt = Some(receipt(a_ticket, true));
+        late.readback.output_device.receipt = Some(receipt(a_ticket, false));
+        s.apply(&client::Event::Voice(VoiceEvent::Settings(late)));
+        assert!(!microphone_permission_current(&s, b));
+        assert_eq!(call_playback_readout(&s, b), Some(CallPlaybackReadout::Off));
+        assert_eq!(call_playback_readout(&s, b).unwrap().label(), t!("Sound off"));
+        assert!(observed_at(&s, fresh.sampled_at, fresh.sampled_wall).is_none());
+        assert!(!reference_current(&s, original));
+        assert_eq!(pending_feedback(&ctx, view, visit, &s, 1.3), (None, false));
+        for (direction, options) in [(true, input(&s)), (false, output(&s))] {
+            let feedback = device_route_feedback(&s, b.session, direction, &options);
+            assert_eq!(feedback.status, DeviceRouteStatus::SelectedUnverified);
+            assert!(feedback.receipt.is_none() && !feedback.problem);
+            assert!(!direct_device_retry(&feedback, true), "old failed request must not arm a new Retry");
+        }
+
+        // Publish fresh readback of b only. Current scope and device IDs
+        // prove recovery independently, without any real audio operation.
+        let rb = &mut s.voice_settings.readback;
+        rb.inventory_revision = Some(4);
+        rb.capture = Some((b, fresh.scope.capture));
+        rb.input_device.verified_route = Some((b, "new-mic".into()));
+        rb.output_device.verified_route = Some((b, "new-out".into()));
+        rb.duplex_stream = fresh.scope.stream;
+        rb.duplex = Some(fresh);
+        s.voice.call.as_mut().unwrap().muted = false;
+        s.voice.call.as_mut().unwrap().deaf = false;
+        assert!(microphone_permission_current(&s, b));
+        assert!(activity_route_current(&s, b, true));
+        assert_eq!(call_playback_readout(&s, b), Some(CallPlaybackReadout::Ready));
+        assert!(observed_at(&s, fresh.sampled_at, fresh.sampled_wall).is_some());
+        assert!(reference_current(&s, fresh));
+        assert!(output_change_failure(&s, b).is_none());
+        for (direction, options) in [(true, input(&s)), (false, output(&s))] {
+            let feedback = device_route_feedback(&s, b.session, direction, &options);
+            assert_eq!(feedback.status, DeviceRouteStatus::Confirmed("Same headset"));
+            assert!(feedback.receipt.is_none() && !feedback.problem);
+        }
+        // A late failure for a must not settle b's independent processing edit.
+        let change = VoiceSettingsChange::NoiseSuppression { enabled: false, scope: fresh.scope };
+        note_request(&ctx, view, visit, b_ticket, &change, 2.0);
+        s.voice_settings.readback.receipt = Some(receipt(a_ticket, true));
+        assert_eq!(pending_feedback(&ctx, view, visit, &s, 2.1),
+            (Some(t!("Waiting for confirmation")), true));
+        // A real current output fault is shown, while fresh input continues.
+        s.voice.call.as_mut().unwrap().speaker_problem = Some("synthetic current output fault".into());
+        s.voice_settings.readback.output_device.receipt = Some(receipt(b_ticket, false));
+        assert_eq!(call_playback_readout(&s, b), Some(CallPlaybackReadout::Unavailable));
+        assert_eq!(call_playback_readout(&s, b).unwrap().label(), t!("Speakers unavailable"));
+        assert_eq!(output_change_failure(&s, b), Some(t!("Device or stream unavailable. Kept the previous setting.")));
+        assert!(observed_at(&s, fresh.sampled_at, fresh.sampled_wall).is_some());
+        assert_eq!(detail(fresh, true, reference_current(&s, fresh)), Some(t!("Waiting for echo processing")));
+        assert_eq!(detail(fresh, false, reference_current(&s, fresh)), Some(t!("Active")));
+        let out = output(&s);
+        let feedback = device_route_feedback(&s, b.session, false, &out);
+        assert!(feedback.problem && direct_device_retry(&feedback, true));
+        s.voice.call.as_mut().unwrap().speaker_problem = None;
+        s.voice_settings.readback.output_device.receipt = None;
+        assert!(reference_current(&s, fresh));
+        s.voice_settings.readback.receipt = Some(VoiceSettingsReceipt {
+            ticket: b_ticket, change, outcome: VoiceSettingsOutcome::SelectedForCapture,
+        });
+        assert_eq!(pending_feedback(&ctx, view, visit, &s, 2.2), (None, false));
+        s.voice.call.as_mut().unwrap().muted = true;
+        assert!(observed_at(&s, fresh.sampled_at, fresh.sampled_wall).is_none());
+        assert_eq!(call_playback_readout(&s, b), Some(CallPlaybackReadout::Ready));
+    }
 }

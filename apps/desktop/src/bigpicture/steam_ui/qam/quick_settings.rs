@@ -30,6 +30,22 @@ fn dnd_id() -> Id {
     row_id("quick-dnd")
 }
 
+/// The drawer may keep painting under a popup, on a sizing/discard pass, or
+/// after its native view lost focus. Logical focus is not input ownership.
+pub(in crate::bigpicture) fn quick_surface_current(ui: &Ui, active: bool) -> bool {
+    active && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
+        && !ui.is_sizing_pass() && !ui.ctx().will_discard()
+        && super::super::super::handoff::focused(ui.ctx())
+        && !egui::Popup::is_any_open(ui.ctx())
+        && ui.memory(|m| m.allows_interaction(ui.layer_id()))
+}
+
+pub(in crate::bigpicture) fn quick_row_current(ui: &Ui, row: Rect, clip: Rect, active: bool) -> bool {
+    let visible = clip.intersect(ui.clip_rect());
+    quick_surface_current(ui, active) && row.is_finite() && row.is_positive()
+        && visible.is_finite() && visible.is_positive() && visible.contains_rect(row)
+}
+
 /// Keep the existing QAM row ID and emit only a UI intent. The caller owns
 /// the shared preference, popup refresh, and confirmation sound.
 pub(crate) fn draw(
@@ -43,7 +59,7 @@ pub(crate) fn draw(
 ) -> Option<QuickSettingsAction> {
     // A covered page may still be painted during transitions. It must not
     // register a second live D-pad target or consume the owning page's A edge.
-    let active = active && ui.is_enabled();
+    let active = quick_surface_current(ui, active);
     let mut passive = Focus::default();
     let focus = if active { focus } else { &mut passive };
     let hit = primitives::sp_row_toggle(
@@ -65,7 +81,7 @@ pub(crate) fn draw(
         model.do_not_disturb,
         scale,
     );
-    (active && hit.activated).then_some(QuickSettingsAction::ToggleDoNotDisturb)
+    (hit.activated && quick_row_current(ui, rect, clip, active)).then_some(QuickSettingsAction::ToggleDoNotDisturb)
 }
 
 /// Render typed, local page navigation only. Settings remains the sole owner
@@ -107,8 +123,10 @@ pub(crate) fn draw_navigation(
         N::OpenGeneralSettings => (icons::GEAR, t!("Settings")),
     };
     let clip = clip.intersect(ui.clip_rect());
-    let active = active && ui.is_enabled();
-    let hit = active.then(|| focus.item(ui, target.id(), rect, clip, place));
+    let active = quick_surface_current(ui, active);
+    let current = quick_row_current(ui, rect, clip, active);
+    // Register the logical target so A can reveal it; a reveal is not navigation.
+    let hit = active.then(|| focus.item(ui, target.id(), rect, if current { clip } else { Rect::NOTHING }, place));
     let focused = hit.as_ref().is_some_and(|h| h.focused);
     if focused {
         focus.hide_ring();
@@ -134,7 +152,7 @@ pub(crate) fn draw_navigation(
                 focused, false, s, &palette);
         }
     }
-    hit.is_some_and(|h| h.activated).then_some(target)
+    (current && hit.is_some_and(|h| h.activated)).then_some(target)
 }
 
 pub(crate) fn display_scaling_heading_for(lang: i18n::Lang) -> &'static str {
@@ -1322,8 +1340,7 @@ fn draw_scoped_action(ui: &Ui, focus: &mut Focus, row: Option<QuickRow>, key: Id
     let registered = active && row.zip(visible).is_some_and(|(row, visible)|
         row.enabled && visible.contains_rect(row.rect) && clip.contains_rect(row.rect));
     let target = row.zip(visible).filter(|_| registered
-        && ui.opacity() >= 0.99 && drag_scope.is_some() && !manual_scroll
-        && super::super::super::handoff::focused(ui.ctx()))
+        && quick_surface_current(ui, active) && drag_scope.is_some() && !manual_scroll)
         .map(|(row, _)| QuickToggleTarget { scope: drag_scope, face: row.rect, readback: true, night: None, adaptive: None });
     let prior_target = observe_target(ui.ctx(), key.with("paint"), frame, target);
     let Some((QuickRow { id, rect, .. }, visible)) = row.zip(visible) else { return false; };
@@ -2129,6 +2146,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
     let s = panel_paint::sanitize_scale(scale);
     let span = panel_paint::qam_content_span(content_pane, s);
     let active = active && ui.is_enabled() && ui.is_visible();
+    let input_current = quick_surface_current(ui, active);
     let clip = if active {
         viewport.intersect(ui.clip_rect())
     } else {
@@ -2219,7 +2237,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         let real_geometry = panel_paint::qam_slider_geometry(rect, span, icon, s);
         let nav_target = direction.zip(drag_scope).filter(|_| whole
             && availability.audio_navigation_available && !manual_scroll && nav.is_none()
-            && ui.opacity() >= 0.99 && super::super::super::handoff::focused(ui.ctx()))
+            && input_current)
             .map(|(direction, scope)| AudioNavigationTarget { direction, scope, row: rect,
                 icon: real_geometry.icon_rect(rect, span).filter(|r| visible.contains_rect(*r) && clip.contains_rect(*r)), endpoint });
         let nav_key = ui.id().with("audio-direction-nav").with(id);
@@ -2229,8 +2247,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             "microphone" => availability.microphone_muted,
             _ => None,
         };
-        let writable = writable && real_geometry.is_adjustable()
-            && (key != "brightness" || (ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99));
+        let writable = writable && input_current && real_geometry.is_adjustable();
         let pending_focus = backlight_focus.filter(|hold| {
             key == "brightness" && whole && keep_backlight_focus && pct.is_none()
                 && availability.brightness_pending && nav.is_none() && !manual_scroll
@@ -2486,7 +2503,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             && visible.contains_rect(rect) && clip.contains_rect(rect);
         if interactive && landing == Some(id) { focus.redirect_direction(id); }
         let revealing_bt = index == 5 && nav.as_ref().is_some_and(|nav| nav.bluetooth_reflow);
-        let painted = on.filter(|_| interactive && !revealing_bt).map(|readback| QuickToggleTarget {
+        let painted = on.filter(|_| input_current && interactive && !revealing_bt).map(|readback| QuickToggleTarget {
             scope: drag_scope, face, readback, night, adaptive,
         });
         let prior_target = observe_target(ui.ctx(), motion_id.with("qam-quick-toggle-painted"), frame, painted);
@@ -2602,7 +2619,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             && prior_target == Some(painted) && painted.is_some()
             && super::super::super::handoff::focused(ui.ctx())
             && (!pointer_batch || (!pointer_down && pointer_released && release_matches)));
-        on.filter(|_| active && !revealing_bt && !manual_scroll && night_input_live && adaptive_input_live
+        on.filter(|_| input_current && !revealing_bt && !manual_scroll && night_input_live && adaptive_input_live
             && prior_target.is_none_or(|previous| previous == painted)
             && hit.is_some_and(|h| h.activated)).map(|on| !on)
     };
@@ -3031,6 +3048,119 @@ pub(in crate::bigpicture) fn draw_recording_button(
             &palette);
     }
     hit.is_some_and(|h| h.activated)
+}
+
+#[cfg(test)]
+mod m55y_original_row_tests {
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    enum Cover { Clear, Clipped, Popup, LostFocus, Fading, Inactive }
+
+    #[test]
+    fn m55y_settings_navigation_reveals_without_opening_or_replaying_confirm() {
+        for scale in [1.0, 1.5] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+            let row = Rect::from_min_size(egui::pos2(80.0, 110.0), egui::vec2(320.0, 48.0) * scale);
+            let target = QuickSettingsNavigation::OpenControllerSettings;
+            let mut focus = Focus::default();
+            focus.current = Some(target.id());
+            let mut frame = |cover, press| {
+                let mut observed = None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: !matches!(cover, Cover::LostFocus),
+                    ..Default::default()
+                }, |ui| {
+                    if matches!(cover, Cover::Popup) { egui::Popup::open_id(&ctx, Id::new("test dropdown")); }
+                    else { egui::Popup::close_all(&ctx); }
+                    let clip = if matches!(cover, Cover::Clipped) {
+                        Rect::from_min_max(row.min, egui::pos2(row.right(), row.bottom() - 2.0))
+                    } else { screen };
+                    let mut body = ui.new_child(egui::UiBuilder::new().id_salt("body").max_rect(screen));
+                    if matches!(cover, Cover::Fading) { body.set_opacity(0.65); }
+                    focus.begin(&body, None, press);
+                    observed = Some((draw_navigation(&body, &mut focus, row, clip, scale,
+                        !matches!(cover, Cover::Inactive), Place::Page, target), focus.moved));
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                observed.unwrap()
+            };
+            assert_eq!(frame(Cover::Clear, false).0, None);
+            assert_eq!(frame(Cover::Clipped, true), (None, true), "clipped A is reveal only");
+            assert_eq!(frame(Cover::Clear, false).0, None);
+            for cover in [Cover::Popup, Cover::LostFocus, Cover::Fading, Cover::Inactive] {
+                assert_eq!(frame(cover, true).0, None);
+                assert_eq!(frame(Cover::Clear, false).0, None);
+            }
+            assert_eq!(frame(Cover::Clear, true).0, Some(target));
+        }
+    }
+
+    #[test]
+    fn m55y_stock_wifi_checks_foreground_and_full_current_face() { stock_case(0); }
+    #[test]
+    fn m55y_stock_volume_only_steps_a_foreground_complete_rail() { stock_case(1); }
+    #[test]
+    fn m55y_paired_device_only_opens_the_visible_foreground_row() { stock_case(2); }
+
+    fn stock_case(case: usize) {
+        for scale in [1.0, 1.5] {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 1150.0) * scale);
+            let device = QuickBtDevice { id: Id::new("offline test row"), publication: Id::new("snapshot 1"),
+                label: "Offline headset".into(), icon: icons::GEAR };
+            let model = QuickSettingsSectionsModel {
+                brightness_pct: Some(50), can_set_brightness: true, volume_pct: Some(50),
+                volume_muted: false, can_set_volume: true, microphone_pct: None,
+                airplane_mode: Some(false), wifi_enabled: Some(true), bluetooth_enabled: Some(true),
+                night_mode: Some(false), auto_scale_ui: Some(false),
+            };
+            for (id, delta, expected) in [
+                (row_id("system-wifi"), 0, QuickSettingsSectionIntent::ToggleWifi(false)),
+                (row_id("volume"), 1, QuickSettingsSectionIntent::SetVolume(55)),
+                (device.id, 0, QuickSettingsSectionIntent::BluetoothDevice { row: device.id, publication: device.publication }),
+            ].into_iter().skip(case).take(1) {
+                let ctx = egui::Context::default();
+                let mut focus = Focus::default();
+                let mut frame = |cover, input: bool| {
+                    let mut result = None;
+                    let mut events = Vec::new();
+                    if delta != 0 { events.push(egui::Event::Key { key: egui::Key::ArrowRight, physical_key: None,
+                        pressed: input, repeat: false, modifiers: egui::Modifiers::NONE }); }
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                        focused: !matches!(cover, Cover::LostFocus), events, ..Default::default() }, |ui| {
+                        let mut body = ui.new_child(egui::UiBuilder::new().id_salt("stock rows").max_rect(screen));
+                        if matches!(cover, Cover::Fading) { body.set_opacity(0.65); }
+                        if matches!(cover, Cover::Popup) { egui::Popup::open_id(&ctx, Id::new("test dropdown")); }
+                        else { egui::Popup::close_all(&ctx); }
+                        let clip = if matches!(cover, Cover::Clipped) {
+                            Rect::from_min_max(screen.min, egui::pos2(screen.center().x, screen.bottom()))
+                        } else { screen };
+                        focus.current = Some(id);
+                        focus.begin(&body, None, input && delta == 0);
+                        let scope = QuickSettingsDragScope { account: 1, login: 2, launch_epoch: 3, game: None,
+                            launch_revision: 0, drawer: 4, visit: 5, page_visit: 6, configure: None,
+                            viewport: ctx.viewport_id(), pixels_per_point: ctx.pixels_per_point().to_bits(), bounds: screen };
+                        result = draw_scoped_quick_settings_sections(&body, &mut focus, Some(id),
+                            if input { delta } else { 0 }, screen, clip, 0.0, scale,
+                            !matches!(cover, Cover::Inactive), true, Place::Page, &model,
+                            QuickSettingsAvailability { bluetooth_navigation_available: true,
+                                bt_devices: std::slice::from_ref(&device), ..Default::default() },
+                            QuickSettingsDragTargets { scope: Some(scope), volume: Some(9), ..Default::default() }).1;
+                    });
+                    crate::test_textures::finish_frame(&ctx, &mut out);
+                    result
+                };
+                assert_eq!(frame(Cover::Clear, false), None);
+                assert_eq!(frame(Cover::Clear, true), Some(expected), "independent visible control at {scale}");
+                for cover in [Cover::Popup, Cover::LostFocus, Cover::Fading, Cover::Clipped, Cover::Inactive] {
+                    assert_eq!(frame(cover, true), None, "blocked stock row {id:?} at {scale}");
+                    assert_eq!(frame(Cover::Clear, false), None);
+                    assert_eq!(frame(Cover::Clear, true), Some(expected), "fresh visible control at {scale}");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

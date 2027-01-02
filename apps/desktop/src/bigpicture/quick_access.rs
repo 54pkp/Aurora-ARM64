@@ -21321,7 +21321,7 @@ fn level(
     }
     let value = level_readout(current);
     let (hit, bar) = if steam_skin {
-        let clip = if rows.active { rows.clip } else { Rect::NOTHING };
+        let clip = if quick_settings::quick_row_current(rows.ui, rect, rows.clip, rows.active) { rows.clip } else { Rect::NOTHING };
         let hit = writable.then(|| rows.focus.item(rows.ui, item, rect, clip, rows.place));
         let focused = hit.as_ref().is_some_and(|h| h.focused);
         let palette = SteamSkinPalette::steam_deck_dark();
@@ -21378,14 +21378,39 @@ fn level(
         paint::level_bar(p, rows.theme, bar, f32::from(current.unwrap_or(0)) / 100.0, writable);
         (hit, bar)
     };
-    let visible = rect.intersect(rows.clip);
-    let hit = hit.filter(|_| rows.active && visible.is_positive())?;
-    // Full-row touch slider drag & click across the entire row width in both skins.
-    let pointer_dragging = rows.ui.rect_contains_pointer(visible) && rows.ui.input(|i| i.pointer.primary_down());
+    // Gallery registration is also used to reveal a clipped controller row. It
+    // must not be interpreted as a value, nor may a held contact cross a cover.
+    let ctx = rows.ui.ctx();
+    let hold_key = rows.ui.id().with(("qam-level-contact", item));
+    let frame = ctx.cumulative_frame_nr();
+    let prev = ctx.data_mut(|d| {
+        let last = d.get_temp::<(u64, Rect, Rect)>(hold_key);
+        d.remove::<(u64, Rect, Rect)>(hold_key);
+        last
+    });
+    let current_row = quick_settings::quick_row_current(rows.ui, rect, rows.clip, rows.active);
+    let hit = hit.filter(|_| current_row)?;
+    let (down, pressed, released, origin) = rows.ui.input(|i| (i.pointer.primary_down(),
+        i.pointer.button_pressed(egui::PointerButton::Primary),
+        i.pointer.button_released(egui::PointerButton::Primary), i.pointer.press_origin().or_else(|| {
+            i.raw.events.iter().find_map(|e| match e {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
+                _ => None,
+            })
+        })));
+    let started_here = pressed && origin.is_some_and(|p| rect.contains(p))
+        && hit.response.as_ref().is_some_and(|r| r.is_pointer_button_down_on() || r.clicked_by(egui::PointerButton::Primary));
+    let continued = prev.is_some_and(|(old, face, travel)| old.checked_add(1) == Some(frame)
+        && face == rect && travel == bar);
+    let owns = if pressed { started_here } else { continued };
+    let pointer_dragging = down && owns && rows.ui.rect_contains_pointer(rect);
+    if pointer_dragging {
+        ctx.data_mut(|d| d.insert_temp(hold_key, (frame, rect, bar)));
+    }
     let pointer = hit
         .response
         .as_ref()
-        .filter(|r| r.clicked() || pointer_dragging)
+        .filter(|r| (owns && r.clicked_by(egui::PointerButton::Primary)) || pointer_dragging)
         .and_then(|r| r.interact_pointer_pos())
         .or_else(|| pointer_dragging.then(|| rows.ui.input(|i| i.pointer.interact_pos())).flatten());
     if let Some(pointer) = pointer
@@ -21397,6 +21422,9 @@ fn level(
         rows.focus.by_pointer = true;
         return Some(percent.clamp(minimum, 100)).filter(|pct| Some(*pct) != current);
     }
+    // Do not reinterpret a rejected release as controller A. A stale
+    // step from a different focused row must not adjust this one either.
+    if down || pressed || released || rows.focus.current != Some(item) { return None; }
     let delta = step.for_item(item, hit.activated);
     if delta == 0 {
         return None;
@@ -21409,6 +21437,52 @@ fn level(
     }
     let pct = (i32::from(current.unwrap_or(0)) + 5 * delta.signum()).clamp(i32::from(minimum), 100) as u8;
     Some(pct).filter(|pct| Some(*pct) != current)
+}
+
+
+#[test]
+fn m55y_host_level_rejects_clipped_focus_and_retires_the_covered_drag() {
+    use super::steam_skin_switch::ActiveSkin;
+    use egui::{Event, Modifiers, PointerButton};
+    for s in [1.0, 1.5] {
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        let theme = Theme::daylight();
+        let mut focus = Focus::default();
+        let id = qa_id("volume");
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(700.0, 460.0) * s);
+        let a = pos2(120.0 * s, 126.0 * s);
+        let b = pos2(350.0 * s, 126.0 * s);
+        let edge = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let mut frame = |partial, popup, focused, events, step, press| {
+            let mut value = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused, events,
+                ..Default::default() }, |ui| {
+                if popup { egui::Popup::open_id(&ctx, Id::unique("test host dropdown")); }
+                else { egui::Popup::close_all(&ctx); }
+                focus.current = Some(id);
+                focus.begin(ui, None, press);
+                let clip = if partial { Rect::from_min_max(screen.min, pos2(screen.right(), 130.0 * s)) } else { screen };
+                let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip,
+                    span: Rangef::new(92.0 * s, 440.0 * s), y: 100.0 * s, s, active: true, place: Place::Page, open_style: true };
+                value = level(&mut rows, Step { item: Some(id), delta: step }, "volume", icons::SPEAKER_HIGH, "Volume", Some(50), 0, true);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            value
+        };
+        assert_eq!(frame(false, false, true, vec![], 0, false), None);
+        assert_eq!(frame(true, false, true, vec![], 1, true), None, "partial row may reveal, not step");
+        assert_eq!(frame(false, true, true, vec![], 1, true), None);
+        assert_eq!(frame(false, false, false, vec![], 1, true), None);
+        assert_eq!(frame(false, false, true, vec![], 0, false), None);
+        assert_eq!(frame(false, false, true, vec![], 1, false), Some(55));
+        assert!(frame(false, false, true, vec![Event::PointerMoved(a), edge(a, true)], 0, false).is_some());
+        assert_eq!(frame(false, true, true, vec![Event::PointerMoved(b)], 0, false), None);
+        assert_eq!(frame(false, false, true, vec![Event::PointerMoved(b)], 0, false), None, "held contact cannot resume after cover");
+        assert_eq!(frame(false, false, true, vec![edge(b, false)], 0, false), None);
+        assert!(frame(false, false, true, vec![Event::PointerMoved(a), edge(a, true)], 0, false).is_some());
+        frame(false, false, true, vec![edge(a, false)], 0, false);
+    }
 }
 
 // Only an explicit activation reads GET_OUTPUTS. A late reply owns the

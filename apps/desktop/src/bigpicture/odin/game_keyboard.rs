@@ -578,6 +578,14 @@ fn game_draft_hit_response(ui: &Ui, rect: Rect, allowed: bool, registration_only
     (allowed && !registration_only).then_some(response)
 }
 
+// Read the rejected IME lifecycle before draining the remaining frame. A
+// preedit first seen on Back can end after this Editor has been replaced.
+fn retire_game_text_events(physical: &mut DraftTextInput, ctx: &egui::Context) {
+    physical.take_frame(ctx, false);
+    osk::drain_closed_draft_edges(ctx);
+}
+
+
 pub(super) struct Editor {
     osk: OskState,
     floating_dock: Option<(egui::ViewportId, bool)>,
@@ -905,8 +913,7 @@ impl Editor {
     fn retire_game_frame(&mut self, ctx: &egui::Context) {
         self.retired_game_frame = Some(ctx.cumulative_frame_nr());
         self.release_input();
-        self.physical.take_frame(ctx, false);
-        osk::drain_closed_draft_edges(ctx);
+        retire_game_text_events(&mut self.physical, ctx);
     }
 
     fn discard_draft(&mut self) {
@@ -3458,6 +3465,120 @@ mod tests {
             self.draw(events, |ui, screen, now| ed.frame(ui, screen, 1.0, &Theme::default(), now, &mut keys));
         }
     }
+
+    // A keyboard Back can be the first frame in which the native preeditor is
+    // observed. Its end packet may arrive only after a fresh editor opens.
+    #[test]
+    fn m55y_cancel_frame_retires_projected_up_and_native_ime_before_replacement() {
+        use egui::{Event, ImeEvent, TouchDeviceId, TouchId, TouchPhase};
+
+        let ctx = egui::Context::default();
+        let mut old = DraftTextInput::default();
+        let mut next = DraftTextInput::default();
+        let pos = egui::pos2(84.0, 90.0);
+        let edge = |down| {
+            let mut events = vec![Event::Touch {
+                device_id: TouchDeviceId(1), id: TouchId(1),
+                phase: if down { TouchPhase::Start } else { TouchPhase::End }, pos, force: None,
+            }];
+            events.extend(g11_touch(pos, down));
+            events
+        };
+        fn frame(ctx: &egui::Context, events: Vec<Event>, mut check: impl FnMut(&egui::Context)) {
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                if ui.ctx().current_pass_index() == 0 { check(ui.ctx()); }
+            });
+            crate::test_textures::finish_frame(ctx, &mut out);
+        }
+        frame(&ctx, edge(true), |ctx| {
+            assert!(ctx.input(|i| i.pointer.primary_pressed()));
+            assert!(old.take_frame(ctx, true).0.is_empty());
+        });
+        let mut up = edge(false);
+        up.push(Event::Ime(ImeEvent::Preedit { text: "old".into(), active_range_chars: None }));
+        frame(&ctx, up, |ctx| {
+            assert!(ctx.input(|i| i.pointer.primary_released()));
+            retire_game_text_events(&mut old, ctx);
+            assert!(!old.composing());
+            assert!(!ctx.input(|i| i.events.iter().any(|e| matches!(e,
+                Event::Touch { .. } | Event::PointerButton { .. } | Event::Ime(_)))));
+        });
+        frame(&ctx, vec![Event::Ime(ImeEvent::Commit("old".into())), Event::Text("old".into())],
+            |ctx| {
+                let (text, blocks_confirm) = next.take_frame(ctx, true);
+                assert!(text.is_empty() && blocks_confirm, "late old commit cannot become the fresh draft");
+            });
+        frame(&ctx, vec![Event::Text("new".into())], |ctx| {
+            assert_eq!(next.take_frame(ctx, true).0, "new", "fresh independent input still works");
+        });
+    }
+
+
+    // Drive the actual editor paint route and preserve its resident texture
+    // consumer across both owners. The no-Back branch proves this specific
+    // painted candidate and touch sequence would otherwise commit a word.
+    #[test]
+    fn m55y_game_b_beats_candidate_touch_up_and_ime_then_reopens_clean() {
+        use egui::{Event, ImeEvent, TouchDeviceId, TouchId, TouchPhase};
+
+        for scale in [1.0, 1.5] {
+            for cancel in [false, true] {
+                let mut frames = W53GameFrames::new(scale, OskInputLanguage::ZhCnPinyin);
+                let mut old = w53_native_fixture("seed");
+                frames.press(&mut old, vec![], vec![]);
+                frames.press(&mut old, vec![], vec![]);
+                for (row, col) in [(3usize, 6usize), (1, 8)] {
+                    old.osk.focus.current = Some(Id::unique(("bp-osk-k", row, col)));
+                    frames.press(&mut old, vec![Press::A], vec![]);
+                }
+                assert!(old.osk.demo_composition().is_some_and(|(text, _)| text == "ni"));
+                frames.press(&mut old, vec![], vec![]);
+                let rect = old.osk.painted_bounded_candidate_fixture(0).expect("first painted candidate");
+                assert!(rect.is_positive());
+                let finger = |down| {
+                    let pos = rect.center();
+                    let mut events = vec![Event::Touch {
+                        device_id: TouchDeviceId(1), id: TouchId(1),
+                        phase: if down { TouchPhase::Start } else { TouchPhase::End }, pos, force: None,
+                    }];
+                    events.extend(g11_touch(pos, down));
+                    events
+                };
+                frames.press(&mut old, vec![], finger(true));
+                assert!(old.osk.composing() && old.draft == "seed");
+                let mut up = finger(false);
+                if !cancel {
+                    frames.press(&mut old, vec![], up);
+                    assert!(!old.osk.composing() && old.draft.starts_with("seed") && old.draft != "seed");
+                    assert!(!old.closed && old.take_submission().is_none());
+                    continue;
+                }
+                up.extend([Event::Ime(ImeEvent::Commit("stale".into())), Event::Text("stale".into())]);
+                let mut racing = vec![Press::Rt, Press::B];
+                frames.draw(up, |ui, screen, now| {
+                    old.frame(ui, screen, 1.0, &Theme::default(), now, &mut racing);
+                    assert!(racing.is_empty(), "no controller edge can fall through to the game");
+                    assert!(!ui.input(|i| i.events.iter().any(|e| matches!(e,
+                        Event::Touch { .. } | Event::PointerButton { .. } | Event::Ime(_) | Event::Text(_)))));
+                });
+                assert!(old.closed && old.draft.is_empty() && !old.osk.composing() && !old.physical.composing());
+                assert!(old.take_submission().is_none(), "Back must not emit any game delivery");
+
+                let mut next = w53_native_fixture("");
+                frames.press(&mut next, vec![], vec![]);
+                assert!(!next.closed && next.draft.is_empty() && !next.osk.composing() && !next.physical.composing());
+                assert!(next.take_submission().is_none());
+                frames.press(&mut next, vec![], vec![Event::Text("fresh".into())]);
+                assert_eq!(next.draft, "fresh");
+                frames.press(&mut next, vec![Press::Rt], vec![]);
+                let fresh = next.take_submission().expect("independent new confirmation");
+                assert_eq!(fresh.wayland_commit.as_deref(), Some("fresh"));
+                assert!(fresh.virtual_keyboard_commit.is_none() && fresh.steamworks_reply.is_none());
+                assert!(old.take_submission().is_none() && next.take_submission().is_none());
+            }
+        }
+    }
+
 
     #[test]
     fn w53_steamworks_modal_blur_and_close_retire_held_releases() {

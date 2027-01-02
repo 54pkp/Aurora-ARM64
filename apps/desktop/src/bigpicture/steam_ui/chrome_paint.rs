@@ -2116,6 +2116,11 @@ fn paint_bell_cell(p: &Painter, rect: Rect, unread: usize, focused: bool, s: f32
 }
 
 fn paint_recording_indicator(p: &Painter, rect: Rect, s: f32, state: HeaderRecording) {
+    // Fit the stroke as well as the nominal radius: a 45% centerline
+    // already uses most of a narrow cell, before the stroke is considered.
+    let Some(s) = primitives::fit_chrome_unit(rect, s, vec2(15.0, 15.0)) else {
+        return;
+    };
     let c = rect.center();
     let outer_r = (6.5 * s).min(rect.width().min(rect.height()) * 0.45);
     let inner_r = (4.0 * s).min(outer_r * 0.7);
@@ -4742,5 +4747,199 @@ fn w11_dense_header_keeps_geometry_and_battery_text_separate() {
         let absent = re5_header_layout_with_battery_text(screen, scale, Re5Left::Icon,
             Re5Indicators { battery: false, ..flags }, true);
         assert!(absent.battery_rect.is_none() && !absent.live.unwrap().battery_text);
+    }
+}
+#[cfg(test)]
+#[test]
+fn w53_m55z_recording_outline_fits_its_dense_status_lane() {
+    let ctx = egui::Context::default();
+    // Use a real face even in the minimal headless font configuration.
+    let mut fonts = egui::FontDefinitions::empty();
+    let inter = egui::FontData::from_static(include_bytes!(
+        "../../../../../crates/ui/assets/fonts/Inter-Regular.ttf"
+    ));
+    fonts.font_data.insert("fixture-inter".into(), inter.into());
+    fonts
+        .families
+        .insert(egui::FontFamily::Proportional, vec!["fixture-inter".into()]);
+    ctx.set_fonts(fonts);
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let clock = "11:59:59 PM (UTC+08:00)";
+    let title = "Ausführliche Einstellungen für die Verbindung";
+    for (width, scale, factor, dpr) in [
+        (1920.0, 1.0, 1.0, 1.0),
+        (480.0, 1.25, 1.5, 1.42),
+        (240.0, 1.5, 1.5, 1.42),
+        (200.0, 1.5, 1.5, 1.5),
+    ] {
+        let screen = Rect::from_min_size(pos2(17.25, 9.125), vec2(width, 510.0));
+        let mut input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(dpr);
+        let mut proof = None;
+        let mut output = ctx.run_ui(input, |ui| {
+            let flags = Re5Indicators {
+                controller: true,
+                download: true,
+                settings: true,
+                support: true,
+                bell: true,
+                chat: true,
+                recording: true,
+                party: true,
+                bluetooth: true,
+                battery: true,
+                avatar: true,
+            };
+            let p = ui.painter();
+            let text_font = FontId::proportional(16.0 * scale * factor);
+            let measure = |value: &str| {
+                primitives::chrome_galley_bounds(&p.layout_no_wrap(
+                    value.to_owned(),
+                    text_font.clone(),
+                    SpPalette::HIGH_EMPHASIS,
+                ))
+                .width()
+            };
+            let title_width = measure(title);
+            let layout = re5_header_layout_with_text(
+                screen,
+                scale,
+                Re5Left::Title,
+                flags,
+                true,
+                Some(160.0),
+                Re5Activity {
+                    cloud_sync: true,
+                    recording_save: true,
+                    clock_ink_width: Some(measure(clock)),
+                },
+                Re5TextSizing {
+                    factor,
+                    battery_ink_width: Some(measure("100%")),
+                    download_ink_width: Some(measure("100%")),
+                },
+            );
+            let live = layout.live.unwrap();
+            let rec = layout.recording_rect.unwrap();
+            let cells = [
+                layout.search_rect,
+                layout.download_rect.unwrap(),
+                live.cloud_sync.unwrap(),
+                rec,
+                layout.bt_rect.unwrap(),
+                layout.wifi_rect,
+                layout.battery_rect.unwrap(),
+                layout.clock_rect,
+                live.avatar_hit.unwrap(),
+            ];
+            for (i, r) in cells.into_iter().enumerate() {
+                assert!(r.is_positive() && layout.bar_rect.contains_rect(r), "{r:?}");
+                assert!(cells[..i].iter().all(|old| !old.intersect(r).is_positive()));
+            }
+            if width <= 480.0 {
+                assert!(
+                    title_width > layout.search_rect.width(),
+                    "fixture is a long title"
+                );
+            }
+            let unit = live.nominal_unit;
+            let pad = (10.0 * home_css_unit(unit)).min(layout.clock_rect.width() * 0.18);
+            let clock_inner = layout.clock_rect.shrink2(vec2(pad, 0.0));
+            let clock_ink = paint_complete_header_text_ink(
+                p,
+                clock_inner,
+                clock,
+                FontId::proportional(16.0 * header_label_unit(&layout, unit)),
+                SpPalette::HIGH_EMPHASIS,
+                false,
+            );
+            if width >= 480.0 {
+                assert!(clock_ink.is_some(), "whole clock fits at {width}");
+            }
+            if let Some(ink) = clock_ink {
+                assert!(clock_inner.contains_rect(ink));
+                assert!(!ink.intersect(layout.battery_rect.unwrap()).is_positive());
+            }
+            assert!(paint_cloud_warning(
+                p,
+                live.cloud_sync.unwrap(),
+                unit,
+                HeaderCloud::Conflict,
+                false
+            ));
+            paint_bluetooth_icon(
+                &p.with_clip_rect(layout.bt_rect.unwrap()),
+                layout.bt_rect.unwrap(),
+                unit,
+                SpPalette::FIELD_LABEL,
+            );
+            paint_header_wifi(
+                &p.with_clip_rect(layout.wifi_rect),
+                layout.wifi_rect,
+                HeaderWifi::Connecting,
+                unit,
+            );
+            let battery = header_battery_icon_cell(&layout, layout.battery_rect.unwrap(), unit);
+            paint_battery_indicator_observed(
+                &p.with_clip_rect(battery),
+                battery,
+                67,
+                true,
+                false,
+                unit,
+            );
+            for state in [
+                HeaderRecording::Checking,
+                HeaderRecording::BackgroundReplay,
+                HeaderRecording::Recording,
+            ] {
+                paint_recording_indicator(&p.with_clip_rect(rec), rec, unit, state);
+            }
+            proof = Some((rec, unit));
+        });
+        textures.with_frame(&mut output, |frame, out| {
+            let (rec, unit) = proof.unwrap();
+            let mut checking = 0;
+            let mut replay = 0;
+            let mut recording = 0;
+            for s in out.shapes.iter().filter(|s| s.clip_rect == rec) {
+                // Check actual submitted ink, not the scissor that could hide
+                // a clipped mark and make it look like another state.
+                if let egui::Shape::Circle(c) = &s.shape {
+                    let radius = c.radius + c.stroke.width * 0.5;
+                    let bounds = Rect::from_center_size(c.center, vec2(2.0 * radius, 2.0 * radius));
+                    assert!(rec.expand(0.001).contains_rect(bounds),
+                        "recording outline escaped: {bounds:?} outside {rec:?} at {width}/{scale}/{dpr}");
+                    if c.stroke.color == SpPalette::FIELD_LABEL {
+                        checking += 1;
+                        if width == 1920.0 {
+                            assert_eq!(c.radius, 6.5 * unit, "stock radius remains unchanged");
+                        }
+                    }
+                    if c.fill == SpPalette::DESTRUCTIVE_RED {
+                        recording += 1;
+                    }
+                }
+                if let egui::Shape::LineSegment { points, stroke } = &s.shape
+                    && stroke.color == SpPalette::BLUE_10
+                {
+                    replay += 1;
+                    assert!(points.iter().all(|&pt| rec.shrink(stroke.width * 0.5).contains(pt)),
+                        "recording replay arrow not fully contained at {width}/{scale}/{dpr}");
+                }
+            }
+            assert_eq!((checking, replay, recording), (1, 11, 1), "all distinct states still paint");
+            let meshes = ctx.tessellate(out.shapes.clone(), out.pixels_per_point);
+            assert!(meshes.iter().any(|item| item.clip_rect == rec
+                && matches!(&item.primitive, egui::epaint::Primitive::Mesh(m)
+                    if !m.vertices.is_empty() && frame.image(m.texture_id).is_some())));
+        });
     }
 }

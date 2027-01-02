@@ -5902,6 +5902,17 @@ fn pinyin_number_slot(ch: char, visible: usize) -> Option<usize> {
     (index < visible).then_some(index)
 }
 
+/// A cancellable draft owns the whole action batch. No preceding candidate
+/// or Submit may survive its terminal cancellation.
+fn queue_owned_draft_cancel(cancel_owner: bool, action: OverlayAction, out: &mut Vec<OverlayAction>) -> bool {
+    if !cancel_owner || !matches!(action, OverlayAction::Escape | OverlayAction::Hide) {
+        return false;
+    }
+    out.clear();
+    out.push(action);
+    true
+}
+
 /// Only committed text goes to the edit field, search service or chat.
 fn compose(state: &mut OskState, action: OverlayAction, out: &mut Vec<OverlayAction>) {
     use OverlayAction::*;
@@ -5909,11 +5920,9 @@ fn compose(state: &mut OskState, action: OverlayAction, out: &mut Vec<OverlayAct
     // replace the spelling without granting the old physical repeat a lease.
     state.physical_backspace = None;
     state.physical_delete = None;
-    if state.cancel_owner && matches!(action, Escape | Hide) {
+    if queue_owned_draft_cancel(state.cancel_owner, action, out) {
         state.reset_focus();
         state.cancel_confirm();
-        out.clear();
-        out.push(action);
         return;
     }
     if soft_paste_request(state,action) {
