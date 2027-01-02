@@ -1355,3 +1355,96 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod m57v_aux_footer_key_tests {
+    use super::*;
+
+    #[test]
+    fn compact_aux_caps_center_visible_ink_and_keep_distinct_marks() {
+        for dpr in [1.0_f32, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 100.0));
+            for family in [GlyphFamily::Xbox, GlyphFamily::SteamDeck, GlyphFamily::PlayStation, GlyphFamily::Nintendo] {
+                for h in [10.5_f32, 16.0, 25.0] {
+                    for style in [GlyphStyle::FooterLight, GlyphStyle::PressedFlash] {
+                        let presses = [Press::Lb, Press::Rb, Press::Select, Press::Start, Press::Guide];
+                        let glyphs = presses.map(|press| SteamGlyph::from_press(press, family));
+                        assert_eq!(glyphs, [SteamGlyph::Lb, SteamGlyph::Rb, SteamGlyph::View, SteamGlyph::Menu, SteamGlyph::Steam]);
+                        let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+                        let mut cells = Vec::new();
+                        let mut out = ctx.run_ui(raw, |ui| {
+                            let p = ui.painter();
+                            let mut x = 21.25;
+                            for glyph in glyphs.into_iter().chain([SteamGlyph::XboxGuide, SteamGlyph::XboxStart]) {
+                                let w = measure_glyph(p, glyph, family, h, 1.5);
+                                let rect = Rect::from_min_size(pos2(x, 42.25-h*0.5), vec2(w, h));
+                                cells.push(rect);
+                                paint_glyph(p, rect, glyph, family, style, 1.5);
+                                x = rect.right()+4.0;
+                            }
+                        });
+                        textures.finish(&mut out);
+                        for (idx, cell) in cells.iter().enumerate() {
+                            let shapes: Vec<_> = out.shapes.iter().filter(|s| s.clip_rect == *cell).collect();
+                            assert!(!shapes.is_empty(), "missing aux mark {idx} {family:?} {h} {dpr}");
+                            assert!(shapes.iter().all(|s| cell.expand(0.05).contains_rect(s.shape.visual_bounding_rect())));
+                            if matches!(idx,0|1|4) {
+                                let label = if idx == 4 { steam_pill_label(family) } else { shoulder_label(glyphs[idx], family) };
+                                let found: Vec<_> = shapes.iter().filter_map(|s| match &s.shape {
+                                    Shape::Text(t) if t.galley.text()==label => Some(t.galley.mesh_bounds.translate(t.pos.to_vec2())),
+                                    _ => None
+                                }).collect();
+                                assert_eq!(found.len(),1, "missing badge-owned label {label} {family:?} {h} {dpr}");
+                                assert!(cell.contains_rect(found[0]) && found[0].is_positive());
+                                let offset=(found[0].center()-cell.center())*dpr;
+                                assert!(offset.x.abs() <= 0.5 && offset.y.abs() <= 0.5,
+                                    "{label} {family:?} at logical {h} dpr {dpr}: ink center offset {offset:?}");
+                            } else {
+                                assert!(!shapes.iter().any(|s| matches!(s.shape, Shape::Text(_))), "vector glyph must not become keyboard strings");
+                            }
+                            if idx > 0 { assert!(cells[idx-1].right() < cell.left()); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn auxiliary_prompt_width_and_caption_baseline_match_actual_paint() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 140.0));
+        for (scale, label) in [(0.65_f32,"Options"), (1.0,"Afficher"), (1.5,"Afficher les options")] {
+            let mut occupied=Vec::new();
+            let mut out=ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let p=ui.painter();
+                let mut x=20.0;
+                for glyph in [SteamGlyph::Lb,SteamGlyph::Rb,SteamGlyph::View,SteamGlyph::Menu,SteamGlyph::Steam] {
+                    let width=measure_prompt_item_inset(p,glyph,label,GlyphFamily::SteamDeck,scale,1.35);
+                    let rect=paint_prompt_item_inset(p,pos2(x,70.0),glyph,label,GlyphFamily::SteamDeck,GlyphStyle::FooterLight,scale,1.35);
+                    assert!((rect.width()-width).abs()<0.01);
+                    occupied.push(rect);
+                    x=rect.right()+5.0;
+                }
+            });
+            textures.finish(&mut out);
+            for row in &occupied {
+                let caption=out.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text()==label.to_uppercase() && row.contains_rect(t.galley.mesh_bounds.translate(t.pos.to_vec2()))=>Some(t),
+                    _=>None
+                }).expect("full real current caption");
+                assert!(!caption.galley.elided);
+                let ink=caption.galley.mesh_bounds.translate(caption.pos.to_vec2());
+                assert!(row.contains_rect(ink));
+                assert!((ink.center().y-row.center().y).abs()<=2.0*scale+0.5);
+            }
+            for pair in occupied.windows(2) { assert!(pair[0].right()<pair[1].left()); }
+        }
+    }
+}

@@ -2030,6 +2030,79 @@ fn steam_page_footer_prompts(
     hints
 }
 
+#[cfg(test)]
+#[test]
+fn m57v_library_sort_action_caption_is_localized_complete_and_owned() {
+    let ctx = egui::Context::default();
+    install_chrome_footer_test_fonts(&ctx);
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let page = Page::Tab(Tab::Library);
+    let presentation = FooterInputPresentation::capture(true, true, || {
+        (Some(GlyphFamily::SteamDeck), false)
+    });
+    // The stock Simplified Chinese string ends with a fullwidth colon. It is the whole action
+    // caption; the selected value belongs to the sort popup, not this legend.
+    // Change locale and cover/uncover the parent across successive passes.
+    for (lang, expected, text_factor, covered) in [
+        (i18n::Lang::SimplifiedChinese, "排序方式：", 1.0, false),
+        (i18n::Lang::SimplifiedChinese, "排序方式：", 1.5, false),
+        (i18n::Lang::SimplifiedChinese, "排序方式：", 1.5, true),
+        (i18n::Lang::English, "SORT BY", 1.5, false),
+        (i18n::Lang::French, "TRIER PAR", 1.5, false),
+        (i18n::Lang::Russian, "СОРТИРОВКА", 1.5, false),
+        (i18n::Lang::Spanish, "ORDENAR POR", 1.5, false),
+        (i18n::Lang::SimplifiedChinese, "排序方式：", 1.5, false),
+    ] {
+        crate::builtin::with_language(lang, || {
+            let hints = steam_page_footer_prompts(
+                &page, covered, false, false, (None, None), "Back", None,
+            );
+            let y = hints.iter().position(|(press, _)| *press == Press::Y);
+            let prompts = hints.iter().enumerate().map(|(index, (press, label))| FooterPrompt {
+                glyph: presentation.glyph(*press),
+                label: label.as_str(),
+                align_left: *press == Press::Guide,
+                flashed: false,
+                hint_index: index,
+            }).collect::<Vec<_>>();
+            for (size, dpr) in [(vec2(1920.0, 1080.0), 1.0), (vec2(1353.5, 761.0), 1.42)] {
+                let full = Rect::from_min_size(Pos2::ZERO, size);
+                let mut input = egui::RawInput { screen_rect: Some(full), ..Default::default() };
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap()
+                    .native_pixels_per_point = Some(dpr);
+                let mut hits = Vec::new();
+                let mut out = ctx.run_ui(input, |ui| {
+                    let scale = steam_launcher_css_scale(full, 1.5, ui.ctx().pixels_per_point());
+                    let bar = launcher_footer_rect(full, footer_height_with_text(full, scale, text_factor, true));
+                    let painter = ui.painter().with_clip_rect(bar);
+                    hits = paint_footer_chrome_with_text(&painter, bar, &prompts, presentation.family,
+                        scale, covered, false, Some(PageChrome::Library), None, text_factor);
+                });
+                textures.finish(&mut out);
+                assert!((out.pixels_per_point - dpr).abs() <= 0.01);
+                let labels = out.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == expected => Some((text, clipped.clip_rect)),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                if covered {
+                    assert!(y.is_none(), "covered library advertised the underlying Y");
+                    assert!(labels.is_empty(), "covered library painted the underlying Y");
+                } else {
+                    let index = y.expect("uncovered grid must advertise Y");
+                    assert_eq!(hints[index].1.to_uppercase(), expected);
+                    let [(text, clip)] = labels.as_slice() else { panic!("expected one painted {expected} label") };
+                    assert!(!text.galley.elided, "ellipsis replaced part of {expected}");
+                    let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                    assert!(ink.is_positive() && clip.expand(0.01).contains_rect(ink),
+                        "clipped {expected}: {ink:?} outside {clip:?}");
+                    assert!(hits.iter().any(|(i, r)| *i == index && r.contains_rect(ink)),
+                        "Y must own the whole caption and retained footer hit");
+                }
+            }
+        });
+    }
+}
+
 /// Replace only with the live action supplied by the Downloads renderer.
 /// Hides `Y 更改设备` (`#Downloads_ChangeDevice`) whenever `remote_clients == 0` (`sp.js:14067820`).
 fn downloads_focused_footer(hints: &mut Vec<(Press, String)>, focused: screens::DownloadFooter) {

@@ -497,6 +497,18 @@ mod native {
                 } else {
                     ui.data_mut(|d|d.remove::<FocusOrder>(order_key));
                 }
+                // Offline retires the old observation instead of parking it.
+                // Move only its still-focused member to this collection's
+                // registered Back before generic geometry can pick a tab.
+                let back = collection_back_id(collection, Some(scope));
+                if model.offline_library_empty && old.as_ref().is_some_and(|last| {
+                    !last.empty && last.focused.is_some_and(|(id, _)| bp.focus.current == Some(id))
+                }) && bp.focus.exists(back) {
+                    bp.focus.take_press();
+                    bp.focus.suppress_drawer_pointer();
+                    bp.focus.redirect_direction(back);
+                    ui.ctx().request_repaint();
+                }
                 // The collection owns its registered Back (or Clear), not an
                 // unresolved ordinary-grid install projection on the tab rail.
                 observe_empty_grid(bp,ui,model,Some(scope),observation_key,old,false);
@@ -875,14 +887,14 @@ mod tests{
         let tab = LibraryTab::Collections.id();
         let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let theme = Theme::default();
-        for case in ["same-back", "tab-owner", "other-group", "other-tab"] {
+        for case in ["same-back", "tab-owner", "other-group", "other-tab", "offline"] {
             let ctx = egui::Context::default();
             let mut bp = BigPicture::default();
             bp.focus.current = Some(card);
             let key = Id::unique(("bp-steam-library-repacked-focus", bp.in_game()));
             // Keep the alternate model alive through the final reused frame.
             let mut away;
-            let frame = |bp: &mut BigPicture, model, press| {
+            let frame = |bp: &mut BigPicture, model, press, state: &client::state::State| {
                 let mut observed = (None, None);
                 let mut out = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(view), focused: true, ..Default::default()
@@ -892,7 +904,7 @@ mod tests{
                     bp.preferred = None;
                     bp.focus.begin(&page, None, press);
                     let mut input = base_draw_input(view, &theme);
-                    input.family_state = Some(&state);
+                    input.family_state = Some(state);
                     let (_, action) = draw_inner(bp, &mut page, input, model);
                     observed = (action, bp.focus.current);
                     let first: Vec<_> = bp.preferred.into_iter().collect();
@@ -902,10 +914,21 @@ mod tests{
                 observed
             };
 
-            assert_eq!(frame(&mut bp, &full, false), (None, Some(card)), "{case}");
+            assert_eq!(frame(&mut bp, &full, false, &state), (None, Some(card)), "{case}");
             let populated = ctx.data(|d| d.get_temp::<LibraryGridFocusObservation>(key)).unwrap();
             assert!(!populated.empty && populated.parked_tab.is_none(), "{case}");
-            assert_eq!(frame(&mut bp, &empty, false), (None, Some(back)), "{case}");
+            if case == "offline" {
+                state.apply(&client::Event::Link(client::Link::Offline));
+                let mut offline = empty.clone();
+                offline.offline_library_empty = true;
+                assert_eq!(frame(&mut bp, &offline, true, &state), (None, Some(back)));
+                assert!(ctx.data(|d| d.get_temp::<LibraryGridFocusObservation>(key)).is_none());
+                state.apply(&client::Event::Link(client::Link::Online));
+                assert_eq!(frame(&mut bp, &full, true, &state), (None, Some(back)),
+                    "the first refilled paint must not replay the old member or empty Back press");
+                continue;
+            }
+            assert_eq!(frame(&mut bp, &empty, false, &state), (None, Some(back)), "{case}");
             let retained = ctx.data(|d| d.get_temp::<LibraryGridFocusObservation>(key)).unwrap();
             assert!(retained.empty && retained.parked_tab.is_none(), "{case}: Back is not a rail lease");
             assert_eq!(retained.after_empty(Some(back), false), Some(card));
@@ -923,15 +946,15 @@ mod tests{
                     away.filter_scope.as_mut().unwrap().visit += 1;
                     bp.focus.current = Some(away.active_tab.id());
                 }
-                assert_eq!(frame(&mut bp, &away, false).0, None, "{case}");
+                assert_eq!(frame(&mut bp, &away, false, &state).0, None, "{case}");
                 if case != "tab-owner" {
                     assert!(ctx.data(|d| d.get_temp::<LibraryGridFocusObservation>(key)).is_none(), "{case}: retired projection");
                     bp.focus.current = Some(tab);
                 }
             } else {
-                assert_eq!(frame(&mut bp, &empty, false), (None, Some(back)));
+                assert_eq!(frame(&mut bp, &empty, false, &state), (None, Some(back)));
             }
-            let (action, focus) = frame(&mut bp, &full, false);
+            let (action, focus) = frame(&mut bp, &full, false, &state);
             assert_eq!(action, None, "{case}: refill cannot open a member");
             assert_eq!(focus == Some(card), case == "same-back", "{case}");
         }

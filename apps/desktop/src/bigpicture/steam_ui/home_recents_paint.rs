@@ -1313,3 +1313,242 @@ mod m46q_recents_carousel_extent_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod m57v_120hz_recents_tests {
+    use super::*;
+    use crate::bigpicture::focus::{Dir, Focus, Place, Scroller};
+    use egui::load::{LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll};
+
+    #[test]
+    fn rapid_120hz_directions_retarget_recents_without_moving_cover_or_tail_identity() {
+        const COUNT: usize = 12;
+        const LAST: usize = COUNT - 1;
+        const TAIL: usize = COUNT;
+        struct SyntheticCovers(Vec<SizedTexture>);
+        impl TextureLoader for SyntheticCovers {
+            fn id(&self) -> &str { "m57v-recents-synthetic" }
+            fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: SizeHint) -> TextureLoadResult {
+                let (source, ..) = w::parse_sized(uri).ok_or(LoadError::NotSupported)?;
+                let idx: usize = source.strip_prefix("https://fixture.invalid/m57v/")
+                    .and_then(|suffix| suffix.strip_suffix(".jpg")).and_then(|s| s.parse().ok())
+                    .ok_or(LoadError::NotSupported)?;
+                self.0.get(idx).copied().map(|texture| TexturePoll::Ready { texture })
+                    .ok_or(LoadError::NotSupported)
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize { 0 }
+        }
+        fn leaves<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
+            if let egui::Shape::Vec(children) = shape {
+                for child in children { leaves(child, out); }
+            } else { out.push(shape); }
+        }
+
+        for (size, s, calibrated, dpr) in [
+            (vec2(860.0, 620.0), 1.0_f32, false, 1.0_f32),
+            (vec2(1353.5, 761.5), 1.0, true, 1.42),
+            (vec2(930.0, 680.0), 1.5, false, 1.5),
+        ] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let handles: Vec<_> = (0..COUNT).map(|index| ctx.load_texture(
+                format!("m57v-{}", index),
+                // Normal portrait (4:5) forces a center crop; a deliberate
+                // wide fallback is a contained banner, per existing art policy.
+                egui::ColorImage::filled(if index == 0 || index % 3 == 0 { [40, 16] } else { [16, 20] }, Color32::from_rgb(40 + index as u8 * 12, 70, 100)),
+                egui::TextureOptions::LINEAR,
+            )).collect();
+            ctx.add_texture_loader(std::sync::Arc::new(SyntheticCovers(handles.iter().map(SizedTexture::from).collect())));
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            let layout_at = |offset| if calibrated {
+                compute_home_carousel_layout_calibrated(screen, screen, screen.top(), COUNT, offset, s)
+            } else {
+                compute_home_carousel_layout(screen, screen.top(), COUNT, offset, s)
+            };
+            let ids: Vec<_> = (0..=COUNT).map(|index| Id::unique(("m57v-recent", index))).collect();
+            let mut focus = Focus::default();
+            focus.current = Some(ids[0]);
+            let mut scroller = Scroller::default();
+            let theme = ui::Theme::default();
+            let mut selected = 0;
+            let mut seen_tail_partial = false;
+            let mut seen_tail_full = false;
+            let mut ring_settled = 0;
+            let mut last_pos: f32 = 0.0;
+            let mut last_target: f32 = 0.0;
+            let mut reversed_while_moving = false;
+            // One new direction each 8.333ms through right, immediate left,
+            // right again, final tail, then reverse after settling.
+            for sample in 0..155 {
+                let dir = match sample {
+                    1..=11 | 22..=32 => Some(Dir::Right),
+                    12..=21 | 90..=93 => Some(Dir::Left),
+                    94..=97 => Some(Dir::Right),
+                    _ => None,
+                };
+                let previous = selected;
+                match dir {
+                    Some(Dir::Right) => selected = (selected + 1).min(TAIL),
+                    Some(Dir::Left) => selected = selected.saturating_sub(1),
+                    _ => {}
+                }
+                let pos_before = scroller.pos;
+                let layout = layout_at(pos_before);
+                let clip = screen;
+                let rail_w = layout.strip_rect.width();
+                let max = (layout.content_width - rail_w).max(0.0);
+                let card_view = Rect::from_min_max(pos2(layout.strip_rect.left(), screen.top()),
+                    pos2(layout.strip_rect.right(), screen.bottom()));
+                let mut shown = vec![Rect::NOTHING; COUNT + 1];
+                let mut ring_from = 0;
+                let mut raw = egui::RawInput { screen_rect: Some(screen),
+                    time: Some(sample as f64 / 120.0), predicted_dt: 1.0 / 120.0, ..Default::default() };
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+                let mut output = ctx.run_ui(raw, |ui| {
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(screen));
+                    child.set_clip_rect(clip);
+                    focus.begin(&child, dir, false);
+                    assert_eq!(focus.current, Some(ids[selected]), "direction at frame {sample}");
+                    let hits: Vec<_> = layout.cards.iter().enumerate().map(|(index, card)| {
+                        focus.item(&child, ids[index], card.rect,
+                            if scroller.pos != scroller.target { Rect::NOTHING } else { card_view }, Place::Page)
+                    }).collect();
+                    if focus.moved {
+                        let card = layout.cards[selected];
+                        let start = card.rect.left() - (screen.left() + layout.gutter) + pos_before;
+                        scroller.reveal(start, start + card.rect.width(), rail_w,
+                            card.rect.width() * 0.35 + layout.card_gap);
+                    }
+                    scroller.clamp(layout.content_width, rail_w);
+                    scroller.step(&child);
+                    assert!(scroller.pos.is_finite() && (0.0..=max).contains(&scroller.pos));
+                    assert!(scroller.target.is_finite() && (0.0..=max).contains(&scroller.target));
+                    // Already-painted position is pos-before (actual Home chronology).
+                    // An in-flight target change reverses smoothly rather than snapping.
+                    if sample > 0 {
+                        let delta = scroller.pos - pos_before;
+                        let wanted = scroller.target - pos_before;
+                        assert!(delta * wanted >= -0.001 && delta.abs() <= wanted.abs() + 0.001);
+                        if selected < previous && last_target > last_pos && scroller.target < last_target {
+                            reversed_while_moving = true;
+                        }
+                    }
+                    for index in (0..=COUNT).filter(|index| *index != selected).chain(std::iter::once(selected)) {
+                        let rect = layout.cards[index].rect;
+                        if index != selected && (rect.right() < clip.left() - 60.0*s || rect.left() > clip.right() + 60.0*s) {
+                            continue;
+                        }
+                        let hit = &hits[index];
+                        assert_eq!(hit.focused, index == selected);
+                        shown[index] = if index == TAIL {
+                            let art = primitives::sp_capsule_card_rect(rect, hit.glow, false);
+                            paint_home_library_tail(child.painter(), art, hit.focused, s, "View more in your Library");
+                            art
+                        } else {
+                            let uri = format!("https://fixture.invalid/m57v/{index}.jpg");
+                            let meta = primitives::CapsuleCoverMeta { account: 7, app_id: 700 + index as u32,
+                                kind: if index == 0 { primitives::CapsuleCoverKind::Header } else { primitives::CapsuleCoverKind::Portrait },
+                                request_size: rect.size(), upstream_pending: gap15::CardArtProbe::Checked(ids[index]) };
+                            primitives::sp_capsule_card_with_meta(&child, rect, &[uri.as_str()], meta, hit,
+                                SpCapsuleStyle::default(), s, 0.0, primitives::CapsuleArtTreatment::Standard,
+                                |p, bounds| paint_home_capsule_placeholder(p, bounds, "M57V NO ART", s))
+                        };
+                    }
+                    assert!(shown[selected].is_positive());
+                    focus.ring_around_clipped(shown[selected], SpMetrics::RADIUS_SM*s, clip);
+                    focus.end(&[ids[0]], ids[0]);
+                    // Save ring shape boundary for the actual focus painter.
+                    ring_from = child.painter().add(egui::Shape::Noop).0;
+                    focus.paint_ring(&child, &theme, s, SpMetrics::RADIUS_SM*s, clip);
+                });
+                // Validate geometry and actual texture/UV inside the real
+                // FrameTextures transaction, including failure unwinding.
+                textures.with_frame(&mut output, |frame, out| {
+                    assert_eq!(focus.current, Some(ids[selected]));
+                    let tail = layout.cards[TAIL].rect;
+                    let vis = tail.intersect(card_view);
+                    if vis.is_positive() && vis.width()+0.005 < tail.width() { seen_tail_partial = true; }
+                    if card_view.expand(0.005).contains_rect(tail) { seen_tail_full = true; }
+                    // The previous position is what the actual Home frame paints.
+                    // If easing reaches target this frame, do not claim the
+                    // unpainted post-step offset for the current tail.
+                    assert!((tail.right() - card_view.right() - (max - pos_before)).abs() < 0.005);
+                    if sample > 0 {
+                        let before = layout_at(last_pos);
+                        let moved = pos_before - last_pos;
+                        assert!((layout.cards[LAST].rect.left()-before.cards[LAST].rect.left()+moved).abs() < 0.005);
+                        assert!((tail.left()-before.cards[TAIL].rect.left()+moved).abs() < 0.005);
+                    }
+                    let mut covered = vec![false; COUNT];
+                    let mut settled_ring_visible = false;
+                    for (i, clipped) in out.shapes.iter().enumerate() {
+                        let mut parts = vec![];
+                        leaves(&clipped.shape, &mut parts);
+                        for shape in parts {
+                            if let egui::Shape::Rect(rect) = shape {
+                                if let Some(brush) = rect.brush.as_ref()
+                                    && let Some(index) = handles.iter().position(|h| h.id() == brush.fill_texture_id)
+                                {
+                                    let banner = index != 0 && index % 3 == 0;
+                                    let expected = if banner {
+                                        Rect::from_center_size(shown[index].center(),
+                                            vec2(shown[index].width(), shown[index].width() * 16.0 / 40.0))
+                                    } else { shown[index] };
+                                    // Image::paint_at snaps to the physical pixel lattice.
+                                    let px = (1.0 / dpr) + 0.005;
+                                    assert!((rect.rect.min.x-expected.min.x).abs() <= px && (rect.rect.min.y-expected.min.y).abs() <= px
+                                        && (rect.rect.max.x-expected.max.x).abs() <= px && (rect.rect.max.y-expected.max.y).abs() <= px,
+                                        "art placement must track its own box (or intentional centered banner), frame {sample}: {:?} vs {:?}", rect.rect, expected);
+                                    assert!(frame.image(brush.fill_texture_id).is_some());
+                                    assert!(clip.expand(0.005).contains_rect(clipped.clip_rect));
+                                    assert!(brush.uv.min.x >= 0.0 && brush.uv.min.y >= 0.0
+                                        && brush.uv.max.x <= 1.0 && brush.uv.max.y <= 1.0);
+                                    if banner {
+                                        assert_eq!(brush.uv, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)));
+                                    } else if index != 0 {
+                                        let expected_uv = shown[index].width() / shown[index].height() / (16.0/20.0);
+                                        assert!((brush.uv.width()-expected_uv).abs() < 0.001
+                                            && (brush.uv.center().x - 0.5).abs() < 0.001);
+                                    }
+                                    covered[index] = true;
+                                }
+                                if i > ring_from && rect.stroke.width > 0.0 {
+                                    assert!(clip.expand(0.005).contains_rect(clipped.clip_rect));
+                                    let expected = shown[selected].expand(SpMetrics::FOCUS_RING_OFFSET*s);
+                                    if (rect.rect.center() - expected.center()).length() < 0.5
+                                        && (rect.rect.size()-expected.size()).length() < 0.5 {
+                                        settled_ring_visible = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if selected != TAIL && shown[selected].intersect(clip).is_positive() {
+                        assert!(covered[selected], "visible focused game must paint its own cover");
+                    }
+                    if (sample == 89 || sample == 154) && selected == TAIL {
+                        eprintln!("m57v s={s} calibrated={calibrated} frame={sample} before={pos_before:.4} after={:.4} target={:.4} residual={:.4} ring={settled_ring_visible}",
+                            scroller.pos, scroller.target, max-pos_before);
+                        if sample == 154 || (pos_before == scroller.target && scroller.pos == scroller.target) {
+                            assert_eq!(pos_before, scroller.target, "final frame is actually painted at its settled offset");
+                            assert_eq!(scroller.pos, scroller.target);
+                            assert!(card_view.expand(0.005).contains_rect(layout.cards[LAST].rect), "last recent game also fully revealed");
+                            assert!(covered[LAST], "last actual game cover survives tail focus");
+                            assert!(card_view.expand(0.005).contains_rect(tail), "settled tail fully revealed");
+                            assert!(settled_ring_visible, "settled ring fits final shown card");
+                            ring_settled += 1;
+                        }
+                    }
+                });
+                last_pos = pos_before;
+                last_target = scroller.target;
+            }
+            assert!(reversed_while_moving);
+            assert!(seen_tail_partial && seen_tail_full);
+            assert!(ring_settled > 0, "the fixed sequence must paint its settled final tail");
+            assert_eq!(selected, TAIL);
+        }
+    }
+}

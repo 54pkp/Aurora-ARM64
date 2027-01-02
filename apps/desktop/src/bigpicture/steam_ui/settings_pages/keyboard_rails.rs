@@ -6,6 +6,7 @@ use crate::bigpicture::settings::{KEYBOARD, notifications::{
 }};
 use crate::bigpicture::{paint, steam_skin::SpPalette, steam_skin_settings};
 use crate::bigpicture::steam_ui::{primitives, settings_paint::SettingsPaintPass};
+use i18n::t;
 use egui::{Align2, Color32, Context, FontId, Id, Painter, Rect, Stroke, pos2, vec2};
 #[cfg(test)]
 use ui::widgets as w;
@@ -740,6 +741,7 @@ pub(in crate::bigpicture::settings) struct LayoutEditorCard {
     pub(in crate::bigpicture::settings) height: f32,
     pub(in crate::bigpicture::settings) pad: f32,
     button_size: egui::Vec2,
+    stacked: bool,
     text_size: egui::Vec2,
     title: std::sync::Arc<egui::Galley>,
     note: Option<std::sync::Arc<egui::Galley>>,
@@ -761,10 +763,42 @@ impl LayoutEditorCard {
         unavailable: &str,
         switch_hint: &str,
     ) -> Self {
+        // This is the same token and fallback as the parent paints in the
+        // button. Text scale belongs to title_font, not the rail scale.
+        let edit = i18n::steam_loc_or("#Settings_Keyboard_ActiveKeyboards_Edit", t!("Edit"));
+        Self::measure_with_caption(p, width, scale, title, title_font, note_font,
+            allowed, enabled_layouts, unavailable, switch_hint, &edit)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn measure_with_caption(
+        p: &Painter,
+        width: f32,
+        scale: f32,
+        title: &str,
+        title_font: &FontId,
+        note_font: &FontId,
+        allowed: bool,
+        enabled_layouts: usize,
+        unavailable: &str,
+        switch_hint: &str,
+        edit: &str,
+    ) -> Self {
         let s = primitives::sanitize_scale(scale);
-        let pad = (12.0 * s).min(width * 0.08);
-        let button_size = vec2((160.0 * s).min(width * 0.38), (40.0 * s).max(1.0));
-        let text_width = (width - 3.0 * pad - button_size.x).max(1.0);
+        let caption = p.layout_no_wrap(edit.to_owned(), title_font.clone(), Color32::PLACEHOLDER);
+        let pixel = 1.0 / p.ctx().pixels_per_point();
+        let ink_width = caption.size().x + pixel;
+        // In a very narrow stacked card, spend excess padding before letters.
+        // The caller uses the same pad on both sides of the caption.
+        let pad = (12.0 * s).min(width * 0.08)
+            .min(((width - ink_width) * 0.25).max(2.0 * s));
+        let default_button = (160.0 * s).min(width * 0.38);
+        let caption_width = ink_width + 2.0 * pad;
+        let stacked = caption_width > default_button && width - 3.0 * pad - caption_width < width * 0.4;
+        let max_button = (width - 2.0 * pad).max(1.0);
+        let button_size = vec2(default_button.max(caption_width).min(max_button),
+            (40.0 * s).max(caption.size().y + 8.0 * s + pixel));
+        let text_width = (if stacked { max_button } else { width - 3.0 * pad - button_size.x }).max(1.0);
         let title = p.layout(title.to_owned(), title_font.clone(), Color32::PLACEHOLDER, text_width);
         let note_top = title.size().y + 3.0 * s;
         let mut globe = None;
@@ -799,23 +833,23 @@ impl LayoutEditorCard {
             }
         };
         let text_height = note.as_ref().map_or(title.size().y, |g| note_top + g.size().y);
-        Self { height: text_height.max(button_size.y) + 2.0 * pad, pad, button_size,
+        let content_height = if stacked { text_height + pad + button_size.y }
+            else { text_height.max(button_size.y) };
+        Self { height: content_height + 2.0 * pad, pad, button_size, stacked,
             text_size: vec2(text_width, text_height), title, note, note_top, globe }
     }
 
     pub(in crate::bigpicture::settings) fn button(&self, row: Rect) -> Rect {
-        Rect::from_min_size(
-            pos2(row.right() - self.pad - self.button_size.x,
-                row.center().y - self.button_size.y * 0.5),
-            self.button_size,
-        )
+        let top = if self.stacked { row.bottom() - self.pad - self.button_size.y }
+            else { row.center().y - self.button_size.y * 0.5 };
+        Rect::from_min_size(pos2(row.right() - self.pad - self.button_size.x, top),
+            self.button_size)
     }
 
     fn text(&self, row: Rect) -> Rect {
-        Rect::from_min_size(
-            pos2(row.left() + self.pad, row.center().y - self.text_size.y * 0.5),
-            self.text_size,
-        )
+        let top = if self.stacked { row.top() + self.pad }
+            else { row.center().y - self.text_size.y * 0.5 };
+        Rect::from_min_size(pos2(row.left() + self.pad, top), self.text_size)
     }
 
     pub(in crate::bigpicture::settings) fn paint_text(&self, p: &Painter, row: Rect, ink: Color32, note_ink: Color32) {
@@ -907,6 +941,60 @@ fn w53_m43f_layout_globe_wrap_stays_outside_the_only_edit_target() {
         }
     }
 }
+#[test]
+fn m57v_layout_editor_keeps_localized_caption_at_150_percent() {
+    let ctx = Context::default();
+    ui::install_fonts(&ctx);
+    let mut textures = FrameTextures::default();
+    for (width, density, text, title, note, edit, allowed) in [
+        (905.0, 1.42, 1.0, "Select Available Keyboards", "Unavailable", "Edit", true),
+        (312.0, 1.42, 1.0, "Select Available Keyboards", "Unavailable", "Edit", true),
+        (312.0, 1.42, 1.5, "Выбор доступных клавиатур", "Настройка недоступна", "Редактировать", true),
+        (265.0, 1.5, 1.5, "Claviers utilisables", "Indisponible", "Modifier", true),
+        (210.0, 1.42, 1.5, "Выбор доступных клавиатур", "Настройка недоступна", "Редактировать", false),
+        (312.0, 1.42, 1.0, "Select Available Keyboards", "Unavailable", "Edit", true),
+    ] {
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 900.0))),
+            ..Default::default()
+        };
+        input.viewports.entry(egui::ViewportId::ROOT).or_default()
+            .native_pixels_per_point = Some(density);
+        let mut bounds = None;
+        let mut out = ctx.run_ui(input, |ui| {
+            let p = ui.painter();
+            let font = FontId::proportional(16.0 * text);
+            let card = LayoutEditorCard::measure_with_caption(p, width, 1.0, title,
+                &font, &FontId::proportional(12.0 * text), allowed, 1, note, "", edit);
+            let row = Rect::from_min_size(pos2(21.5, 30.25), vec2(width, card.height));
+            let button = card.button(row);
+            card.paint_text(p, row, Color32::WHITE, Color32::GRAY);
+            let caption = paint::line(&p.with_clip_rect(button), button.center(),
+                Align2::CENTER_CENTER, edit, font, Color32::WHITE,
+                (button.width() - 2.0 * card.pad).max(1.0));
+            bounds = Some((row, button, card.text(row), caption, card.stacked));
+        });
+        textures.with_frame(&mut out, |_, out| {
+            let (row, button, labels, caption, stacked) = bounds.unwrap();
+            assert!(row.contains_rect(button) && row.contains_rect(labels) && !labels.intersects(button), "{width}/{text}/{density}: label/action overlap or overflow");
+            assert!(button.contains_rect(caption));
+            if text == 1.0 {
+                assert!(!stacked);
+                assert!((button.width() - (160.0_f32).min(width * 0.38)).abs() < 0.001);
+            }
+            for expected in [Some(title), Some(edit), (!allowed).then_some(note)].into_iter().flatten() {
+                let (shape, clip) = out.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == expected => Some((t, s.clip_rect)),
+                    _ => None,
+                }).expect("the current locale's caption is painted");
+                assert!(!shape.galley.elided, "{width}/{text}/{density}: {expected}");
+                let ink = shape.galley.rect.translate(shape.pos.to_vec2());
+                assert!(clip.expand(1.0 / density).contains_rect(ink));
+            }
+        });
+    }
+}
+
 // END active layout editor
 
 #[test]

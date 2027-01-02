@@ -662,11 +662,12 @@ impl MainMenuSelection {
             &i.raw.events, self.retired_pointer_down || i.pointer.primary_down(),
         ));
         let held_from_old_stage = self.retired_pointer_down && (!touch.down_edge || touch.up_edge);
-        let blocked = retire || held_from_old_stage || touch.retired.is_some()
-            || self.retired_pointer_frame == Some(frame);
+        let retired_this_frame = self.retired_pointer_frame == Some(frame);
+        let blocked = retire || held_from_old_stage || touch.retired.is_some() || retired_this_frame;
         self.retired_pointer_down = blocked && touch.retired.unwrap_or(touch.held_after);
-        self.retired_pointer_frame = (blocked && (retire || touch.up_edge || self.retired_pointer_down))
-            .then_some(frame);
+        // Later passes can drain the raw release, but must not unretire this frame.
+        self.retired_pointer_frame = (blocked && (retired_this_frame || retire || touch.up_edge
+            || self.retired_pointer_down)).then_some(frame);
         blocked
     }
 
@@ -1432,6 +1433,75 @@ mod tests {
     use super::*;
     use crate::test_textures::FrameTextures;
     use super::super::super::focus::Dir;
+
+    #[test]
+    fn m57v_retired_release_stays_retired_through_all_same_frame_passes() {
+        use egui::{Event, Modifiers, PointerButton};
+        use std::num::NonZeroUsize;
+
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.max_passes = NonZeroUsize::new(4).unwrap());
+        let mut textures = FrameTextures::default();
+        let mut selection = MainMenuSelection::default();
+        let opener = running_game_item_id();
+        let library = main_menu_item_id("library");
+        let mut focus = Focus::default();
+        focus.current = Some(opener);
+        let running = RunningRootOwner {
+            owner: 1, login: 7, account: Some((1, 8)), playing_revision: 9,
+            app: Some(42), shortcut: None,
+        };
+        let idle = RunningRootOwner { playing_revision: 10, app: None, ..running };
+        assert!(!selection.observe_running_root(running, &mut focus, library));
+
+        let pos = pos2(64.0, 64.0);
+        let click = |pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+
+        // Holding a running-drawer contact as the menu becomes idle retires
+        // its pointer even before the old contact releases over the new menu.
+        let mut out = ctx.run_ui(egui::RawInput {
+            events: vec![Event::PointerMoved(pos), click(true)], ..Default::default()
+        }, |ui| {
+            assert!(!selection.retire_stage_pointer(ui, false));
+        });
+        textures.finish(&mut out);
+        selection.clear(); // the host's B/view fence clears receipts, not the old opener's owner
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let stage_changed = selection.observe_running_root(idle, &mut focus, library);
+            assert!(stage_changed);
+            assert!(selection.retire_stage_pointer(ui, stage_changed));
+            assert!(selection.retired_pointer_down);
+        });
+        textures.finish(&mut out);
+
+        assert_eq!(focus.current, Some(library));
+        assert!(!selection.root_focus_known(opener));
+        let mut release_passes = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput {
+            events: vec![click(false)], ..Default::default()
+        }, |ui| {
+            let pass = ui.ctx().current_pass_index();
+            let has_raw_primary_up = ui.input(|i| i.raw.events.iter().any(|event|
+                matches!(event, Event::PointerButton { button: PointerButton::Primary, pressed: false, .. })));
+            release_passes.push((has_raw_primary_up, selection.retire_stage_pointer(ui, false)));
+            if pass < 3 {
+                ui.ctx().request_discard("Exercise menu repaint after retired release");
+            }
+        });
+        textures.finish(&mut out);
+        assert_eq!(release_passes, [(true, true), (false, true), (false, true), (false, true)]);
+        assert!(!selection.retired_pointer_down);
+
+        // Quarantine stays limited to that frame. A new gesture is live.
+        for pressed in [true, false] {
+            let mut out = ctx.run_ui(egui::RawInput {
+                events: vec![click(pressed)], ..Default::default()
+            }, |ui| assert!(!selection.retire_stage_pointer(ui, false)));
+            textures.finish(&mut out);
+        }
+    }
 
     #[test]
     fn m26s_local_running_title_uses_its_measured_row_and_keeps_the_footer_clear() {
