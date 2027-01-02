@@ -978,14 +978,24 @@ impl Queue {
                 state.unknown.push(item);
                 continue;
             };
-            let (reason, paused_cause) = match item.get("held") {
-                None if item.get("paused_failure").and_then(Value::as_bool) == Some(true) => {
-                    decode_paused_failure(&item)
-                }
-                None if item.get("paused").and_then(Value::as_bool) == Some(true) => (Reason::Paused, None),
+            // Legacy pause intent can survive alongside a newer transfer tag.
+            // A mixed-format row is not a transport-owned retry receipt.
+            let held = item.get("held");
+            let legacy_paused = item.get("paused").and_then(Value::as_bool) == Some(true);
+            let legacy_failure = item.get("paused_failure").and_then(Value::as_bool) == Some(true);
+            let failure_fields = ["pause_cause", "pause_storage", "pause_error"]
+                .into_iter().any(|key| item.get(key).is_some());
+            let malformed_pause = ["paused", "paused_failure"].into_iter()
+                .any(|key| item.get(key).is_some_and(|v| v.as_bool().is_none()));
+            let mixed_transfer = held.is_some_and(|v| v == "transfer");
+            let (reason, paused_cause) = match held {
+                _ if held.is_some_and(|v| v == "paused_failed")
+                    || (legacy_failure && (held.is_none() || mixed_transfer
+                        || held.is_some_and(|v| v == "paused")))
+                    || (mixed_transfer && failure_fields) => decode_paused_failure(&item),
+                _ if legacy_paused && (held.is_none() || mixed_transfer) => (Reason::Paused, None),
                 None if req.target.as_ref().is_some_and(Target::restorable) => (Reason::Saved, None),
                 None => (Reason::Storage(StorageError::ConfirmationRequired.to_string()), None),
-                Some(value) if value == "paused_failed" => decode_paused_failure(&item),
                 Some(value) if value == "paused" => (Reason::Paused, None),
                 Some(value) if value == "transfer" => (
                     Reason::Transfer(
@@ -1005,6 +1015,7 @@ impl Queue {
                 ),
             };
             let resumable_network = matches!(&reason, Reason::Transfer(_))
+                && !legacy_paused && !legacy_failure && !failure_fields && !malformed_pause
                 && item.get("retry_on_reconnect").and_then(Value::as_bool) == Some(true);
             state.hold_with_cause(req, reason, paused_cause);
             if resumable_network {
@@ -3649,6 +3660,168 @@ mod tests {
         assert!(q.resolve_with_storage(q.rows[2].ticket,visit,Action::Confirm,true,&mut pending,
             (|_|panic!("unexpected review"),|_,id|{assert_eq!(id,42);Ok(())})));
         assert_eq!(pending.len(),1);
+    }
+
+
+
+    fn m53w_mixed_marker_case(extra: Value, cause: Option<PausedFailureCause>, manual: bool) {
+        let net=super::super::Failure::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        let mut q=live();
+        let mut req=request("public");
+        assert!(q.dispatch(&mut req,&app("public",75)));
+        let source=q.worker().unwrap();
+        q.complete(17,Some(&req),Err(&net));
+        let old=q.rows[0].reconnect_ticket_for_job(source).unwrap();
+        let mut good=request("public");good.app_id=42;
+        let mut good_app=app("public",76);good_app.app_id=42;
+        assert!(q.dispatch(&mut good,&good_app));
+        q.complete(42,Some(&good),Err(&net));
+        let original:Vec<Value>=serde_json::from_slice(&q.encode(None,false,&VecDeque::new()).unwrap()).unwrap();
+        assert_eq!(original[0]["held"],"transfer");
+        assert_eq!(original[0]["retry_on_reconnect"],true);
+            for reversed in [false,true] {
+                let mut list=original.clone();
+                for (k,v) in extra.as_object().unwrap(){ list[0][k]=v.clone(); }
+                if reversed {list.reverse();}
+                let mut loaded=Queue::load(Ok(serde_json::to_vec(&list).unwrap()));
+                loaded.catalog_ready=true;
+                let row=loaded.rows.iter().find(|r|r.request.app_id==17).unwrap();
+                let row_id=row.row_id;
+                assert!(row.reconnect_ticket().is_none(),"mixed persisted pause markers cannot authorize recovery: {extra}");
+                assert!(row.network_ticket.is_none(),"do not preserve an unusable capability");
+                if let Some(cause)=cause {
+                    assert!(row.reason.is_paused_failure());
+                    assert_eq!(row.paused_failure_cause(),Some(cause));
+                    if let Some(detail)=extra.get("pause_storage").or_else(||extra.get("pause_error")).and_then(Value::as_str) {
+                        assert_eq!(row.reason.paused_failure_detail(),Some(detail));
+                    }
+                } else if manual {assert!(matches!(row.reason,Reason::Paused));}
+                else {assert!(matches!(row.reason,Reason::Transfer(_)));}
+                let waiting=loaded.rows.iter().find(|r|r.request.app_id==42).unwrap().reconnect_ticket().unwrap();
+                loaded.disconnected(true);
+                loaded.recovered();
+                let generation=loaded.reconnect_generation().unwrap();
+                loaded.rows.reverse();
+                loaded.recovered();
+                assert!(loaded.admits_reconnect(generation,waiting));
+                assert!(!loaded.admits_reconnect(generation,old));
+                assert_eq!(loaded.current_reconnect_keys(),[waiting].into_iter().collect());
+                let mut pending=VecDeque::new();
+                loaded.restore(&mut pending, |_|true);
+                assert!(pending.is_empty());
+                // A restart canonicalizes the mixed row without restoring the retired hint.
+                let reparsed=restart(&loaded,&pending);
+                assert!(reparsed.rows.iter().find(|r|r.request.app_id==17).unwrap().reconnect_ticket().is_none());
+                let visit=loaded.visit();
+                let review=loaded.rows.iter().find(|r|r.row_id==row_id).unwrap().ticket;
+                assert!(!loaded.resolve_with_storage(review,visit,Action::Review,true,&mut pending,
+                    (|r|Ok(r.target.as_ref().unwrap().clone()),|_,_|panic!("review cannot confirm"))));
+                let confirm=loaded.rows.iter().find(|r|r.row_id==row_id).unwrap().ticket;
+                assert!(loaded.resolve_with_admission(confirm,visit,Action::Confirm,true,&mut pending,
+                    (|_|panic!("no implicit review"),|_,id|{assert_eq!(id,17);Ok(())}),
+                    ||panic!("manual consent must be independent of reconnect scheduling")));
+                assert_eq!(pending.len(),1);
+                assert_eq!(pending[0].app_id,17);
+                assert!(loaded.admits_reconnect(generation,waiting));
+                assert!(!loaded.resolve_with_admission(confirm,visit,Action::Confirm,true,&mut pending,
+                    (|_|panic!("stale review"),|_,_|panic!("stale confirmation")),||panic!("stale auto")));
+                assert_eq!(pending.len(),1);
+            }
+    }
+
+
+    #[test]
+    fn m53w_mixed_legacy_pause_retires_network() { m53w_mixed_marker_case(serde_json::json!({"paused":true}),None,true); }
+
+    #[test]
+    fn m53w_mixed_legacy_storage_failure_retires_network() { m53w_mixed_marker_case(serde_json::json!({"paused_failure":true,"pause_cause":"storage","pause_storage":"dummy space failure"}),Some(PausedFailureCause::Storage),true); }
+
+    #[test]
+    fn m53w_mixed_pending_storage_metadata_retires_network() { m53w_mixed_marker_case(serde_json::json!({"pause_cause":"storage","pause_storage":"dummy pending space check"}),Some(PausedFailureCause::Storage),true); }
+
+    #[test]
+    fn m53w_mixed_unknown_pause_failure_retires_network() { m53w_mixed_marker_case(serde_json::json!({"pause_error":"dummy old failure"}),Some(PausedFailureCause::Unknown),true); }
+
+    #[test]
+    fn m53w_malformed_pause_flag_retires_network() { m53w_mixed_marker_case(serde_json::json!({"paused":"true"}),None,false); }
+
+    #[test]
+    fn m53w_malformed_failed_flag_retires_network() { m53w_mixed_marker_case(serde_json::json!({"paused_failure":null}),None,false); }
+    #[test]
+    fn m53w_explicit_false_legacy_flags_still_allow_current_typed_transfer_and_cancel_retires_it() {
+        let net=super::super::Failure::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        let mut q=live();
+        let mut req=request("public");
+        let mut game=app("public",81);
+        assert!(q.dispatch(&mut req,&game));
+        q.complete(17,Some(&req),Err(&net));
+        let mut items:Vec<Value>=serde_json::from_slice(&q.encode(None,false,&VecDeque::new()).unwrap()).unwrap();
+        items[0]["paused"]=false.into();
+        items[0]["paused_failure"]=false.into();
+        let mut q=Queue::load(Ok(serde_json::to_vec(&items).unwrap()));
+        q.catalog_ready=true;
+        let key=q.rows[0].reconnect_ticket().expect("explicit false does not invalidate genuine typed network wait");
+        q.disconnected(true);q.recovered();let generation=q.reconnect_generation().unwrap();
+        assert!(q.admits_reconnect(generation,key));
+        let mut pending=VecDeque::new();
+        let visit=q.visit();
+        // Open a user Remove confirmation, cancel it with Back. The exact old
+        // network hint must stay retired, though fresh manual review remains.
+        let review=q.rows[0].ticket;
+        assert!(q.resolve(review,visit,Action::AskRemove,false,&mut pending));
+        let back=q.rows[0].ticket;
+        assert!(!q.resolve(back,visit,Action::Back,false,&mut pending));
+        q.recovered();
+        assert!(!q.admits_reconnect(generation,key));
+        assert!(!q.has_reconnect_wake());
+        assert!(matches!(q.rows[0].reason,Reason::Transfer(_)));
+        let mut req2=req.clone();
+        let old_confirm=q.rows[0].ticket;
+        assert!(!q.resolve(old_confirm,visit,Action::Confirm,true,&mut pending));
+        let review=q.rows[0].ticket;
+        assert!(!q.resolve(review,visit,Action::AskRemove,false,&mut pending));
+        let remove=q.rows[0].ticket;
+        assert!(q.resolve(remove,visit,Action::Remove,false,&mut pending));
+        assert!(!q.has(17)&&q.has_skip(17));
+        game.branches[0].build_id+=1;
+        q.pin(&mut req2,Some(&game));assert!(q.dispatch(&mut req2,&game));
+        let worker=q.worker().unwrap();
+        q.disconnected(true);q.complete(17,Some(&req2),Err(&net));q.recovered();
+        let now=q.reconnect_generation().unwrap();
+        let current=q.rows[0].reconnect_ticket_for_job(worker).unwrap();
+        assert_ne!(key,current);
+        assert!(!q.admits_reconnect(generation,current));
+        assert!(!q.admits_reconnect(now,key));
+        assert!(q.admits_reconnect(now,current));
+    }
+
+    #[test]
+    fn m53w_non_transfer_held_reason_does_not_lose_existing_failure_or_release_review() {
+        let mut q=live();
+        let mut req=request("public");
+        q.pin(&mut req,Some(&app("public",82)));
+        for (held,expected) in [
+            ("No space available on the selected drive","storage"),
+            ("version","version"),
+            ("waiting","waiting"),
+            ("paused","paused"),
+        ] {
+            let mut wire=serde_json::to_value(&req).unwrap();
+            wire["held"]=held.into();
+            wire["paused"]=true.into();
+            wire["retry_on_reconnect"]=true.into();
+            let mut queue=Queue::load(Ok(serde_json::to_vec(&[wire]).unwrap()));
+            queue.catalog_ready=true;
+            let row=&queue.rows[0];
+            match (expected,&row.reason) {
+                ("storage",Reason::Storage(text))=>assert_eq!(text,held),
+                ("version",Reason::ReleaseChanged)|("waiting",Reason::NotReady)|("paused",Reason::Paused)=>{},
+                _=>panic!("explicit non-transport cause was lost: {:?}",row.reason),
+            }
+            assert!(row.reconnect_ticket().is_none() && row.network_ticket.is_none());
+            queue.disconnected(true);queue.recovered();
+            assert!(!queue.has_reconnect_wake());
+        }
     }
 
 }

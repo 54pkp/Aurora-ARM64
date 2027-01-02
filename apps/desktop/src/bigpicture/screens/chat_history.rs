@@ -4649,6 +4649,115 @@ mod tests {
     }
 
     #[test]
+    fn m53z_late_cross_day_history_preserves_the_same_second_reader() {
+        use super::super::{ChatTarget, chat_density_row_gaps};
+        let ctx = egui::Context::default();
+        let (owner, peer) = (11, 22);
+        let tz = 8 * 3600;
+        let midnight = 25_000 * 86_400 - tz as u64;
+        let stamp = midnight + 3;
+        let make = |from, time, text: &str| model::ChatMessage {
+            friend: peer, from, text: text.into(), time,
+            invite: None, group_invite: None, media: vec![],
+        };
+        let measure = |messages: &[model::ChatMessage], width| {
+            let clocks = messages.iter().map(|m| (m.from, m.time)).collect::<Vec<_>>();
+            let plan = transcript_rows(&clocks, stamp + 800, tz, i18n::Lang::English);
+            let density = ChatDensity::new(crate::app::ChatFontSize::Default, false, 1.0, true);
+            let wrap = density.wrap_width(width);
+            let mut laid = Vec::new();
+            let mut shapes = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                laid.clear();
+                shapes.clear();
+                let mut y = density.outer_pad();
+                for (m, (meta, day)) in messages.iter().zip(&plan) {
+                    let (day_h, sender, footer) = chat_density_row_gaps(false, *meta, day.is_some(), density);
+                    y += day_h + sender;
+                    let job = transcript_layout_job(&m.text, egui::FontId::proportional(density.body_font()),
+                        egui::Color32::WHITE, wrap);
+                    let g = ui.fonts_mut(|fonts| fonts.layout_job(job));
+                    let height = g.size().y + 2.0 * density.bubble_inset().y;
+                    shapes.push((g.rows.len(), g.size().x, g.job.text.clone(), g.elided));
+                    ui.painter().galley(egui::pos2(22.0, y), g, egui::Color32::WHITE);
+                    laid.push((y, height, m.from == owner, m.time));
+                    y += height + footer;
+                }
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            assert!(!out.shapes.is_empty() && out.textures_delta.is_empty());
+            let rows = laid_friend_reader_rows(owner, peer, messages, laid.into_iter()).unwrap();
+            (plan, rows, shapes, wrap)
+        };
+
+        let self_body = "A".repeat(72);
+        let peer_row = make(peer, stamp, "Already visible");
+        let self_row = make(owner, stamp, &self_body);
+        let prior = [peer_row.clone(), self_row.clone()];
+        let (_, before, old_galleys, _) = measure(&prior, 480.0);
+        let clip = (2.0, before[1].top - before[0].top + 25.0);
+        let pos = before[0].top + 7.0 - clip.0;
+        let anchors = visible_anchors(before.iter().copied(), pos, clip);
+        assert_eq!(anchors[0].unwrap().row, ((stamp as u32, 0), peer));
+        let self_anchor = anchors[1].unwrap();
+        assert_eq!(self_anchor.row, ((stamp as u32, 0), owner));
+        assert!(self_anchor.inset > 0.0 && self_anchor.inset < clip.1 - clip.0 - 1.0);
+
+        let scope = reader_scope(owner, 1, 2, ChatTarget::Friend(peer));
+        let other = reader_scope(owner, 1, 2, ChatTarget::Friend(33));
+        let mut history = History::default();
+        assert!(history.bind_scope(scope));
+        history.remember_reading(10, pos, anchors, false);
+        let reading = history.take_reading(11, false).unwrap();
+        let (_, short, _, _) = measure(&[make(peer, stamp + 45, "Disjoint cache")], 230.0);
+        assert!(relocated_reading(short.iter().copied(), reading, clip).is_none());
+        assert!(history.defer_reading_once(11, reading));
+        history.remember_reading(11, 0.0, visible_anchors(short.iter().copied(), 0.0, clip), false);
+
+        let after = [
+            make(peer, midnight - 1, &"earlier synthetic words ".repeat(12)),
+            make(peer, stamp, "Late twin without a confirmed ordinal"),
+            peer_row, self_row,
+            make(0, stamp, "Synthetic system marker"),
+            make(owner, stamp + 1, "Separate self message"),
+        ];
+        let (plan, rows, new_galleys, wrap) = measure(&after, 230.0);
+        assert_eq!(plan[0].1.as_deref(), Some("Yesterday"));
+        assert_eq!(plan[1].1.as_deref(), Some("Today"));
+        assert!(plan[2..].iter().all(|(_, day)| day.is_none()));
+        assert_eq!(plan.iter().map(|(meta, _)| meta.position).collect::<Vec<_>>(),
+            [BubblePosition::Solo, BubblePosition::First, BubblePosition::Last,
+             BubblePosition::Solo, BubblePosition::Solo, BubblePosition::Solo]);
+        assert_eq!(rows[4].key, None);
+        assert!(new_galleys[3].0 > old_galleys[1].0 && new_galleys[3].1 <= wrap + 1.0);
+        assert_eq!(new_galleys[3].2, self_body);
+        assert!(!new_galleys[3].3);
+
+        // Replaying a now-ambiguous incoming identity would jump by the
+        // entire newly inserted content. Preserve the next certified row.
+        let retry = history.take_reading(12, false).unwrap();
+        assert_eq!(retry.anchors, anchors);
+        let restored = relocated_reading(rows.iter().copied(), retry, clip).unwrap().unwrap();
+        assert!((rows[3].top - restored - clip.0 - self_anchor.inset).abs() <= 0.5,
+            "late ambiguous twin must fall back to the same-second self row");
+        assert!(restored > pos && !follow_after_scroll(false, false, 0.0, 0.0));
+        assert!(history.take_reading(12, false).is_none());
+
+        // Neither a friend visit nor a reconnect may spend old row geometry.
+        history.remember_reading(12, restored, visible_anchors(rows.iter().copied(), restored, clip), false);
+        assert!(history.bind_scope(other));
+        assert!(history.take_reading(13, false).is_none());
+        assert!(history.bind_scope(scope));
+        history.remember_reading(13, restored, visible_anchors(rows.iter().copied(), restored, clip), false);
+        assert!(history.reading.is_some());
+        history.interrupt(Some(scope), true);
+        assert!(history.take_reading(14, false).is_none());
+        assert!(!history.take_reading_position(other, true));
+        assert!(history.take_reading_position(scope, true));
+        assert!(!history.take_reading_position(scope, true));
+    }
+
+    #[test]
     fn m28e_prepend_survives_composer_overlay_frames_without_stealing_reading_position() {
         let now = Instant::now();
         let before = (30, 1);

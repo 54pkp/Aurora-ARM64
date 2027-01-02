@@ -254,6 +254,105 @@ pub(crate) fn request(ctx:&Context,scope:ShotOwner,shown:ShotView,wanted:ShotMod
 #[cfg(test)]
 mod tests{
     use super::*;
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn m53z_gallery_loss_and_fast_scope_return_retire_real_visit_textures() {
+        use super::super::slideshow::{ShotDraw, ShotSlides};
+        use super::super::super::screens::media::saver_shots::{SaverShot, ShotId};
+        use egui::{Color32, Rect, Vec2};
+        let now = Instant::now();
+        let a = ShotOwner::synthetic(11, 1);
+        let b = ShotOwner::synthetic(12, 2);
+        let mut policy = Cache::default();
+        let all_a = Policy { mode: ShotMode::All, ..Policy::initial(a.owner) };
+        let general_a = Policy { mode: ShotMode::General, ..all_a };
+        policy.bind(Some(a));
+        let (read_a, _) = policy.begin_read(now).unwrap();
+        assert!(policy.finish(read_a, Some(all_a), now));
+
+        let ctx = Context::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(160.0, 90.0));
+        let shot = |key, color| SaverShot {
+            id: ShotId::synthetic(key),
+            app: 42,
+            pixels: egui::ColorImage::filled([2, 2], color),
+        };
+        let first = [shot(1, Color32::RED), shot(2, Color32::BLUE)];
+        let remaining = [shot(2, Color32::BLUE)];
+        // Reuse an ID deliberately: a fresh mode/visit cannot inherit even a
+        // texture whose ID coincides with an earlier ready readout.
+        let same_id = [shot(2, Color32::GREEN)];
+        let next_owner = [shot(2, Color32::YELLOW)];
+        let mut slides = ShotSlides::default();
+        let mut frame = |at, confirmed, images: &[SaverShot], expected, retired| {
+            let mut outcome = ShotDraw::Unavailable;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(rect), ..Default::default() },
+                |ui| {
+                    if matches!(confirmed, Some(ShotMode::All | ShotMode::General)) {
+                        outcome = slides.update_and_paint(ui, rect, at, images, true);
+                    } else {
+                        // Model the caller's authorization boundary, not the
+                        // native worker. Never give denied pixels to the view.
+                        slides.reset();
+                    }
+                },
+            );
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            let ids: Vec<_> = ctx.tessellate(out.shapes, out.pixels_per_point)
+                .into_iter().filter_map(|p| match p.primitive {
+                    egui::epaint::Primitive::Mesh(mesh) if !mesh.indices.is_empty() => Some(mesh.texture_id),
+                    _ => None,
+                }).collect();
+            if let Some(id) = retired {
+                assert!(crate::test_textures::context_resident_image(&ctx, id).is_none(),
+                    "the previous visit's resident image must be retired before fallback or new paint");
+            }
+            match expected {
+                Some(color) => {
+                    assert_eq!(outcome, ShotDraw::Drawn);
+                    assert_eq!(ids.len(), 1, "exactly one current image reaches the painter");
+                    let id = ids[0];
+                    assert_eq!(crate::test_textures::context_resident_image(&ctx, id)
+                        .expect("resident synthetic image").pixels, vec![color; 4]);
+                    Some(id)
+                }
+                None => {
+                    assert_eq!(outcome, ShotDraw::Unavailable);
+                    assert!(ids.is_empty(), "an empty or denied gallery yields to the normal painter");
+                    None
+                }
+            }
+        };
+
+        let shown = policy.view(Some(a), now);
+        let red = frame(now, shown.confirmed, &first, Some(Color32::RED), None);
+        let tick = now + Duration::from_millis(1);
+        let blue = frame(tick, shown.confirmed, &remaining, Some(Color32::BLUE), red);
+        frame(tick, shown.confirmed, &[], None, blue);
+        let blue = frame(tick, shown.confirmed, &remaining, Some(Color32::BLUE), blue);
+
+        let (save, _) = policy.begin_edit(a, shown, ShotMode::General, tick).unwrap();
+        frame(tick, policy.view(Some(a), tick).confirmed, &remaining, None, blue);
+        assert!(policy.finish(save, Some(general_a), tick));
+        let green = frame(tick, policy.view(Some(a), tick).confirmed, &same_id,
+            Some(Color32::GREEN), blue);
+
+        let poll = tick + POLL;
+        let (old_refresh, _) = policy.begin_read(poll).unwrap();
+        assert!(policy.bind(None)); // wake / leaving the old visit
+        frame(poll, policy.view(None, poll).confirmed, &same_id, None, green);
+        assert!(policy.bind(Some(b))); // immediate return under another account
+        assert!(policy.begin_read(poll).is_none(), "the old request still holds the read seat");
+        frame(poll, policy.view(Some(b), poll).confirmed, &same_id, None, green);
+        assert!(policy.finish(old_refresh, Some(general_a), poll));
+        frame(poll, policy.view(Some(b), poll).confirmed, &same_id, None, green);
+        let (read_b, _) = policy.begin_read(poll).unwrap();
+        assert!(policy.finish(read_b, Some(Policy { owner: b.owner, ..all_a }), poll));
+        frame(poll, policy.view(Some(b), poll).confirmed, &next_owner,
+            Some(Color32::YELLOW), green);
+    }
     #[test]
     fn w52_saver_shots_policy_default_explicit_save_and_owner_revalidation(){
         let now=Instant::now();

@@ -1894,6 +1894,150 @@ mod tests {
     }
 
     #[test]
+    fn m53z_email_rapid_opposite_review_then_account_switch_retires_both_replies() {
+        // The actor is not contacted. This exercises the actual watch-owner,
+        // paint proof, pending read and failure/retirement paths with synthetic
+        // oneshots. Success values below are freshly painted readback faces,
+        // not fabricated server confirmation.
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut textures = FrameTextures::default();
+        let a = stamp().scope;
+        let b = Scope { owner: a.owner + 1, login: a.login + 1, ..a };
+        let row = OPTIONS[1];
+        let global = OPTIONS[0];
+        let rect = egui::Rect::from_min_size(egui::pos2(24.,24.), egui::vec2(160.,32.));
+        let clip = rect.expand(4.);
+        let state = client::State::default();
+        let (first_tx, first_rx) = oneshot::channel();
+        let mut first_tx = Some(first_tx);
+        let (last_tx, last_rx) = oneshot::channel();
+        let mut first_rx = Some(first_rx);
+        let mut last_rx = Some(last_rx);
+        let mut old_handle = None;
+        let mut new_handle = None;
+        let mut previous_confirm = None;
+        let mut previous_scope = None;
+        let mut original_confirm = None;
+        for step in 0..11 {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                let ctx = ui.ctx();
+                register_retirement(ctx);
+                let scope = if step < 8 { a } else { b };
+                let s = Stamp { scope, frame: ctx.cumulative_frame_nr(), pass: ctx.cumulative_pass_nr() };
+                let make_view = |pending| Arc::new(Mutex::new(Some(View {
+                    seen: s, watch: None, review: None, discard: None, pending,
+                    notice: None, recovery_row: None, failed: None, confirmed: None, last_confirmed: None,
+                })));
+                if step == 0 {
+                    let h = make_view(None);
+                    let key = handle_key(ctx);
+                    ctx.data_mut(|d| d.insert_temp(key, h.clone()));
+                    old_handle = Some(h);
+                }
+                let original = old_handle.as_ref().unwrap();
+                if step == 2 {
+                    original.lock().unwrap().as_mut().unwrap().pending =
+                        Some(Pending { row, target: true, receiver: first_rx.take().unwrap() });
+                }
+                if step == 3 {
+                    let mut slot = original.lock().unwrap();
+                    let v = slot.as_mut().unwrap();
+                    v.poll(&state);
+                    assert_eq!(ReadFace::from(&v.read(&state)), ReadFace::Unavailable);
+                    assert_eq!(v.failed, Some(Error::WriteUnconfirmed));
+                    assert!(v.confirmed.is_none());
+                    assert!(v.retryable(&state));
+                    assert_eq!(v.notice_text(row.option, &v.read(&state), &state),
+                        Some(error_text(Error::WriteUnconfirmed)));
+                }
+                if step == 4 {
+                    let mut slot = original.lock().unwrap();
+                    let v = slot.as_mut().unwrap();
+                    let mut reads = 0;
+                    assert_eq!(v.restart_read(|| { reads += 1; None }).map(|r| r.option), Some(row.option));
+                    assert_eq!(reads, 1);
+                    assert!(v.notice.is_none() && v.failed.is_none() && v.pending.is_none());
+                }
+                if step == 7 {
+                    original.lock().unwrap().as_mut().unwrap().pending =
+                        Some(Pending { row, target: false, receiver: last_rx.take().unwrap() });
+                }
+                if step == 8 {
+                    // Account replacement is handled by the actual retirement
+                    // logic at end-pass; a new pending receipt must not remain.
+                    assert!(current_handle(ctx).is_some());
+                }
+                if step == 9 {
+                    assert!(original.lock().unwrap().is_none());
+                    assert!(current_handle(ctx).is_none());
+                    let h = make_view(None);
+                    let key = handle_key(ctx);
+                    ctx.data_mut(|d| d.insert_temp(key, h.clone()));
+                    new_handle = Some(h);
+                }
+                let on = Face::Toggle { value: Some(true), enabled: true };
+                let off = Face::Toggle { value: Some(false), enabled: true };
+                let unknown = Face::Toggle { value: None, enabled: false };
+                let (key, value, read) = match step {
+                    0 | 1 => (CONFIRM, Face::Confirm { option: row.option, target: true, opened: 0 }, ReadFace::Ready),
+                    2 | 7 => (row.key, unknown, ReadFace::Waiting),
+                    3 => (row.key, unknown, ReadFace::Unavailable),
+                    4 => (row.key, unknown, ReadFace::Waiting),
+                    5 | 6 => (CONFIRM, Face::Confirm { option: row.option, target: false, opened: 4 }, ReadFace::Ready),
+                    8 | 9 | 10 => (row.key, on, ReadFace::Ready),
+                    _ => unreachable!(),
+                };
+                if step == 2 || step == 7 {
+                    let slot = original.lock().unwrap();
+                    let v = slot.as_ref().unwrap();
+                    assert_eq!(ReadFace::from(&v.read(&state)), ReadFace::Waiting);
+                    assert!(!v.retryable(&state));
+                    assert_eq!(v.notice_text(row.option, &v.read(&state), &state), None);
+                }
+                // Paint the actual supplied frame geometry. All enabled,
+                // disabled and review proofs are registered in production.
+                ui.painter().rect_filled(rect, 1., egui::Color32::DARK_GRAY);
+                let plan = Plan { stamp: s, rows: vec![(global.key, on),
+                    (row.key, if key == CONFIRM { if step < 2 { on } else { off } } else { value }),
+                    (key, value)], read: Some(read), passive_failure: None };
+                let plan_id = plan_key(ctx);
+                ctx.data_mut(|d| d.insert_temp(plan_id, plan));
+                let proof = HitProof { key, face: value, rect };
+                let stable = record_painted(s, ctx, proof, clip, true);
+                assert_eq!(stable, matches!(step, 1 | 3 | 4 | 6 | 9 | 10));
+                if step == 0 { original_confirm = pointer_face(s, key, value); }
+                if step == 5 {
+                    previous_confirm = pointer_face(s, key, value);
+                    assert_ne!(previous_confirm, original_confirm);
+                }
+                if step == 6 { assert_eq!(pointer_face(s, key, value), previous_confirm); }
+                if step == 7 { previous_scope = pointer_face(s, row.key, on); }
+                if step == 8 {
+                    assert_ne!(pointer_face(s, row.key, on), previous_scope);
+                    assert!(!stable, "old account's same rectangle is not authority");
+                }
+                if matches!(step, 2 | 3 | 4 | 7) { assert_eq!(matrix_value(ctx, row.key), None); }
+                if step == 10 {
+                    let h = new_handle.as_ref().unwrap();
+                    let slot = h.lock().unwrap();
+                    let v = slot.as_ref().unwrap();
+                    assert!(v.pending.is_none() && v.notice.is_none() && v.confirmed.is_none());
+                    assert_eq!(matrix_value(ctx, row.key), Some(true));
+                }
+            });
+            textures.finish(&mut output);
+            if step == 2 {
+                assert!(!first_tx.as_ref().unwrap().is_closed());
+                drop(first_tx.take());
+            }
+        }
+        // Receiver close before readback simulates the original write timeout.
+        // The old actor can no longer deliver the separate later response.
+        assert!(last_tx.send(Err(Error::ReadbackMismatch)).is_err());
+    }
+
+    #[test]
     fn w53_email_covered_pending_write_does_not_reenter_with_a_buffered_result() {
         let ctx = egui::Context::default();
         let mut textures = FrameTextures::default();

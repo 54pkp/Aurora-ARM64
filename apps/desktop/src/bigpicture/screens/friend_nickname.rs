@@ -682,6 +682,89 @@ mod tests {
     }
 
 
+
+    #[test]
+    fn w53_alias_return_matches_scope_not_identical_bilingual_values() {
+        let (mut bp, old_opener) = open_fixture();
+        let original = Some("Same synthetic alias".to_owned());
+        let cluster = "e\u{301} \u{1f469}\u{200d}\u{1f4bb}";
+        let base = "Long English \u{4e2d}\u{6587} ".repeat(22);
+        let draft = format!("{base}{}{cluster}", "x".repeat(
+            NICKNAME_MAX_BYTES - base.len() - cluster.len(),
+        ));
+        assert_eq!(draft.len(), NICKNAME_MAX_BYTES);
+
+        let origin = bp.friend_nickname.as_ref().unwrap().scope;
+        bp.friend_nickname = Some(Editor::new(origin, 12, original.clone(), old_opener));
+        bp.friend_nickname.as_mut().unwrap().text.clone_from(&draft);
+        assert!(close_keyboard(&mut bp));
+        let old_save = bp.friend_nickname.as_ref().unwrap().id("save");
+        let ctx = egui::Context::default();
+        let (late_reply, late_receipt) = std::sync::mpsc::channel();
+        bp.friend_nickname.as_mut().unwrap().advance(Stage::Pending(
+            PendingReceipt::Synthetic(late_receipt), Instant::now() + Duration::from_secs(15),
+        ));
+
+        assert!(back(&mut bp));
+        assert_eq!(bp.focus.current, Some(old_opener));
+        assert!(late_reply.send(client::NicknameOutcome::Rejected).is_err());
+
+        for (recipient, time) in [(17, 2.0), (13, 3.0)] {
+            bp.open(Page::Friend(recipient), time);
+            let mut scope = origin;
+            scope.friend.recipient = recipient;
+            scope.friend.visit = bp.page_focus_epoch;
+            assert!(origin != scope);
+            let opener = Id::unique(("m53z-alias-opener", recipient, scope.friend.visit));
+            // Even a colliding frame number and identical readbacks/drafts
+            // cannot lend the abandoned Save to this friend or new visit.
+            bp.friend_nickname = Some(Editor::new(scope, 12, original.clone(), opener));
+            assert_eq!(bp.friend_nickname.as_ref().unwrap().text, original.as_deref().unwrap());
+            bp.friend_nickname.as_mut().unwrap().text.clone_from(&draft);
+            assert!(close_keyboard(&mut bp));
+            let edit = bp.friend_nickname.as_mut().unwrap();
+            assert_ne!(edit.id("save"), old_save);
+            let desired = Some(draft.clone());
+            assert!(edit.request_ready(Some(scope), Some(&original), 100, &desired));
+            edit.submit_with(Some(origin), Some(&original), 100, desired.clone(), Instant::now(),
+                |_, _, _| panic!("retired nickname scope reached the send sink"));
+            assert!(edit.amendable());
+            assert!(back(&mut bp));
+            let edit = bp.friend_nickname.as_mut().unwrap();
+            assert_eq!(bp.focus.current, Some(edit.id("field")));
+            assert_eq!(edit.text, draft);
+
+            let mut calls = 0;
+            edit.submit_with(Some(scope), Some(&original), 101, desired.clone(), Instant::now(),
+                |sent_scope, expected, sent| {
+                    calls += 1;
+                    assert!(sent_scope == scope.friend);
+                    assert_eq!(expected, original);
+                    assert_eq!(sent, desired);
+                    None // Local rejection, never an RPC.
+                });
+            assert_eq!(calls, 1);
+            assert!(edit.amendable());
+            assert!(back(&mut bp));
+            let edit = bp.friend_nickname.as_ref().unwrap();
+            assert_eq!(edit.text, draft);
+            assert_eq!(bp.focus.current, Some(edit.id("field")));
+
+            let mut output = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                let layout = nickname_review_layout(ui.painter(), &edit.text, egui::FontId::proportional(18.0),
+                    Color32::WHITE, 260.0).unwrap();
+                assert_eq!(layout.text(), draft);
+                assert!(!layout.elided && layout.rows.len() > 1);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut output);
+            assert!(back(&mut bp));
+            assert!(bp.friend_nickname.is_none());
+            assert_eq!(bp.focus.current, Some(opener));
+            assert_eq!(bp.page(), Page::Friend(recipient));
+            assert_eq!(bp.preferred, Some(opener));
+        }
+    }
+
     #[test]
     fn m48h_nickname_retains_trailing_preedit_after_owned_enter_commit() {
         use egui::{Event, Key, Modifiers};

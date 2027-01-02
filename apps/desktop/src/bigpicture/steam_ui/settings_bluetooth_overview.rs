@@ -1417,3 +1417,99 @@ fn m51d_bluetooth_committed_reordered_paint_owns_next_fast_tap() {
     crate::test_textures::finish_frame(&ctx, &mut next);
     assert_eq!(receipts, vec![connected], "the genuinely shown row can receive a fresh tap");
 }
+
+#[test]
+fn m53w_bluetooth_mixed_pad_contact_keeps_identity_and_fresh_focus() {
+    use super::dropdowns::{W21BodyInput, W21BodyActivation as Activation};
+    use super::super::focus::Dir;
+    use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+    let pane = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480., 340.));
+    let refresh = Id::unique(("bp-set-row", BLUETOOTH, "fixture-refresh"));
+    // These are opaque exact tickets like BtRowTicket::id: same display
+    // names do not make two devices, or two publications, interchangeable.
+    let a = Id::unique(("bp-set-row", BLUETOOTH, "synthetic-ticket-a"));
+    let renewed_a = Id::unique(("bp-set-row", BLUETOOTH, "synthetic-ticket-a-renewed"));
+    let b = Id::unique(("bp-set-row", BLUETOOTH, "synthetic-ticket-b"));
+    let r = Rect::from_min_size(egui::pos2(24., 24.), egui::vec2(300., 50.));
+    let top = r.translate(egui::vec2(0., 64.));
+    let bottom = top.translate(egui::vec2(0., 64.));
+    let before = [(refresh, r), (a, top), (b, bottom)];
+    for (native, surviving) in [(false, Some(a)), (true, Some(a)),
+        (false, Some(renewed_a)), (true, Some(renewed_a)), (false, None), (true, None)] {
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        focus.current = Some(a);
+        let mut after = vec![(refresh, r), (b, top)];
+        if let Some(id) = surviving { after.push((id, bottom)); }
+        let touch = |finger, pressed, pos| {
+            let mut events = vec![Event::PointerMoved(pos)];
+            if native {
+                events.push(Event::Touch {
+                    device_id: TouchDeviceId(1), id: TouchId(finger), pos, force: None,
+                    phase: if pressed { TouchPhase::Start } else { TouchPhase::End },
+                });
+            }
+            events.push(Event::PointerButton {
+                pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            });
+            events
+        };
+        let mut step = |rows: &[(Id, Rect)], events, dir, press, rebind: Option<Id>| {
+            let mut admitted = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput {
+                focused: true, screen_rect: Some(pane), events, ..Default::default()
+            }, |ui| {
+                focus.begin(ui, dir, press);
+                // Owner projection is separate from contact authority. A new
+                // semantic ID may be focused only after old A is retired.
+                // The actual system.rs focus projection is tested independently.
+                if let Some(id) = rebind {
+                    focus.take_press();
+                    focus.retire_drawer_pointer_for_repaint();
+                    focus.redirect_direction(id);
+                }
+                let body = W21BodyInput {
+                    native: true, active: true, scrolling: false,
+                    direction: dir, clip: pane, reveal: std::cell::Cell::new(None),
+                };
+                for &(id, rect) in rows {
+                    let hit = body.focus_item(&mut focus, ui, id, rect, pane);
+                    let released = current_row_release(ui, id, rect, pane, true);
+                    let clicked = hit.response.as_ref()
+                        .is_some_and(|r| r.clicked_by(PointerButton::Primary));
+                    let activation = body.activate(ui, id, &hit, rect, Some(rect));
+                    // Exact Settings Bluetooth dispatch gate; no actual act.
+                    if (!clicked || released) && activation != Activation::None {
+                        admitted.push((id, activation));
+                    }
+                }
+                focus.end(&[refresh], refresh);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            (admitted, focus.current)
+        };
+        assert_eq!(step(&before, vec![], None, false, None), (vec![], Some(a)));
+        assert!(step(&before, touch(1, true, top.center()), None, false, None).0.is_empty());
+        // Pad confirmation arrives while the finger is still down, then the
+        // scan replaces the row under that finger; neither can become B.
+        assert!(step(&before, vec![], None, true, None).0.is_empty());
+        let expected = surviving.unwrap_or(refresh);
+        let old_up = step(&after, touch(1, false, top.center()), None, true,
+            (surviving != Some(a)).then_some(expected));
+        assert!(old_up.0.is_empty(), "old touch/pad edge selected a replacement: {native} {surviving:?}");
+        // After gesture retirement the actual surviving row or safe Refresh
+        // must remain logically reachable. The projection is only focus.
+        assert_eq!(old_up.1, Some(expected));
+        assert_eq!(step(&after, vec![], None, false, None), (vec![], Some(expected)));
+        assert_eq!(step(&after, vec![], None, true, None).0, vec![(expected, Activation::Confirm)]);
+        assert!(step(&after, vec![], None, false, None).0.is_empty());
+        // A fresh touch on the now-present B can activate only B once.
+        assert!(step(&after, touch(2, true, top.center()), None, false, None).0.is_empty());
+        assert_eq!(step(&after, touch(2, false, top.center()), None, false, None).0,
+            vec![(b, Activation::Pointer)]);
+        assert!(step(&after, vec![], None, false, None).0.is_empty());
+        let dir = if surviving.is_some() { Dir::Down } else { Dir::Up };
+        assert_eq!(step(&after, vec![], Some(dir), false, None), (vec![], Some(expected)));
+        assert_eq!(step(&after, vec![], None, true, None).0, vec![(expected, Activation::Confirm)]);
+    }
+}

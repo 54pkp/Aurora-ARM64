@@ -2551,6 +2551,98 @@ mod tests {
     }
 
     #[test]
+    fn w53_detail_pause_cancel_and_new_head_do_not_inherit_a_held_confirm() {
+        use crate::builtin::downloads::{NativeQueueFrame, NativeTransfer, NativeTransferOutcome, NativeTransferResult};
+        use egui::{Context, Event, Key, Modifiers, RawInput};
+
+        let old = active_review_fixture();
+        let paused = Review {
+            target: Target::Active { job: 12, paused: true },
+            held_pause: Some(TransferPause::Unspecified),
+            ..old
+        };
+        let next = Review { id: 91, target: Target::Active { job: 13, paused: false }, ..old };
+        let publish = |app, job, done, speed, paused| NativeTransfer {
+            owner: old.owner, login_epoch: old.login_epoch, app, job,
+            metrics: client::download::transfer_readback(&DownloadStatus {
+                app_id: app, paused, phase: Phase::Downloading, downloaded: done,
+                download_total: 400, speed, ..Default::default()
+            }, true, None),
+            cancellable: true, pausable: !paused, resumable: paused,
+        };
+        let a = publish(old.id, 12, 200, 20, false);
+        let a_paused = publish(old.id, 12, 200, 20, true);
+        let b = publish(next.id, 13, 40, 40, false);
+        let frame = |worker, current, upcoming, last_result| NativeQueueFrame {
+            worker, current, upcoming, last_result, queue_published: true, catalog_ready: true,
+        };
+        let first = frame(Some((a.app, a.job)), Some(a), vec![b.app], None);
+        let held = frame(Some((a.app, a.job)), Some(a_paused), vec![b.app], None);
+        let finished = NativeTransferResult {
+            owner: a.owner, login_epoch: a.login_epoch, app: a.app, job: a.job,
+            outcome: NativeTransferOutcome::Cancelled,
+        };
+        let pending = frame(None, None, vec![b.app], Some(finished));
+        let replacement = frame(Some((b.app, b.job)), Some(b), vec![], Some(finished));
+
+        let rates = Some((a.metrics.network_bps, a.metrics.disk_bps));
+        let (live, drawn) = qualify_top_rates(active_review_sample(old, Some(&first)).unwrap(), rates);
+        assert_eq!((live.network.done, drawn, live.eta_seconds), (200, rates, Some(10)));
+        assert!(active_review_sample(old, Some(&held)).is_none());
+        let (held_sample, drawn) = qualify_top_rates(active_review_sample(paused, Some(&held)).unwrap(), rates);
+        assert_eq!(held_sample.phase, TransferActivity::Paused(TransferPause::Unspecified));
+        assert_eq!((held_sample.network.done, drawn, held_sample.eta_seconds), (200, None, None));
+        for after_cancel in [&pending, &replacement] {
+            assert!(active_review_sample(old, Some(after_cancel)).is_none());
+            assert!(active_review_sample(paused, Some(after_cancel)).is_none());
+        }
+        assert!(active_review_sample(next, Some(&pending)).is_none());
+        let b_sample = active_review_sample(next, Some(&replacement)).unwrap();
+        let (sample_without_rates, drawn) = qualify_top_rates(b_sample, rates);
+        assert_eq!((sample_without_rates.network.done, drawn, sample_without_rates.eta_seconds), (40, None, None));
+        let b_rates = Some((b.metrics.network_bps, b.metrics.disk_bps));
+        let (sample, drawn) = qualify_top_rates(b_sample, b_rates);
+        assert_eq!((sample.network.done, drawn, sample.eta_seconds), (40, b_rates, Some(9)));
+
+        let row = |app, job, place| TransferRow { app, key: Id::unique((app, job)), place };
+        let focused_a = row(a.app, a.job, TransferPlace::Worker);
+        let head_b = row(b.app, 0, TransferPlace::PendingHero);
+        let focused_b = row(b.app, b.job, TransferPlace::Worker);
+        let cancelled_a = row(a.app, a.job + 1, TransferPlace::History);
+        assert_eq!(transfer_successor(focused_a, [head_b].into_iter()), None);
+        assert_eq!(transfer_successor(focused_a, [focused_b, cancelled_a].into_iter()), Some(cancelled_a));
+
+        let ctx = Context::default();
+        let mut bp = BigPicture::default();
+        let enter = |pressed| Event::Key {
+            key: Key::Enter, physical_key: Some(Key::Enter), pressed, repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let mut replay = |candidate, stable, edge: Option<bool>| {
+            // A key-down repeated without an intervening key-up is marked repeat
+            // by egui. Feed even a competing fresh-controller candidate to prove
+            // the real boundary rejects it when the new action is already stable.
+            bp.recording_fresh_a = candidate;
+            let mut allowed = false;
+            let mut out = ctx.run_ui(RawInput {
+                focused: true, events: edge.into_iter().map(enter).collect(), ..Default::default()
+            }, |ui| {
+                let fresh = fresh_transfer_press(&bp, ui);
+                allowed = transfer_activation(stable, true, fresh, false, true, false);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            allowed
+        };
+        assert!(replay(true, true, Some(true)), "fresh confirm can pause A");
+        assert!(!replay(false, true, None), "held A cannot resume the newly paused control");
+        assert!(!replay(false, false, None), "no primary action in the cancellation gap");
+        assert!(!replay(false, false, None), "first paint of B is not settled");
+        assert!(!replay(true, true, Some(true)), "repeat cannot activate a settled B");
+        assert!(!replay(false, true, Some(false)), "release does not activate B");
+        assert!(replay(true, true, Some(true)), "only a new press can activate the settled B");
+    }
+
+    #[test]
     fn w43_review_focus_uses_only_published_pending_neighbors_after_promotion() {
         use crate::builtin::downloads::NativeQueueFrame;
         let mut frame = NativeQueueFrame {

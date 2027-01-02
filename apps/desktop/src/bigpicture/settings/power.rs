@@ -422,6 +422,65 @@ fn complete_power_preference(ctx: &egui::Context, id: u64, terminal: PowerPrefer
     if changed { ctx.request_repaint(); }
 }
 
+fn retire_unconfirmed_power_preference(
+    work: &PowerPreferenceWork, scope: ChargeScope, observed: &mut PowerPreferenceReadback,
+    previous: PowerPreferenceReadback, io: &mut PowerPreferenceIo, d: &mut egui::util::IdTypeMap,
+) {
+    // A worker may have committed immediately before panicking or losing its
+    // authorization. Without its observed result, the previous value is not
+    // a fresh confirmation of either an edit or its rejection.
+    match work {
+        PowerPreferenceWork::Read => {
+            observed.sleep = None;
+            io.sleep_readback_at = None;
+            observed.charge = None;
+            io.charge_confirmed_at = None;
+            io.cancel_charge_follow();
+            let failure_key = Id::unique(CHARGE_SAVE_ERROR);
+            if d.get_temp::<ChargeSaveFailure>(failure_key).is_some_and(|failure|
+                failure.scope == scope && failure.readback.same_charge(previous))
+            {
+                d.remove::<ChargeSaveFailure>(failure_key);
+            }
+            // Keep the guard for any hardware work still in flight.
+            // The independent probe remains valid until its own lease ends.
+            if d.get_temp::<ChargeJournal>(journal_key()).is_some_and(|j|
+                j.scope == scope && j.saved.same_charge(previous) && j.result.is_some())
+            {
+                d.remove::<ChargeJournal>(journal_key());
+            }
+        }
+        PowerPreferenceWork::Sleep { .. } => {
+            observed.sleep = None;
+            io.sleep_readback_at = None;
+        }
+        PowerPreferenceWork::Charge { scope: origin, .. } => {
+            observed.charge = None;
+            io.charge_confirmed_at = None;
+            io.cancel_charge_follow();
+            let failure_key = Id::unique(CHARGE_SAVE_ERROR);
+            d.remove::<ChargeSaveFailure>(failure_key);
+            // A new input retires an old completed request, not a live worker.
+            if d.get_temp::<ChargeJournal>(journal_key()).is_some_and(|j|
+                j.scope == *origin && j.saved.same_charge(previous) && j.result.is_some())
+            {
+                d.remove::<ChargeJournal>(journal_key());
+            }
+            observed.revise_from(Some(previous));
+            if *origin == scope {
+                d.insert_temp(failure_key, ChargeSaveFailure { scope, readback: *observed });
+            }
+        }
+        PowerPreferenceWork::Battery { .. } => {}
+    }
+    io.failure = match work {
+        PowerPreferenceWork::Battery { .. } => Some(PowerPreferenceFailure::Battery),
+        PowerPreferenceWork::Sleep { .. } => Some(PowerPreferenceFailure::Sleep(std::io::ErrorKind::Other)),
+        _ => None,
+    };
+}
+
+
 fn observe_power_preferences(
     bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, gate: &ChargeGate, now: Instant,
 ) -> (PowerPreferenceReadback, PowerPreferenceIo) {
@@ -517,33 +576,8 @@ fn observe_power_preferences(
                     }
                 }
                 PowerPreferenceResult::Unconfirmed => {
-                    if matches!(&ticket.work, PowerPreferenceWork::Read) {
-                        // A rejected/panicked read observed neither preference. Do not
-                        // roll a previous save, failure or retry back onto this visit.
-                        observed.sleep = None;
-                        io.sleep_readback_at = None;
-                        observed.charge = None;
-                        io.charge_confirmed_at = None;
-                        io.cancel_charge_follow();
-                        let failure_key = Id::unique(CHARGE_SAVE_ERROR);
-                        if d.get_temp::<ChargeSaveFailure>(failure_key).is_some_and(|failure|
-                            failure.scope == gate.scope && failure.readback.same_charge(previous))
-                        {
-                            d.remove::<ChargeSaveFailure>(failure_key);
-                        }
-                        // Keep the guard for any hardware work still in flight.
-                        // The independent probe remains valid until its own lease ends.
-                        if d.get_temp::<ChargeJournal>(journal_key()).is_some_and(|j|
-                            j.scope == gate.scope && j.saved.same_charge(previous) && j.result.is_some())
-                        {
-                            d.remove::<ChargeJournal>(journal_key());
-                        }
-                    }
-                    io.failure = match &ticket.work {
-                        PowerPreferenceWork::Battery { .. } => Some(PowerPreferenceFailure::Battery),
-                        PowerPreferenceWork::Sleep { .. } => Some(PowerPreferenceFailure::Sleep(std::io::ErrorKind::Other)),
-                        _ => None,
-                    };
+                    retire_unconfirmed_power_preference(&ticket.work, gate.scope, &mut observed,
+                        previous, &mut io, d);
                 },
             }
             if refreshed { observed.sampled = ticket.requested; }
@@ -2455,6 +2489,99 @@ mod a04_idle_preference_tests {
         // new stack; all the real UI work runs synchronously on this one.
         assert!(frame.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_ready());
     }
+
+    #[test]
+    fn m53w_unconfirmed_edit_retires_only_its_saved_witness_and_requires_fresh_read() {
+        let at = Instant::now();
+        let charge = armada_power::ChargeLimitPolicy { enabled: true, threshold_pct: 80 };
+        let sleep = PowerSleepPolicy { ac_sleep_mins: 15, battery_sleep_mins: 5, ..Default::default() };
+        for edit_charge in [true, false] {
+            for source in [IdlePowerSource::Ac, IdlePowerSource::Battery] {
+                let ctx = egui::Context::default();
+                let scope = ChargeScope { visit: 7, wake: 3, input: None,
+                    power: ChargePowerStamp { revision: 4, source: Some(source) } };
+                let old = PowerPreferenceReadback {
+                    visit: scope.visit, wake: scope.wake, sampled: at,
+                    charge_revision: 5, sleep_revision: 7, charge: Some(charge), sleep: Some(sleep),
+                };
+                let mut io = PowerPreferenceIo::default();
+                assert!(io.present(Some(scope.boundary()), 1));
+                io.charge_confirmed_at = Some(at);
+                io.sleep_readback_at = Some(at);
+                let old_authority = io.charge_authority;
+                let work = if edit_charge {
+                    PowerPreferenceWork::Charge { before: charge, after: adjust_charge_threshold(charge, 1).unwrap(),
+                        scope, apply: None }
+                } else {
+                    let next = sleep_timeout_selection(sleep, source, IdleTimer::Sleep, ChoiceChange::Step(1)).unwrap();
+                    PowerPreferenceWork::Sleep { before: sleep, after: next }
+                };
+                let ticket = io.start(work, at).unwrap();
+                assert!(io.start(PowerPreferenceWork::Read, at).is_none());
+                assert!(io.complete(ticket.id, PowerPreferenceResult::Unconfirmed));
+                let (ticket, terminal) = io.take(at, 1).unwrap();
+                assert!(matches!(terminal, PowerPreferenceResult::Unconfirmed));
+                let mut observed = old;
+                ctx.data_mut(|d| retire_unconfirmed_power_preference(&ticket.work, scope, &mut observed, old, &mut io, d));
+                observed.revise_from(Some(old));
+                if edit_charge {
+                    assert_eq!(observed.charge, None, "unobserved save cannot preserve the old displayed percentage");
+                    assert_eq!(observed.sleep, old.sleep);
+                    assert_eq!(observed.sleep_revision, old.sleep_revision);
+                    assert_ne!(observed.charge_revision, old.charge_revision);
+                    assert!(io.charge_confirmed_at.is_none() && io.charge_follow.is_none());
+                    assert_eq!(io.sleep_readback_at, Some(at));
+                    assert_ne!(io.charge_authority, old_authority);
+                    let failure = ctx.data(|d| d.get_temp::<ChargeSaveFailure>(Id::unique(CHARGE_SAVE_ERROR))).expect("explicit write-not-confirmed");
+                    assert!(failure.is_current(scope, observed, true));
+                    assert!(!failure.is_current(scope, old, true));
+                } else {
+                    assert_eq!(observed.sleep, None, "unobserved sleep write must not reuse old minutes");
+                    assert_eq!(observed.charge, old.charge);
+                    assert_eq!(observed.charge_revision, old.charge_revision);
+                    assert_ne!(observed.sleep_revision, old.sleep_revision);
+                    assert_eq!(io.failure, Some(PowerPreferenceFailure::Sleep(std::io::ErrorKind::Other)));
+                    assert!(io.sleep_readback_at.is_none());
+                    assert_eq!(io.charge_confirmed_at, Some(at));
+                    assert_eq!(io.charge_authority, old_authority);
+                }
+                // Equal numbers in a later confirmed read must get fresh
+                // identity, not reactivate an old step, selection or failure.
+                let read = io.start(PowerPreferenceWork::Read, at).unwrap();
+                assert!(!io.complete(ticket.id, PowerPreferenceResult::Unconfirmed));
+                assert!(io.complete(read.id, PowerPreferenceResult::Read {charge:Some(charge),sleep:Some(sleep),battery_known:true}));
+                let (_, result) = io.take(at, 1).unwrap();
+                let PowerPreferenceResult::Read { charge, sleep, .. } = result else { unreachable!() };
+                let missing = observed;
+                observed.charge = charge;
+                observed.sleep = sleep;
+                observed.revise_from(Some(missing));
+                if edit_charge {
+                    assert!(!observed.same_charge(old));
+                    assert!(observed.same_sleep(old));
+                    assert!(!ctx.data(|d| d.get_temp::<ChargeSaveFailure>(Id::unique(CHARGE_SAVE_ERROR))).unwrap()
+                        .is_current(scope, observed, true));
+                } else {
+                    assert!(!observed.same_sleep(old));
+                    assert!(observed.same_charge(old));
+                }
+                // A new source/wake/page cannot inherit even a still-held
+                // old terminal or the last same-number readback.
+                let wake_scope = ChargeScope { wake: scope.wake + 1, ..scope };
+                let old_ticket = io.start(if edit_charge {
+                    PowerPreferenceWork::Charge { before: charge.unwrap(), after: adjust_charge_threshold(charge.unwrap(), -1).unwrap(), scope, apply: None }
+                } else {
+                    let before = sleep.unwrap();
+                    PowerPreferenceWork::Sleep { before, after: sleep_timeout_selection(before, source, IdleTimer::Sleep, ChoiceChange::Step(-1)).unwrap() }
+                }, at).unwrap();
+                assert!(io.present(Some(wake_scope.boundary()), 2));
+                assert!(io.complete(old_ticket.id, PowerPreferenceResult::Unconfirmed));
+                assert!(io.take(at, 2).is_none());
+                assert!(io.failure.is_none());
+            }
+        }
+    }
+
 
     #[test]
     fn w53_power_settings_blocked_preference_io_leaves_frames_live_and_retires_old_receipts() {

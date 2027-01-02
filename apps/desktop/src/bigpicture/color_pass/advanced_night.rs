@@ -96,19 +96,37 @@ fn advanced_sdr_observed(output: super::ColorOutputObservation) -> bool {
         && !output.hdr_protected(false, false)
 }
 
+// The independent veto reads may straddle a broker publication or a wake.
+// One old SDR sample plus a later false veto is not a current output proof.
+// Read the same passive broker again after those checks; a normal new flip
+// on the same activation is fine, but an output replacement or protection
+// change must retire the offer rather than rebind it.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn checked_safe_output(
+    mut wake_now: impl FnMut() -> u64,
+    mut sample: impl FnMut(u64) -> Option<(ColorOutputIdentity, super::ColorOutputObservation)>,
+    mut veto: impl FnMut() -> bool,
+) -> Option<ObservedOutput> {
+    let wake = wake_now();
+    let (identity, observed) = sample(wake)?;
+    if !advanced_sdr_observed(observed) || veto() { return None; }
+    let (latest, observed) = sample(wake)?;
+    (latest == identity && advanced_sdr_observed(observed) && !veto()
+        && wake_now() == wake).then_some((wake, Some(identity)))
+}
+
 fn safe_output() -> Option<ObservedOutput> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
-        let wake = crate::odin_resume::recovery::global_wake_epoch();
-        let output = super::scoped_color_feedback_for_wake(wake)?;
-        // A confirmed SDR/non-direct mode is not an output identity. The
-        // advanced path uses the exact managed node/activation witness; if
-        // it is absent, the ordinary separately gated tint stays available.
-        let identity = super::color_output_identity(&output)?;
-        return (advanced_sdr_observed(output.color_observation())
-            && !super::live_output_hdr_active() && !super::live_direct_scanout_active()
-            && !super::live_compositor_supports_ctm())
-            .then_some((wake, Some(identity)));
+        return checked_safe_output(
+            crate::odin_resume::recovery::global_wake_epoch,
+            |wake| {
+                let output = super::scoped_color_feedback_for_wake(wake)?;
+                Some((super::color_output_identity(&output)?, output.color_observation()))
+            },
+            || super::live_output_hdr_active() || super::live_direct_scanout_active()
+                || super::live_compositor_supports_ctm(),
+        );
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     None
@@ -529,5 +547,58 @@ mod tests {
         assert!(replacement.admits_output(&ctx, Some(now), 1.));
         assert!(replacement.admits_draw(&ctx, draw));
         assert!(!replacement.admits_draw(&ctx, Some(now)));
+    }
+
+    #[test]
+    fn m53z_night_output_rechecks_broker_after_veto_and_wake() {
+        use crate::bigpicture::color_pass::{ColorOutputObservation, OutputColorMapping};
+        let id = ColorOutputIdentity { node: 7, activation: 19 };
+        let replacement = ColorOutputIdentity { node: 8, activation: 20 };
+        let sdr = ColorOutputObservation { managed: true, hdr: Some(false),
+            direct_scanout: Some(false), mapping: OutputColorMapping::Legacy };
+        let check = |latest, wake_after, final_veto| {
+            let mut samples = [Some((id, sdr)), latest].into_iter();
+            let mut wakes = [4, wake_after].into_iter();
+            let mut vetoes = [false, final_veto].into_iter();
+            checked_safe_output(|| wakes.next().unwrap(), |wake| {
+                assert_eq!(wake, 4);
+                samples.next().unwrap()
+            }, || vetoes.next().unwrap())
+        };
+        assert_eq!(check(Some((id, sdr)), 4, false), Some((4, Some(id))));
+        for latest in [
+            None,
+            Some((replacement, sdr)),
+            Some((ColorOutputIdentity { activation: 20, ..id }, sdr)),
+            Some((id, ColorOutputObservation { hdr: None, ..sdr })),
+            Some((id, ColorOutputObservation { hdr: Some(true), ..sdr })),
+            Some((id, ColorOutputObservation { direct_scanout: Some(true), ..sdr })),
+            Some((id, ColorOutputObservation { direct_scanout: None, ..sdr })),
+            Some((id, ColorOutputObservation { managed: false, ..sdr })),
+            Some((id, ColorOutputObservation { mapping: OutputColorMapping::Auto, ..sdr })),
+            Some((id, ColorOutputObservation { mapping: OutputColorMapping::Unconfirmed, ..sdr })),
+        ] {
+            assert_eq!(check(latest, 4, false), None, "old SDR offer cannot cross the second broker sample");
+        }
+        assert_eq!(check(Some((id, sdr)), 5, false), None, "wake during the read");
+        assert_eq!(check(Some((id, sdr)), 4, true), None, "late independent protection/CTM");
+        // New output/wake must acquire its own proof. Old GPU/readback
+        // receipts cannot return just because the drawer reopened.
+        let fresh = checked_safe_output(|| 5, |_| Some((replacement, sdr)), || false).unwrap();
+        let ctx = Context::default();
+        let old = Scope { frame: 30, screen: Rect::from_min_size(egui::Pos2::ZERO,
+            egui::vec2(200., 120.)), ppp: 1., output: (4, Some(id)) };
+        let new = Scope { frame: 31, output: fresh, ..old };
+        let grade = NightPass { tint: NightTint::default(), strength: 0.6, base: [0; 4] };
+        let old_offer = old.offer(&ctx);
+        ctx.data_mut(|d| d.insert_temp(receipt_key(), Receipt { scope: old, applied: Some(grade) }));
+        assert!(!old_offer.admits_draw(&ctx, Some(new)));
+        assert!(current_night_receipt(&ctx, |_| Some(new)).unwrap().1.is_none());
+        let new_offer = new.offer(&ctx);
+        assert!(new_offer.admits_output(&ctx, Some(new), 1.));
+        assert!(!old_offer.is_offered(&ctx));
+        ctx.data_mut(|d| d.insert_temp(receipt_key(), Receipt { scope: new, applied: Some(grade) }));
+        let following = Scope { frame: 32, ..new };
+        assert_eq!(current_night_receipt(&ctx, |_| Some(following)).unwrap().1.unwrap().applied, Some(grade));
     }
 }

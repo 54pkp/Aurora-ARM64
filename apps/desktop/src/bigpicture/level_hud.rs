@@ -693,7 +693,10 @@ impl LevelHud {
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Default)]
 pub(super) struct LayerHudTimer {
-    shown: Option<(Kind, u64, bool, bool)>,
+    // Same kind/value and sampled last time are not a full presentation:
+    // a burst can switch lane and return within that tick, starting a fresh
+    // inbound animation. Reduced motion has no such moving ink.
+    shown: Option<(Kind, u64, bool, bool, Option<(u64, u32)>)>,
     next: Option<f64>,
 }
 
@@ -703,7 +706,16 @@ impl LayerHudTimer {
         -> (bool, Option<Duration>)
     {
         let shown = hud.entry.filter(|_| visible && hud.alive(now))
-            .map(|e| (e.kind, e.last.to_bits(), reduced, steam));
+            .map(|e| {
+                let motion = (!reduced).then(|| {
+                    if e.slides(steam) {
+                        (e.pop_in.0.to_bits(), e.pop_in.1.to_bits())
+                    } else {
+                        (e.fade_in_start.to_bits(), 0)
+                    }
+                });
+                (e.kind, e.last.to_bits(), reduced, steam, motion)
+            });
         let dirty = self.shown != shown || self.next.is_some_and(|deadline| now >= deadline);
         if dirty {
             self.shown = shown;
@@ -801,6 +813,190 @@ mod tests {
         assert!(h.entry.is_none());
         assert!(h.next_frame(5.0, false, false).is_none());
     }
+
+    #[test]
+    fn m53z_same_tick_alternation_rearms_new_motion_not_retired_timer() {
+        let brightness = |p| Kind::Brightness { percent: Some(p), available: true };
+        let mute = Kind::Volume { percent: Some(100), muted: true, available: true };
+        for (steam, first, other) in [
+            (true, mute, brightness(100)), (true, brightness(100), mute),
+            (false, mute, brightness(0)), (false, brightness(0), mute),
+        ] {
+            for reduced in [false, true] {
+                let mut h = LevelHud::default();
+                let mut timer = LayerHudTimer::default();
+                let status = SystemStatus { volume_percent: Some(100), volume_muted: true,
+                    brightness_percent: Some(100), can_set_volume: true,
+                    can_set_brightness: true, ..Default::default() };
+                h.show_for(&status, first, 0.0);
+                assert!(timer.poll(&h, 0.0, true, reduced, steam).0);
+                h.show_for(&status, first, 1.0); // repeat the capped current value
+                assert_eq!(h.entry.unwrap().start, 0.0);
+                let prior = timer.poll(&h, 1.0, true, reduced, steam);
+                assert!(prior.0 && prior.1.unwrap() > Duration::from_secs(1));
+                // A burst can be delivered in one sampled ROOT tick, between
+                // passive polls. The final kind, percent and last time match
+                // the prior rendered card, but its inbound motion is new.
+                h.show_for(&status, other, 1.0);
+                h.show_for(&status, first, 1.0);
+                let card = h.entry.unwrap();
+                assert_eq!((card.kind, card.start, card.last), (first, 1.0, 1.0));
+                if card.slides(steam) {
+                    assert_eq!(card.volume_hidden(1.0), 1.0);
+                } else {
+                    assert_eq!(card.fade_alpha(1.0), 0.0);
+                }
+                let tick = timer.poll(&h, 1.0, true, reduced, steam);
+                if reduced {
+                    assert!(!tick.0, "identical immediate ink needs no duplicate notification");
+                    assert_eq!(tick.1, prior.1);
+                } else {
+                    assert_eq!(tick, (true, Some(super::super::frame_pacer::NATIVE_120HZ_INTERVAL)),
+                        "identical last/value must not park a newly started entrance behind a retired deadline");
+                }
+                assert!(!timer.poll(&h, 1.0, true, reduced, steam).0);
+                h.show_for(&status, first, 1.0);
+                assert!(!timer.poll(&h, 1.0, true, reduced, steam).0, "identical repeated value does not restart motion");
+
+                // Hiding the volume/key HUD removes its card without
+                // destroying the independent newer brightness/volume timer.
+                assert_eq!(timer.poll(&h, 1.05, false, reduced, steam), (true, None));
+                h.show_for(&status, other, 1.1);
+                assert_eq!(timer.poll(&h, 1.1, true, reduced, steam).0, true);
+                assert!(h.alive(2.8)); // the superseded card's original expiry
+                assert!(timer.poll(&h, 2.8, true, reduced, steam).1.is_some());
+                let expires = 1.1 + LIFETIME;
+                assert_eq!(timer.poll(&h, expires, true, reduced, steam), (true, None));
+                assert_eq!(timer.poll(&h, expires + 0.01, true, reduced, steam), (false, None));
+            }
+        }
+    }
+
+    #[test]
+    fn m53z_alternating_scaled_hud_uses_one_slot_and_truthful_current_ink() {
+        let theme = ui::Theme::default();
+        let stable_owner = Id::unique("m53z-stable-input-owner");
+        for dpr in [1.0, 1.42, 1.50] {
+            for factor in [1.0, 1.42, 1.50] {
+                let ctx = Context::default();
+                let screen = Rect::from_min_size(pos2(13.25, 23.75), vec2(210.0, 370.0));
+                let mut hud = LevelHud::default();
+                let mut timer = LayerHudTimer::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut s = SystemStatus { volume_percent: Some(100), volume_muted: true,
+                    brightness_percent: Some(0), can_set_volume: true,
+                    can_set_brightness: true, ..Default::default() };
+                hud.observe(&s, 0.0, false);
+                for (time, bright, value, muted, hidden) in [
+                    (0.1, false, 100, true, false), (0.2, true, 0, true, false),
+                    (0.3, false, 95, false, true), (0.4, true, 100, false, false),
+                    (0.5, false, 100, false, false), (0.6, true, 100, false, false),
+                    (0.7, false, 0, true, false),
+                ] {
+                    if bright { s.brightness_percent = Some(value); }
+                    else { s.volume_percent = Some(value); s.volume_muted = muted; }
+                    let kind = if bright { Kind::brightness(&s) } else { Kind::volume(&s) };
+                    hud.show_for(&s, kind, time);
+                    hud.observe(&s, time, false);
+                    assert_eq!(hud.entry.unwrap().kind, kind);
+                    assert_eq!(hud.entry.unwrap().last, time);
+                    let want = kind.display();
+                    let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                    raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+                    let mut slot = None;
+                    let mut output = ctx.run_ui(raw, |ui| {
+                        publish_native_passive_text_factor(ui.ctx(), factor);
+                        ui.ctx().memory_mut(|m| m.request_focus(stable_owner));
+                        assert_eq!(timer.poll(&hud, time, !hidden, true, true).0, true);
+                        hud.paint_frame(ui.ctx(), &theme, time, true, hidden, true);
+                        slot = crate::shell::level_hud_exclusion(ui.ctx());
+                        assert_eq!(ui.ctx().memory(|m| m.focused()), Some(stable_owner));
+                    });
+                    textures.finish(&mut output);
+                    if hidden {
+                        assert!(slot.is_none());
+                        assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == want.1)));
+                        continue;
+                    }
+                    let slot = slot.expect("same pass occupied slot");
+                    assert!(screen.contains_rect(slot));
+                    let mut value_count = 0;
+                    let mut inks = Vec::new();
+                    let mut rail = None;
+                    let mut fill = None;
+                    for shape in output.shapes {
+                        match &shape.shape {
+                            egui::Shape::Text(text) if shape.clip_rect.intersect(slot).is_positive() => {
+                                let ink = text.visual_bounding_rect();
+                                assert!(shape.clip_rect.expand(0.5).contains_rect(ink));
+                                assert!(slot.expand(0.5).contains_rect(ink));
+                                assert!(!inks.iter().any(|old: &Rect| old.intersect(ink).is_positive()));
+                                inks.push(ink);
+                                if text.galley.text() == want.1 {
+                                    value_count += 1;
+                                    assert!(!text.galley.elided);
+                                }
+                            }
+                            egui::Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_6 => rail = Some(r.rect),
+                            egui::Shape::Rect(r) if r.fill == SpPalette::BLUE_8 => fill = Some(r.rect),
+                            _ => {}
+                        }
+                    }
+                    assert_eq!(value_count, 1);
+                    let rail = rail.expect("one current rail");
+                    assert!(!inks.iter().any(|r| r.intersect(rail).is_positive()));
+                    if let Some(pct) = want.2.filter(|pct| *pct > 0) {
+                        assert!((fill.unwrap().width() - rail.width() * f32::from(pct) / 100.0).abs() < 0.001);
+                    } else {
+                        assert!(fill.is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn m53z_same_tick_external_output_replacement_rearms_only_new_card() {
+        use super::super::system::{Output, Target};
+        let output = |serial| Output { target: Target::Wire { id: 7, serial, name: "fixture-sink".into() },
+            label: "Same display name".into() };
+        let mut h = LevelHud::default();
+        let mut timer = LayerHudTimer::default();
+        let mut s = SystemStatus { volume_percent: Some(100), volume_muted: true,
+            can_set_volume: true, brightness_percent: Some(100), can_set_brightness: true,
+            ..Default::default() };
+        s.controls.current = Some(output(10));
+        h.observe(&s, 0.0, false);
+        h.show_for(&s, Kind::volume(&s), 0.0);
+        assert!(timer.poll(&h, 0.0, true, false, true).0);
+        s.controls.pending_audio = true;
+        h.show_for(&s, Kind::volume(&s), 1.0);
+        assert!(timer.poll(&h, 1.0, true, false, true).1.unwrap() > Duration::from_secs(1));
+        assert_eq!(h.pending_volume_key, Some(LevelTarget::Volume(output(10))));
+        // Same node ID, same reported value, same time, but new serial. The
+        // preceding write is no longer a witness for the current sink.
+        s.controls.current = Some(output(11));
+        s.controls.pending_audio = false;
+        h.show_for(&s, Kind::volume(&s), 1.0);
+        h.observe(&s, 1.0, false);
+        assert_eq!(h.target, Some(LevelTarget::Volume(output(11))));
+        assert_eq!(h.entry.unwrap().start, 1.0);
+        assert!(h.pending_volume_key.is_none());
+        assert_eq!(timer.poll(&h, 1.0, true, false, true),
+            (true, Some(super::super::frame_pacer::NATIVE_120HZ_INTERVAL)));
+        h.observe(&s, 1.01, false);
+        assert_eq!(h.entry.unwrap().last, 1.0);
+        // An unavailable/switching route retires current numeric ink; a
+        // later baseline from the new route must not replay the old mute.
+        s.controls.switching = true;
+        h.observe(&s, 1.02, false);
+        assert_eq!(timer.poll(&h, 1.02, true, false, true), (true, None));
+        s.controls.switching = false;
+        h.observe(&s, 1.03, false);
+        assert_eq!(timer.poll(&h, 1.03, true, false, true), (false, None));
+    }
+
 
     #[test]
     fn layer_timer_sleeps_through_residence_and_erases_once() {

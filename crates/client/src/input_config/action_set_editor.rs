@@ -309,6 +309,175 @@ mod tests {
     }
 
     #[test]
+    fn m53w_copy_scoped_groups_manual_priority_and_adjacent_layouts() {
+        use std::cell::Cell;
+        let fixture = r#""controller_mappings" {
+            "actions" { "Walk" { "title" "Walk" } "Drive" { "title" "Drive" } }
+            "aurora_legacy_startup_set" "Drive"
+            "aurora_bindings" { "A" "pad B" }
+            "group" { "id" "7" "mode" "four_buttons" "inputs" {
+                "button_a" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button Y" } } } }
+                "button_b" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button X" } } } }
+            } }
+            "preset" { "id" "1" "name" "Drive" "group_source_bindings" { "7" "button_diamond active" "83" "dpad active" } }
+            "preset" { "id" "0" "name" "Walk" "group_source_bindings" { "7" "button_diamond active" }
+                "aurora_ordinary_bindings" { "A" "pad X" } }
+        }"#;
+        let doc = LayoutDocument::parse(fixture).unwrap();
+        let raw = RefCell::new(doc.write());
+        let other_layout = RefCell::new(doc.write());
+        let selections = Mutex::new(Selections::default());
+        let a = BindingChoice::Custom(LayoutId("12345678901234567890123456789012".into()));
+        let b = BindingChoice::Custom(LayoutId("22345678901234567890123456789012".into()));
+        {
+            let mut selected = selections.lock().unwrap();
+            selected.choices.insert(42,a.clone());
+            selected.choices.insert(43,b.clone());
+        }
+        let digest = layout_sha256(&doc);
+        let writes = Cell::new(0);
+        let read = || Ok(raw.borrow().clone());
+        let replace = |before:&str,after:&[u8]|{
+            if raw.borrow().as_str()!=before {return Err("synthetic raw CAS changed".into());}
+            *raw.borrow_mut()=std::str::from_utf8(after).unwrap().into();
+            writes.set(writes.get()+1);
+            Ok(())
+        };
+        let copy = |app, choice:&BindingChoice, rev, hash:&str, title:&str| {
+            ActionSetSummary::edit_custom_set_cas(&selections,7,app,rev,choice,hash,
+                ||true,read,replace,|d|d.copy_action_set("Walk",title))
+        };
+        let old_walk = doc.legacy_map_for_set(Some("Walk"),&[]).unwrap();
+        let old_drive = doc.legacy_map();
+        assert_eq!(old_walk.0[&Control::A],vec![Output::Pad(Control::X)]);
+        assert_eq!(old_drive.0[&Control::A],vec![Output::Pad(Control::B)]);
+        assert!(copy(43,&a,0,&digest,"New Walk").is_err());
+        assert!(copy(42,&b,0,&digest,"New Walk").is_err());
+        assert_eq!(writes.get(),0);
+        let (rev,fresh,key) = copy(42,&a,0,&digest,"New Walk").unwrap();
+        assert_eq!(rev,1);
+        let first = LayoutDocument::parse(&raw.borrow()).unwrap();
+        assert_eq!(fresh,layout_sha256(&first));
+        let preset = |d:&LayoutDocument,k:&str| d.mappings().iter()
+            .filter(|(tag,_)|*tag=="preset")
+            .find_map(|(_,v)|v.as_obj().filter(|p|p.str("name")==Some(k))).unwrap().clone();
+        assert_eq!(preset(&first,"Walk"),preset(&doc,"Walk"));
+        assert_eq!(preset(&first,"Drive"),preset(&doc,"Drive"));
+        assert_eq!(preset(&first,&key).obj("group_source_bindings").unwrap().str("84"),
+            Some("button_diamond active"));
+        assert_eq!(first.legacy_map_for_set(Some(&key),&[]),Some(old_walk.clone()));
+        assert_eq!(first.legacy_map(),old_drive);
+        let source_group = |d:&LayoutDocument,id:&str|d.mappings().iter()
+            .filter(|(tag,_)|*tag=="group")
+            .find_map(|(_,v)|v.as_obj().filter(|g|g.str("id")==Some(id))).unwrap().clone();
+        assert_eq!(source_group(&first,"7"),source_group(&doc,"7"));
+        assert_eq!(source_group(&first,"84").obj("inputs"),source_group(&doc,"7").obj("inputs"));
+        assert!(copy(42,&a,0,&digest,"New Walk Again").is_err());
+        assert!(copy(42,&a,rev,&fresh,"New Walk").is_err());
+        assert_eq!(writes.get(),1);
+        assert_eq!(*raw.borrow(),first.write());
+
+        // A new scoped manual override belongs solely to the copy. Removing
+        // it exposes this document's global manual override, not the source's.
+        let (rev,fresh,_) = ActionSetSummary::edit_custom_set_cas(&selections,7,42,rev,&a,&fresh,
+            ||true,read,replace,|d|{
+                d.set_authored_ordinary_binding(&key,None,Control::A,Some(&Output::Pad(Control::Y)))?;
+                Ok(())
+            }).unwrap();
+        let edited = LayoutDocument::parse(&raw.borrow()).unwrap();
+        assert_eq!(edited.legacy_map_for_set(Some(&key),&[]).unwrap().0[&Control::A],vec![Output::Pad(Control::Y)]);
+        assert_eq!(edited.legacy_map_for_set(Some("Walk"),&[]),Some(old_walk.clone()));
+        let (rev,fresh,_) = ActionSetSummary::edit_custom_set_cas(&selections,7,42,rev,&a,&fresh,
+            ||true,read,replace,|d|{
+                d.set_authored_ordinary_binding(&key,None,Control::A,None)?;
+                Ok(())
+            }).unwrap();
+        let final_doc = LayoutDocument::parse(&raw.borrow()).unwrap();
+        assert_eq!(rev,3);
+        assert_eq!(fresh,layout_sha256(&final_doc));
+        assert_eq!(final_doc.legacy_map_for_set(Some(&key),&[]).unwrap().0[&Control::A],vec![Output::Pad(Control::B)]);
+        assert_eq!(final_doc.legacy_map_for_set(Some("Walk"),&[]),Some(old_walk));
+        assert_eq!(final_doc.legacy_map(),old_drive);
+        assert_eq!(preset(&final_doc,"Walk"),preset(&doc,"Walk"));
+        assert_eq!(source_group(&final_doc,"7"),source_group(&doc,"7"));
+        assert_eq!(writes.get(),3);
+        assert_eq!(*other_layout.borrow(),doc.write());
+        let selected = selections.lock().unwrap();
+        assert_eq!(selected.choices.get(&43),Some(&b));
+        assert_eq!(selected.revisions.get(&43),None);
+        assert_eq!(selected.choices.get(&42),Some(&a));
+        assert_eq!(selected.revisions.get(&42),Some(&3));
+    }
+
+    #[test]
+    fn m53w_copy_nested_action_or_owned_layer_is_atomic_reject_and_cancel_preserves_raw() {
+        use std::cell::Cell;
+        let fixture = r#""controller_mappings" {
+            "group" { "id" "7" "inputs" { "button_a" {
+                "activators" { "Full_Press" { "bindings" { "binding" "xinput_button Y" } } }
+            } } }
+            "preset" { "id" "0" "name" "Walk" "group_source_bindings" { "7" "button_diamond active" } }
+            "preset" { "id" "1" "name" "Drive" }
+        }"#;
+        let doc = LayoutDocument::parse(fixture).unwrap();
+        let mut with_layer = doc.clone();
+        let layer=with_layer.add_authored_layer("Walk","Overlay").unwrap();
+        with_layer.set_authored_ordinary_binding("Walk",Some(&layer),Control::B,Some(&Output::Pad(Control::X))).unwrap();
+        let cases = [
+            with_layer.write(),
+            fixture.replace("xinput_button Y","game_action Walk Jump"),
+            fixture.replace("xinput_button Y","xinput_button Y, set Drive"),
+            fixture.replace("\"binding\" \"xinput_button Y\"","\"binding\" \"xinput_button Y\" \"binding\" \"xinput_button X\""),
+            fixture.replace("\"Full_Press\"","\"Long_Press\""),
+        ];
+        let choice = BindingChoice::Custom(LayoutId("12345678901234567890123456789012".into()));
+        for text in cases {
+            let decoded = LayoutDocument::parse(&text).unwrap();
+            let digest=layout_sha256(&decoded);
+            let raw=RefCell::new(text.clone());
+            let choices=Mutex::new(Selections::default());
+            choices.lock().unwrap().choices.insert(42,choice.clone());
+            let writes=Cell::new(0);
+            let res=ActionSetSummary::edit_custom_set_cas(&choices,7,42,0,&choice,&digest,||true,
+                ||Ok(raw.borrow().clone()),|_,_|{writes.set(writes.get()+1);Ok(())},
+                |d|d.copy_action_set("Walk","New Walk"));
+            assert!(res.is_err(),"unsupported nested/layer copy must reject, not silently truncate");
+            assert_eq!(writes.get(),0);
+            assert_eq!(*raw.borrow(),text);
+            assert_eq!(choices.lock().unwrap().revisions.get(&42),None);
+        }
+
+        let raw=RefCell::new(fixture.to_string());
+        let digest=layout_sha256(&doc);
+        let choices=Mutex::new(Selections::default());
+        choices.lock().unwrap().choices.insert(42,choice.clone());
+        let alive=Cell::new(true);
+        let reads=Cell::new(0);
+        let writes=Cell::new(0);
+        let res=ActionSetSummary::edit_custom_set_cas(&choices,7,42,0,&choice,&digest,||alive.get(),
+            ||{reads.set(reads.get()+1);Ok(raw.borrow().clone())},|_,_|{writes.set(writes.get()+1);Ok(())},
+            |d|{let copy=d.copy_action_set("Walk","New Walk")?;alive.set(false);Ok(copy)});
+        assert!(res.is_err());
+        assert_eq!(reads.get(),1);
+        assert_eq!(writes.get(),0);
+        assert_eq!(*raw.borrow(),fixture);
+        // Equivalent canonical bytes with changed raw whitespace still require
+        // compare-and-swap against the exact text read, not digest alone.
+        let changed=format!("{}\n",fixture);
+        assert_eq!(layout_sha256(&LayoutDocument::parse(&changed).unwrap()),digest);
+        let res=ActionSetSummary::edit_custom_set_cas(&choices,7,42,0,&choice,&digest,||true,
+            ||Ok(raw.borrow().clone()),|before,after|{
+                if raw.borrow().as_str()!=before {return Err("synthetic raw CAS changed".into());}
+                *raw.borrow_mut()=std::str::from_utf8(after).unwrap().into();
+                writes.set(writes.get()+1);Ok(())
+            },|d|{let key=d.copy_action_set("Walk","New Walk")?;*raw.borrow_mut()=changed.clone();Ok(key)});
+        assert_eq!(res.unwrap_err(),"synthetic raw CAS changed");
+        assert_eq!(*raw.borrow(),changed);
+        assert_eq!(writes.get(),0);
+        assert_eq!(choices.lock().unwrap().revisions.get(&42),None);
+    }
+
+    #[test]
     fn m29r_guarded_private_writers_reject_missing_scope_or_retired_lease_before_disk() {
         let choice = BindingChoice::Custom(LayoutId("12345678901234567890123456789012".into()));
         let digest = "a".repeat(64);

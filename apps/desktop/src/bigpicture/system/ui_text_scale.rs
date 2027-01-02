@@ -17,3 +17,21 @@ pub const fn clamp_ui_text_scale_pct(pct: u8) -> u8 {
         pct
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_text_scale_normalizes_all_byte_values_without_changing_valid_preferences() {
+        assert_eq!(DEFAULT_UI_TEXT_SCALE_PCT, 100);
+        assert_eq!(MIN_UI_TEXT_SCALE_PCT, 100);
+        assert_eq!(MAX_UI_TEXT_SCALE_PCT, 150);
+        for pct in u8::MIN..=u8::MAX {
+            let expected = pct.clamp(100, 150);
+            let normalized = clamp_ui_text_scale_pct(pct);
+            assert_eq!(normalized, expected, "stored text scale {pct}");
+            assert_eq!(clamp_ui_text_scale_pct(normalized), expected);
+        }
+    }
+}

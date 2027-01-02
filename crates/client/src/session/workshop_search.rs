@@ -414,4 +414,84 @@ mod tests {
         assert!(matches!(rx.try_recv().unwrap(), Event::WorkshopQueryFailed { request_id, .. }
             if request_id == r.request_id));
     }
+
+    #[tokio::test]
+    async fn m53z_subscribed_retry_after_game_return_drops_old_terminals() {
+        use crate::workshop::subscribed_search::search_with;
+        use proto::{CPublishedFileGetUserFilesResponse, PublishedFileDetails};
+        use std::{future::ready, time::Duration};
+
+        fn reply(app: u32, start: u32, ids: &[u64], title: &str) -> CPublishedFileGetUserFilesResponse {
+            CPublishedFileGetUserFilesResponse {
+                total: Some(32),
+                startindex: Some(start),
+                publishedfiledetails: ids.iter().map(|&id| PublishedFileDetails {
+                    result: Some(1), publishedfileid: Some(id), consumer_appid: Some(app),
+                    file_type: Some(0), visibility: Some(0), title: Some(title.into()),
+                    ..Default::default()
+                }).collect(),
+                ..Default::default()
+            }
+        }
+
+        async fn scan(
+            turn: &SubscribedRead, r: SubscribedSearchRequest<'_>, first: u64, tail: [u64; 2],
+        ) -> Result<SubscribedSearchPage, SubscribedSearchError> {
+            let ids = (first..first + 30).collect::<Vec<_>>();
+            let mut dispatched = Vec::new();
+            let result = turn.run(search_with(r, || turn.is_current(), |wire| {
+                assert_eq!(wire.appid, Some(r.app_id));
+                let page = wire.page();
+                dispatched.push(page);
+                ready(Ok(match page {
+                    1 => reply(r.app_id, 0, &ids, r.search),
+                    2 => reply(r.app_id, 30, &tail, r.search),
+                    _ => panic!("a complete two-page snapshot must not poll again"),
+                }))
+            }, Duration::from_secs(2))).await.expect("the active search must settle");
+            assert_eq!(dispatched, [1, 2]);
+            result
+        }
+
+        let reads = SubscribedReads::default();
+        let (out, rx) = sink();
+        let login = LoginEvents::new(&out);
+        let r = SubscribedSearchRequest { page: 2, search: "bridge", ..request() };
+        let original = reads.begin(r.request_id).unwrap();
+        // The original game completed a scan but did not publish before the switch.
+        let late_a = scan(&original, r, 1, [31, 32]).await;
+        let b = SubscribedSearchRequest {
+            request_id: r.request_id + 1, app_id: r.app_id + 1, page: 1, search: "tower", ..r
+        };
+        let other = reads.begin(b.request_id).unwrap();
+        let late_b = scan(&other, b, 101, [131, 132]).await;
+
+        // Revisit A with the same keyword/page as the first visit. Reusing
+        // scope values must not revive that original request.
+        let a = SubscribedSearchRequest { request_id: b.request_id + 1, ..r };
+        let failed = reads.begin(a.request_id).unwrap();
+        let incomplete = scan(&failed, a, 201, [230, 232]).await;
+        assert_eq!(incomplete.as_ref().unwrap_err(), &SubscribedSearchError::Incomplete);
+        failed.finish(|| publish(a.request_id, incomplete, || true, &login.chat));
+        assert!(matches!(rx.try_recv().unwrap(), Event::WorkshopQueryFailed { request_id, error }
+            if request_id == a.request_id && error == SubscribedSearchError::Incomplete.to_string()));
+
+        let retry = SubscribedSearchRequest { request_id: a.request_id + 1, ..a };
+        let current = reads.begin(retry.request_id).unwrap();
+        assert!(reads.begin(retry.request_id).is_none(), "duplicate dispatch is not a new attempt");
+        original.finish(|| publish(r.request_id, late_a, || true, &login.chat));
+        other.finish(|| publish(b.request_id, late_b, || true, &login.chat));
+        failed.finish(|| publish(a.request_id, Err(SubscribedSearchError::Timeout), || true, &login.chat));
+        assert!(rx.try_recv().is_err(), "retired results must not enqueue during retry");
+
+        let result = scan(&current, retry, 201, [231, 232]).await;
+        current.finish(|| publish(retry.request_id, result, || true, &login.chat));
+        let Event::WorkshopResults { request_id, total, items } = rx.try_recv().unwrap() else {
+            panic!("the new attempt must settle with the requested slice");
+        };
+        assert_eq!((request_id, total), (retry.request_id, 32));
+        assert_eq!(items.iter().map(|item| item.id).collect::<Vec<_>>(), [231, 232]);
+        assert!(items.iter().all(|item| item.title == "bridge"), "distinct IDs may share a title");
+        assert!(rx.try_recv().is_err());
+    }
 }

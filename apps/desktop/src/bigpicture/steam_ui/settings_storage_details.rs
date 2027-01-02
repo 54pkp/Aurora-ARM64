@@ -3634,6 +3634,131 @@ mod tests {
     }
 
     #[test]
+    fn m53z_storage_duplicate_copy_receipt_reversal_and_offline_remount() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(2);
+        let t2 = t1 + Duration::from_millis(2);
+        let a = root_focus_volume("/fixture/a/Steam", 30, t0);
+        let b = root_focus_volume("/fixture/b/Steam", 40, t0);
+        let a_copy = root_focus_copy(&a, 42, "steamapps/common/42");
+        let b_copy = root_focus_copy(&b, 42, "steamapps/common/42");
+        let fresh_b = VolumeKey { receipt: t1, ..b.clone() };
+        let b_new = root_focus_copy(&fresh_b, 42, "steamapps/common/42");
+        let replacement = root_focus_volume("/fixture/b/Steam", 41, t2);
+        let replacement_copy = root_focus_copy(&replacement, 42, "steamapps/common/42");
+        let mut a_entry = w37_observed_entry("/fixture/a/Steam", 300, 42);
+        let mut b_entry = w37_observed_entry("/fixture/b/Steam", 700, 42);
+        for (entry, bytes, total) in [(&mut a_entry, 100, 1000), (&mut b_entry, 200, 2000)] {
+            entry.cached_copies[0].base_bytes = bytes;
+            entry.breakdown.games_bytes = bytes;
+            entry.mount_summary.total_bytes = total;
+        }
+        a_entry.cached_copies.push(CachedCopy {
+            app_id: 77, name: "Independent fixture".into(), base_bytes: 400,
+            install_dir: a.root.join("steamapps/common/77"),
+        });
+        a_entry.breakdown.games_bytes += 400;
+        let mut fresh = b_entry.clone();
+        fresh.breakdown.free_space_bytes = Some(600);
+        fresh.cached_copies[0].base_bytes = 500;
+        fresh.breakdown.games_bytes = 500;
+        let old_selection = ReadOnlyLibrarySelection::from_volume(&b);
+        let selection = ReadOnlyLibrarySelection::from_volume(&fresh_b);
+        let repl_selection = ReadOnlyLibrarySelection::from_volume(&replacement);
+        for rows in [vec![a_entry.clone(), b_entry.clone()], vec![b_entry.clone(), a_entry.clone()]] {
+            let rank = storage_top_apps::project(&rows);
+            assert_eq!((rank[0].app_id, rank[1].app_id, rank[1].copy_count, rank[1].measured_rank()), (77, 42, 2, 300));
+            let snap = VolumeSnapshot::Ready { receipt: t0, entries: &rows };
+            let exact = observed_volume(&old_selection, snap).unwrap();
+            assert_eq!(observed_capacity(exact), Some((700, Some(2000))));
+            assert!(admitted_detail_copy(&old_selection, exact, snap, &b_copy));
+            assert!(!admitted_detail_copy(&old_selection, exact, snap, &a_copy));
+            assert!(matches!(observed_volume(&selection, snap), Err(VolumeIssue::Expired)));
+        }
+        // A later capacity and inventory observation may reverse the rank;
+        // neither the old arrival nor the sibling copy is this detail.
+        let rows = [fresh.clone(), a_entry.clone()];
+        let snap = VolumeSnapshot::Ready { receipt: t1, entries: &rows };
+        let exact = observed_volume(&selection, snap).unwrap();
+        assert_eq!(observed_capacity(exact), Some((600, Some(2000))));
+        assert_eq!(storage_top_apps::detail_games(exact).0[0].bytes, 500);
+        assert_eq!(storage_top_apps::project(&rows)[0].measured_rank(), 600);
+        assert!(admitted_detail_copy(&selection, exact, snap, &b_copy));
+        assert!(admitted_detail_copy(&selection, exact, snap, &b_new));
+        assert!(!admitted_detail_copy(&old_selection, &b_entry,
+            VolumeSnapshot::Ready { receipt: t0, entries: std::slice::from_ref(&b_entry) }, &b_new));
+        assert!(matches!(observed_volume(&old_selection, snap), Err(VolumeIssue::Expired)));
+        let prior = root_focus_rows(&b, &[a.clone(), b.clone()], &[b_copy.clone()]);
+        let next = root_focus_rows(&fresh_b, &[fresh_b.clone(), a.clone()], &[b_new.clone()]);
+        assert_eq!(next.focus_after_change(Some(&prior), Some(b_copy.row_id())), Some(b_new.row_id()));
+        assert_ne!(a_copy.row_id(), b_new.row_id());
+        let mut offline = fresh.clone();
+        offline.breakdown.free_space_bytes = None;
+        let offline_rows = [offline.clone(), a_entry.clone()];
+        let rank = storage_top_apps::project(&offline_rows);
+        assert_eq!((rank[0].app_id, rank[1].app_id, rank[1].copy_count, rank[1].measured_rank()), (77, 42, 1, 100));
+        assert!(matches!(observed_volume(&selection, VolumeSnapshot::Ready {
+            receipt: t1, entries: &offline_rows,
+        }), Err(VolumeIssue::Unavailable)));
+        let only_a = root_focus_rows(&a, std::slice::from_ref(&a), &[a_copy]);
+        assert_eq!(only_a.focus_after_change(Some(&next), Some(b_new.row_id())), Some(a.tab_id()));
+        // Replug at identical root, same AppId and directory: new physical
+        // instance and readout, not the former copy or its actionable focus.
+        let mut replaced = fresh;
+        replaced.breakdown.free_space_bytes = Some(900);
+        replaced.mount_summary.total_bytes = 1200;
+        replaced.cached_copies[0].base_bytes = 80;
+        replaced.breakdown.games_bytes = 80;
+        let rows = [a_entry, replaced];
+        let snap = VolumeSnapshot::Ready { receipt: t2, entries: &rows };
+        let exact = observed_volume(&repl_selection, snap).unwrap();
+        assert_eq!(observed_capacity(exact), Some((900, Some(1200))));
+        assert_eq!(storage_top_apps::detail_games(exact).0[0].bytes, 80);
+        assert_eq!(storage_top_apps::project(&rows)[1].measured_rank(), 180);
+        assert!(!admitted_detail_copy(&repl_selection, exact, snap, &b_copy));
+        assert!(!admitted_detail_copy(&repl_selection, exact, snap, &b_new));
+        assert!(admitted_detail_copy(&repl_selection, exact, snap, &replacement_copy));
+        let current = root_focus_rows(&replacement, &[a, replacement.clone()], &[replacement_copy.clone()]);
+        assert_ne!(replacement_copy.row_id(), b_new.row_id());
+        assert_eq!(current.focus_after_change(Some(&next), Some(b_new.row_id())), Some(replacement.tab_id()));
+        assert_eq!(current.copy_return_focus(&b_new, Some(0)), Some(replacement.tab_id()));
+    }
+
+    #[test]
+    fn m53z_storage_capacity_and_copy_inventory_require_same_valid_receipt() {
+        let receipt = Instant::now();
+        let key = root_focus_volume("/fixture/portable/Steam", 61, receipt);
+        let selected = ReadOnlyLibrarySelection::from_volume(&key);
+        let copy = root_focus_copy(&key, 42, "steamapps/common/42");
+        let mut entry = w37_observed_entry("/fixture/portable/Steam", 100, 42);
+        entry.cached_copies[0].base_bytes = 50;
+        entry.breakdown.games_bytes = 50;
+        entry.mount_summary.total_bytes = 200;
+        for (total, free, complete, categories, accepted) in [
+            (200, 100, true, true, true), (0, 0, true, true, false),
+            (200, 201, true, true, false), (200, 100, false, true, false),
+            (200, 100, true, false, false), (200, 0, true, true, true),
+        ] {
+            let usage = VolumeStorageUsage {
+                capacity: Some(VolumeCapacity { total, available: free }),
+                categories: categories.then_some(local::storage_breakdown::VolumeCategoryTotals {
+                    games: 50, ..Default::default()
+                }),
+            };
+            let snap = VolumeSnapshot::Accounted { receipt, entries: std::slice::from_ref(&entry),
+                usage, app_usage_complete: complete, runtimes: &[] };
+            let exact = observed_volume(&selected, snap).unwrap();
+            assert_eq!(admitted_detail_copy(&selected, exact, snap, &copy), accepted);
+            assert_eq!(measured_volume_capacity(usage).map(|c| c.available),
+                VolumeCapacity::measured(total, free).map(|c| c.available));
+            assert!(matches!(observed_volume(&selected, VolumeSnapshot::Accounted {
+                receipt: receipt + Duration::from_millis(1), entries: std::slice::from_ref(&entry),
+                usage, app_usage_complete: complete, runtimes: &[],
+            }), Err(VolumeIssue::Expired)));
+        }
+    }
+
+    #[test]
     fn m46a_storage_tail_shrinks_without_reusing_focus_on_same_named_volume() {
         use crate::bigpicture::focus::{Dir, Scroller};
 

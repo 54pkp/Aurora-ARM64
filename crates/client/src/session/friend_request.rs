@@ -886,4 +886,112 @@ mod tests {
         assert_eq!(denied.observed(), FriendRequestStatus::Rejected);
         assert_eq!(receipt.observed(), FriendRequestStatus::Confirmed);
     }
+
+    #[test]
+    fn m53z_expired_queued_click_does_not_consume_reinvite_or_relabel_ignore() {
+        use FriendRequestDecision::{Accept, Ignore};
+        use FriendRequestStatus::{Confirmed, Queued, Rejected, Submitted};
+
+        let now = Instant::now();
+        let scope = scope(12, 0);
+        let touched = HashSet::from([8]);
+        let incoming = map(Relationship::RequestRecipient);
+        let mut book = FriendRequestBook::default();
+        let old = full(&mut book, Relationship::RequestRecipient, now);
+        let (ignore, ignored) = FriendRequestAction::new(old, Ignore, now);
+        assert!(book.admit(&ignore, scope, &incoming, now));
+        ignore.submitted(true);
+        let cleared = book.observe(scope, false, &touched, &HashMap::new(),
+            now + Duration::from_secs(1)).unwrap();
+        assert!(cleared.witness(8).is_none());
+        assert_eq!(ignored.observed(), Confirmed);
+
+        // The same friend sends a new request. This click waits locally
+        // until its own deadline, before ever reaching the send boundary.
+        let shown = now + Duration::from_secs(2);
+        let roster = book.observe(scope, false, &touched, &incoming, shown).unwrap();
+        let fresh = roster.witness(8).unwrap();
+        assert_ne!(old, fresh);
+        let (delayed, delay_result) = FriendRequestAction::new(fresh, Accept, shown);
+        assert_eq!(delay_result.observed(), Queued);
+        assert!(!book.waiting());
+        let deadline = shown + DEADLINE;
+        assert!(!book.admit(&delayed, scope, &incoming, deadline));
+        assert_eq!(delay_result.observed(), Rejected);
+        assert!(!book.waiting());
+
+        // Expiry without admission must not consume the still-current request.
+        // Only this fresh explicit click can reach the synthetic send sink.
+        let roster = book.observe(scope, false, &HashSet::from([9]), &incoming, deadline).unwrap();
+        assert_eq!(roster.witness(8), Some(fresh));
+        let (accept, accepted) = FriendRequestAction::new(fresh, Accept, deadline);
+        let mut submissions = 0;
+        for click in [&accept, &accept.clone(), &delayed] {
+            if book.admit(click, scope, &incoming, deadline) {
+                submissions += 1;
+                click.submitted(true);
+            }
+        }
+        assert_eq!(submissions, 1);
+        assert_eq!(accepted.observed(), Submitted);
+
+        ignore.submitted(false); // delayed local completion cannot rewrite the old receipt
+        assert_eq!(ignored.decision(), Ignore);
+        assert_eq!(ignored.observed(), Confirmed);
+        assert_eq!(accepted.observed(), Submitted);
+        let settled = book.observe(scope, false, &touched, &map(Relationship::Friend), deadline)
+            .unwrap();
+        assert!(settled.witness(8).is_none());
+        assert_eq!(accepted.decision(), Accept);
+        assert_eq!(accepted.observed(), Confirmed);
+        assert_eq!(delay_result.observed(), Rejected);
+        assert!(!book.waiting());
+    }
+
+    #[test]
+    fn m53z_late_previous_account_roster_leaves_current_reinvite_selectable() {
+        use crate::{Event, Link, State};
+        use FriendRequestDecision::{Accept, Ignore};
+        use FriendRequestStatus::{Confirmed, Submitted};
+
+        let now = Instant::now();
+        let touched = HashSet::from([8]);
+        let incoming = map(Relationship::RequestRecipient);
+        let mut former_book = FriendRequestBook::default();
+        let prior_scope = scope(12, 0);
+        let old = full(&mut former_book, Relationship::RequestRecipient, now);
+        let (ignore, ignored) = FriendRequestAction::new(old, Ignore, now);
+        assert!(former_book.admit(&ignore, prior_scope, &incoming, now));
+        ignore.submitted(true);
+        former_book.observe(prior_scope, false, &touched, &HashMap::new(), now);
+        assert_eq!(ignored.observed(), Confirmed);
+        let previous = former_book.observe(prior_scope, false, &touched, &incoming, now).unwrap();
+
+        // The same peer appears in a new account's first roster. The previous
+        // account's later observation number is not a measure of freshness.
+        let current_scope = FriendRequestScope::live(9, 13, 1, true);
+        let mut book = FriendRequestBook::default();
+        let current = book.observe(current_scope, true, &touched, &incoming, now).unwrap();
+        assert!(previous.revision > current.revision);
+        let fresh = current.witness(8).unwrap();
+        let mut state = State::default();
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&Event::LoggedIn { steam_id: 9, account: "new-fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: 9, epoch: 13 });
+        state.apply(&Event::Friends(vec![(8, Relationship::RequestRecipient)]));
+        state.apply(&Event::FriendRequestRoster(current));
+        assert_eq!(state.friend_request_witness(8), Some(fresh));
+        state.apply(&Event::FriendRequestRoster(previous));
+        assert_eq!(state.friend_request_witness(8), Some(fresh));
+
+        let (accept, accepted) = FriendRequestAction::new(state.friend_request_witness(8).unwrap(), Accept, now);
+        assert!(book.admit(&accept, current_scope, &incoming, now));
+        accept.submitted(true);
+        assert!(!book.admit(&accept.clone(), current_scope, &incoming, now));
+        assert_eq!(accepted.observed(), Submitted);
+        assert_eq!(ignored.observed(), Confirmed);
+        book.observe(current_scope, false, &touched, &map(Relationship::Friend), now);
+        assert_eq!(accepted.observed(), Confirmed);
+    }
+
 }

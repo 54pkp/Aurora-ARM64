@@ -1380,6 +1380,102 @@ mod tests{
     }
 
     #[test]
+    fn m53z_coverless_mixed_filter_repack_retires_the_old_touch_and_menu_proof() {
+        use client::collections::member_identity::{Member, ShortcutSource};
+        use egui::{Event, Rect, TouchDeviceId, TouchId, TouchPhase, pos2, vec2};
+
+        let steam = Member::Steam(42);
+        let ordinary = Member::Shortcut { owner: 7, app_id: 42, source: ShortcutSource::UserImport,
+            entity: "1".repeat(64) };
+        let lepton = Member::Shortcut { owner: 7, app_id: 42, source: ShortcutSource::Plugin,
+            entity: "2".repeat(64) };
+        let row = |key: &Member, source, rank| Candidate {
+            key: key.clone(), source, rank, focus: Id::unique(("m53z-mixed", key)),
+            sort_name: "同名 Same title".into(),
+            return_route: matches!(source, Source::Shortcut(_)).then(|| Id::unique(("m53z-detail", key))),
+        };
+        let steam = row(&steam, Source::Steam(0), Rank::Recent(9));
+        let ordinary = row(&ordinary, Source::Shortcut(0), Rank::Recent(3));
+        let lepton_before = row(&lepton, Source::Shortcut(1), Rank::Unknown);
+        let lepton_after = row(&lepton, Source::Shortcut(0), Rank::Recent(1));
+
+        let before = Plan::build(vec![lepton_before.clone(), steam.clone(), ordinary.clone()]);
+        let after = Plan::build(vec![lepton_after.clone(), steam.clone()]);
+        let body = Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 390.0));
+        let rect = |plan: &Plan<Member>, focus| {
+            let i = plan.index(focus).unwrap();
+            let packed = Packed::new(plan.rows.len(), plan.ranked, 2, 160.0, 30.0);
+            assert!(packed.registration(12.0, body, Some(i), None).iter().any(|range| range.contains(&i)));
+            Rect::from_min_size(pos2(8.0 + packed.col(i) as f32 * 120.0, 12.0 + packed.top(i)),
+                vec2(100.0, 130.0))
+        };
+        let old_hit = rect(&before, ordinary.focus);
+        let new_hit = rect(&after, lepton_after.focus);
+        assert_eq!(old_hit, new_hit, "filter + rank updates reuse the exact touched pixels");
+        assert_ne!(rect(&before, lepton_before.focus), new_hit);
+        assert_eq!(lepton_before.focus, lepton_after.focus);
+        assert_eq!(lepton_before.return_route, lepton_after.return_route);
+        assert_ne!(ordinary.return_route, lepton_after.return_route);
+        assert_eq!(super::super::resolve_shortcut_cover_url(None), None);
+        assert_eq!(super::super::resolve_shortcut_cover_url(Some(" \t ")), None);
+
+        let old_target = MenuTarget::Shortcut(ordinary.return_route.unwrap());
+        let new_target = MenuTarget::Shortcut(lepton_after.return_route.unwrap());
+        let old_card = MenuCard::presented(ordinary.focus, old_target, old_hit, body, Some(old_hit)).unwrap();
+        let new_card = MenuCard::presented(lepton_after.focus, new_target, new_hit, body, Some(new_hit)).unwrap();
+        let touch = |phase, id| Event::Touch { device_id: TouchDeviceId(1), id: TouchId(id),
+            phase, pos: old_hit.center(), force: None };
+        let mut down = None;
+        let mut old_paint = None;
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        for (step, event) in [
+            touch(TouchPhase::Start, 1), touch(TouchPhase::End, 1),
+            touch(TouchPhase::Start, 2), touch(TouchPhase::End, 2),
+        ].into_iter().enumerate() {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(body), events: vec![event],
+                ..Default::default() }, |ui| {
+                let stamp = (ui.ctx().cumulative_frame_nr(), ui.ctx().cumulative_pass_nr());
+                ui.input(|i| match step {
+                    0 => {
+                        let edge = menu_touch_edges(old_card, None, &i.raw.events);
+                        assert!(!edge.1);
+                        down = Some((old_card, edge.0.expect("old tile owns touch start")));
+                        old_paint = Some(MenuPaint { stamp, card: old_card, secondary: false });
+                    }
+                    1 => {
+                        assert!(after.by_focus(ordinary.focus).is_none());
+                        let recover = |id| after.retained_focus(&before.order, before.index(id)?, id);
+                        let recovered = mixed_removed_focus(true, false, Some(ordinary.focus), Some(ordinary.focus),
+                            Id::unique("m53z-collection-back"), recover);
+                        let selected = recovered.and_then(|id| after.by_focus(id)).unwrap();
+                        assert_eq!(selected.key, lepton);
+                        assert_eq!(selected.source, Source::Shortcut(0));
+                        assert!(!menu_touch_edges(new_card, down.take(), &i.raw.events).1,
+                            "a pending contact cannot transfer to the new owner of identical pixels");
+                        let old = old_paint.unwrap();
+                        assert_eq!(old.admit(stamp, Some(ordinary.focus), Some(old_target), true), None);
+                        assert_eq!(old.admit(old.stamp, recovered, Some(new_target), true), None);
+                    }
+                    2 => {
+                        let edge = menu_touch_edges(new_card, None, &i.raw.events);
+                        assert!(!edge.1);
+                        down = Some((new_card, edge.0.expect("fresh contact belongs to the survivor")));
+                    }
+                    _ => {
+                        assert!(menu_touch_edges(new_card, down.take(), &i.raw.events).1);
+                        let painted = MenuPaint { stamp, card: new_card, secondary: true };
+                        assert_eq!(painted.admit(stamp, Some(lepton_after.focus), Some(MenuTarget::Steam(42)), false), None);
+                        assert_eq!(painted.admit(stamp, Some(lepton_after.focus), Some(old_target), false), None);
+                        assert_eq!(painted.admit(stamp, Some(lepton_after.focus), Some(new_target), false), Some(new_target));
+                    }
+                });
+            });
+            textures.finish(&mut out);
+        }
+    }
+
+    #[test]
     fn w52_mixed_plan_sparse_pack_exact_last_row_and_unranked_heading(){
         let p=Plan::build((0..12288).map(|i|row(if i%2==0{Source::Steam(i)}else{Source::Shortcut(i)},i as u32,"Same",
             if i<8001{Rank::Recent(i as u64+1)}else{Rank::Unknown})).collect());

@@ -91,8 +91,8 @@ impl Target {
 struct Graph {
     rows: Vec<Value>,
     authority: Authority,
-    default: String,
-    pulse_default: String,
+    default: Option<String>,
+    pulse_default: Option<String>,
     configured: Option<String>,
 }
 
@@ -103,8 +103,13 @@ impl Graph {
         sample.coherent().then_some(sample)
     }
 
+    #[cfg(test)]
     fn sample(raw: &[u8], pulse: u32, pulse_default: &str) -> Option<Self> {
-        if raw.len() > 4 * 1024 * 1024 || pulse == 0 || !valid_name(pulse_default) {
+        Self::sample_with_defaults(raw, pulse, Some(pulse_default))
+    }
+
+    fn sample_with_defaults(raw: &[u8], pulse: u32, pulse_default: Option<&str>) -> Option<Self> {
+        if raw.len() > 4 * 1024 * 1024 || pulse == 0 || pulse_default.is_some_and(|name| !valid_name(name)) {
             return None;
         }
         let rows: Vec<Value> = serde_json::from_slice(raw).ok()?;
@@ -127,14 +132,14 @@ impl Graph {
             if hits.next().is_some() || v["type"] != TYPE_JSON { return None; }
             Some(Some(name_of(&v["value"])?))
         };
-        let default = get(ROUTE_KEY)??;
+        let default = get(ROUTE_KEY)?;
         let configured = get(CONFIGURED_KEY)?;
-        // A split read never confirms a route. Keep both observations so a
-        // named foreign endpoint cannot disappear into "no sample".
-        Some(Self { rows, authority, default, pulse_default: pulse_default.to_owned(), configured })
+        // An absent endpoint cannot confirm a route. Preserve the other
+        // observation: a named foreign endpoint is still a revocation.
+        Some(Self { rows, authority, default, pulse_default: pulse_default.map(str::to_owned), configured })
     }
 
-    fn coherent(&self) -> bool { self.default == self.pulse_default }
+    fn coherent(&self) -> bool { self.default.is_some() && self.default == self.pulse_default }
     // A reused or torn object number/serial is not an identity. Every
     // authority in the resolved path must have this property, not only nodes.
     fn unique_object(&self, object: u32, birth: u64) -> bool {
@@ -457,15 +462,18 @@ pub(crate) enum Readback {
     Revoked,
 }
 
-/// Classify the two independently valid default names before discarding a
-/// split read. A default witness alone never confirms playback links.
+/// Classify the independently observed default names before discarding a
+/// partial read. A default witness alone never confirms playback links.
 fn admit_default_pair(
-    wire: &str, pulse: &str, inlet: &str, previous: &str, previous_allowed: bool,
+    wire: Option<&str>, pulse: Option<&str>, inlet: &str, previous: &str, previous_allowed: bool,
 ) -> Result<(), Readback> {
     let expected = |name: &str| name == inlet || (previous_allowed && name == previous);
-    if !expected(wire) || !expected(pulse) {
+    if [wire, pulse].into_iter().flatten().any(|name| !expected(name)) {
         return Err(Readback::Revoked);
     }
+    let (Some(wire), Some(pulse)) = (wire, pulse) else {
+        return Err(Readback::Unavailable);
+    };
     if wire != pulse {
         // Before publishing On, the previous sink and our inlet can
         // legitimately be observed on opposite sides of the write.
@@ -547,7 +555,7 @@ struct Plan {
 impl Plan {
     fn new(graph: &Graph, unique_token: &str) -> Option<Self> {
         if !graph.coherent() || graph.any_mono() || !valid_name(unique_token) { return None; }
-        let target = graph.physical(&graph.default)?;
+        let target = graph.physical(graph.default.as_deref()?)?;
         let group = format!("{PREFIX}{unique_token}");
         Some(Self {
             physical_port: None, target, authority: graph.authority.clone(), configured: graph.configured.clone(),
@@ -575,8 +583,8 @@ impl Plan {
         if !self.same_policy(graph) || !self.same_target(graph) {
             return Err(Readback::Revoked);
         }
-        admit_default_pair(&graph.default, &graph.pulse_default, &self.inlet,
-            &self.target.node.name, previous_allowed)?;
+        admit_default_pair(graph.default.as_deref(), graph.pulse_default.as_deref(),
+            &self.inlet, &self.target.node.name, previous_allowed)?;
         Ok(graph)
     }
 
@@ -658,7 +666,7 @@ impl Plan {
         {
             return Readback::Revoked;
         }
-        if defaults.is_err() || graph.default != self.inlet {
+        if defaults.is_err() || graph.default.as_deref() != Some(self.inlet.as_str()) {
             // Old/old and old/inlet are allowed propagation, not evidence
             // that an already observed move to a third output can be undone.
             return match graph.playback_probe(&self.target, inlet, outlet, true) {
@@ -680,14 +688,14 @@ impl Plan {
     // A coherent readback can name a new default legitimately. Only the
     // old lease's exact node names matter; never claim the replacement.
     fn release_settled(&self, graph: Option<&Graph>) -> bool {
-        graph.is_some_and(|g| g.coherent() && g.default != self.inlet && !g.rows.iter().any(|r| {
+        graph.is_some_and(|g| g.coherent() && g.default.as_deref() != Some(self.inlet.as_str()) && !g.rows.iter().any(|r| {
             interface(r, "Node") && (props(r)["node.name"] == self.inlet
                 || props(r)["node.name"] == self.outlet)
         }))
     }
 
     fn can_restore(&self, graph: &Graph, pid: u32, published: Option<&Node>) -> bool {
-        graph.coherent() && self.same_policy(graph) && self.same_target(graph) && graph.default == self.inlet
+        graph.coherent() && self.same_policy(graph) && self.same_target(graph) && graph.default.as_deref() == Some(self.inlet.as_str())
             && graph.owned(&self.inlet,"Audio/Sink",&self.group,pid)
                 .is_some_and(|node| published.is_some_and(|p| *p == node))
     }
@@ -803,7 +811,7 @@ mod runtime {
         let raw = output("/usr/bin/pactl",&["--server".into(),peer.to_owned(),"info".into()],65536,current)?;
         let text = std::str::from_utf8(&raw).ok()?;
         let (pulse, sink, _) = super::super::super::settings_audio_server_info(text)?;
-        Graph::sample(&dump,pulse,sink?)
+        Graph::sample_with_defaults(&dump,pulse,sink)
     }
     fn set_default(name: &str, current: &impl Fn()->bool) -> bool {
         Plan::route_args(name).is_some_and(|args|
@@ -870,7 +878,7 @@ mod runtime {
                         self.inlet = Some(inlet);
                         self.outlet = Some(outlet);
                         if !current() { return false; }
-                        if graph.default != self.plan.inlet {
+                        if graph.default.as_deref() != Some(self.plan.inlet.as_str()) {
                             if !want.current(Instant::now()) || !set_default(&self.plan.inlet, current) {
                                 return false;
                             }
@@ -1515,17 +1523,17 @@ mod tests {
         for foreign in [bt, headset] {
             for (wire, pulse) in [(foreign, inlet), (inlet, foreign), (old, foreign), (foreign, old)] {
                 for initial in [true, false] {
-                    assert_eq!(admit_default_pair(wire, pulse, inlet, old, initial), Err(Readback::Revoked));
+                    assert_eq!(admit_default_pair(Some(wire), Some(pulse), inlet, old, initial), Err(Readback::Revoked));
                 }
             }
         }
         for (wire, pulse) in [(old, inlet), (inlet, old)] {
-            assert_eq!(admit_default_pair(wire, pulse, inlet, old, true), Err(Readback::Unavailable));
-            assert_eq!(admit_default_pair(wire, pulse, inlet, old, false), Err(Readback::Revoked));
+            assert_eq!(admit_default_pair(Some(wire), Some(pulse), inlet, old, true), Err(Readback::Unavailable));
+            assert_eq!(admit_default_pair(Some(wire), Some(pulse), inlet, old, false), Err(Readback::Revoked));
         }
-        assert_eq!(admit_default_pair(old, old, inlet, old, true), Ok(()));
-        assert_eq!(admit_default_pair(old, old, inlet, old, false), Err(Readback::Revoked));
-        assert_eq!(admit_default_pair(inlet, inlet, inlet, old, false), Ok(()));
+        assert_eq!(admit_default_pair(Some(old), Some(old), inlet, old, true), Ok(()));
+        assert_eq!(admit_default_pair(Some(old), Some(old), inlet, old, false), Err(Readback::Revoked));
+        assert_eq!(admit_default_pair(Some(inlet), Some(inlet), inlet, old, false), Ok(()));
     }
 
     #[test]
@@ -1684,6 +1692,128 @@ mod tests {
         assert!(!authority.within_window(at, deadline));
         assert!(authority.target(&plan, &active, 44, Some(&inlet)).is_none());
     }
+
+    #[test]
+    fn m53z_partial_default_cutover_cannot_revive_mono_rollback_or_old_track() {
+        use super::super::MixerRouteFence;
+        use super::super::super::{parse_pulse_stream_sample, PulseTrackOwner};
+        use super::super::super::route_change::lost_proven_tracks;
+
+        let previous = "alsa_output.card.stereo";
+        let bt = "bluez_output.fixture.stereo";
+        let wired = "alsa_output.dock.stereo";
+        let mut rows = graph_rows();
+        let plan = Plan::new(&graph(&rows, previous).unwrap(), "44-1").unwrap();
+        create(&mut rows, &plan);
+        for (device, node, api, name) in [(20,21,"bluez5",bt), (30,31,"alsa",wired)] {
+            rows.push(json!({"id":device,"type":"PipeWire:Interface:Device","info":{"props":{
+                "object.serial":device*10,"device.api":api}}}));
+            rows.push(json!({"id":node,"type":"PipeWire:Interface:Node","info":{"props":{
+                "object.serial":node*10,"device.id":device,"node.name":name,"media.class":"Audio/Sink",
+                "api.bluez5.profile":"a2dp-sink"}}}));
+            rows.extend([port(node+1,node,"FL","in"), port(node+2,node,"FR","in")]);
+        }
+        let active = graph(&rows, &plan.inlet).unwrap();
+        let (inlet, outlet) = active.pair(&plan, 44, &plan.target).unwrap();
+        let readback = |g: Option<&Graph>| plan.readback(g, 44, Some(&inlet), Some(&outlet));
+        assert_eq!(readback(Some(&active)), Readback::Confirmed);
+
+        let pulse = |sink, sink_serial, gain: u32, muted| {
+            let mute = if muted { "yes" } else { "no" };
+            let native = gain * 65536 / 100;
+            let raw = format!("Sink Input #41\nSink: {sink}\nMute: {mute}\nChannel Map: mono\nVolume: mono: {native} / {gain}% / 0 dB\nProperties:\n\t\tapplication.name = \"Game\"\n\t\tpipewire.sec.pid = \"101\"\n\t\tobject.serial = \"410\"\n");
+            let mut parsed = parse_pulse_stream_sample(&raw);
+            parsed.streams[0].pulse_receipt.as_mut().unwrap().track_owner = Some(PulseTrackOwner {
+                daemon_cookie: 7, process_start: 1001, sink_serial,
+            });
+            parsed
+        };
+        let old = pulse(9, 90, 25, false);
+        let manual = pulse(9, 90, 75, true);
+        let assert_manual = |s: &super::super::super::AppAudioStream| {
+            assert_eq!(s.observed_pulse_volume(), Some(75));
+            assert_eq!(s.observed_pulse_mute(), Some(true));
+        };
+        assert_manual(&manual.streams[0]);
+        assert!(!lost_proven_tracks(&old.streams, &manual.streams).any(),
+            "changing gain and mute on the same track is not a cutover");
+
+        // A valid Wire snapshot loses just the effective default entry while
+        // Pulse positively reports the Bluetooth switch. A late equal-looking
+        // graph cannot give the previous activation its rollback write back.
+        let sample = |rows: &[Value], pulse_default| {
+            Graph::sample(&serde_json::to_vec(rows).unwrap(), 7, pulse_default)
+        };
+        let mut absent = rows.clone();
+        absent[2]["metadata"].as_array_mut().unwrap().remove(0);
+        let gap = sample(&absent, &plan.inlet);
+        assert_eq!(readback(gap.as_ref()), Readback::Unavailable);
+        let moved = sample(&absent, bt);
+        let mut authority = RestoreAuthority::default();
+        authority.published();
+        assert_eq!(authority.observe(readback(moved.as_ref())), Readback::Revoked);
+        assert_eq!(authority.release_target(&plan, &active, 44, Some(&inlet), Some(&outlet)), None);
+
+        // Mirror the transition with a wired endpoint positively observed by
+        // Wire and no usable Pulse default; neither side alone proves On.
+        let mut wire_led = rows.clone();
+        wire_led[2]["metadata"][0]["value"]["name"] = json!(wired);
+        let no_pulse = |rows: &[Value]| {
+            let info = "Server Name: PulseAudio (on PipeWire)\nCookie: 0000:0007\n";
+            let (cookie, sink, _) = super::super::super::settings_audio_server_info(info).unwrap();
+            Graph::sample_with_defaults(&serde_json::to_vec(rows).unwrap(), cookie, sink)
+        };
+        for same in [&rows, &absent] {
+            let partially_known = no_pulse(same);
+            assert_eq!(readback(partially_known.as_ref()), Readback::Unavailable);
+            assert!(Plan::new(partially_known.as_ref().unwrap(), "44-2").is_none());
+            assert!(!plan.release_settled(partially_known.as_ref()));
+        }
+        let mut wire_authority = RestoreAuthority::default();
+        wire_authority.published();
+        let wired_observation = no_pulse(&wire_led);
+        assert_eq!(wire_authority.observe(readback(wired_observation.as_ref())), Readback::Revoked);
+        assert_eq!(wire_authority.release_target(&plan, &active, 44, Some(&inlet), Some(&outlet)), None);
+        assert_eq!(plan.activation_readback(wired_observation.as_ref(), 44, Some(&inlet), Some(&outlet), &mut false),
+            Readback::Revoked);
+
+        let mut teardown = rows.clone();
+        teardown.retain(|r| !id(r).is_some_and(|id| (8..=16).contains(&id)));
+        let mut no_effective_default = teardown.clone();
+        no_effective_default[2]["metadata"].as_array_mut().unwrap().remove(0);
+        assert!(!plan.release_settled(no_pulse(&no_effective_default).as_ref()),
+            "removing both mono nodes does not make a missing default coherent");
+        let mut fence = MixerRouteFence::default();
+        let t = Instant::now();
+        assert!(fence.current(t));
+        fence.begin(1, t + Duration::from_millis(1));
+        assert!(!fence.current(t + Duration::from_millis(2)));
+        let bluetooth = pulse(21, 210, 75, true);
+        let wired_track = pulse(31, 310, 75, true);
+        for (from, to, output, at) in [
+            (&manual, &bluetooth, bt, t + Duration::from_millis(3)),
+            (&bluetooth, &wired_track, wired, t + Duration::from_millis(6)),
+        ] {
+            teardown[2]["metadata"][0]["value"]["name"] = json!(output);
+            let restored = sample(&teardown, output).unwrap();
+            assert!(plan.release_settled(Some(&restored)));
+            assert_eq!(lost_proven_tracks(&from.streams, &to.streams).lost_ids, BTreeSet::from([41]));
+            assert!(!from.streams[0].pulse_receipt.unwrap().same_track(to.streams[0].pulse_receipt.unwrap()));
+            assert_manual(&to.streams[0]);
+            fence.settle(1, at);
+            assert!(!fence.current(at - Duration::from_millis(1)));
+            assert_eq!(fence.settled_cutover(at), Some(at));
+            fence.begin(1, at + Duration::from_millis(1));
+        }
+        // An old Pulse track timestamp is never current merely because the
+        // later route and stream fields are again equal.
+        assert!(!fence.current(t));
+        let ready = t + Duration::from_millis(9);
+        fence.settle(1, ready);
+        assert!(!fence.current(t));
+        assert!(fence.current(ready));
+    }
+
 
     #[test]
     fn w52_mono_per_app_manual_levels_follow_actual_sink_after_release() {

@@ -776,6 +776,128 @@ mod tests {
 
 
     #[test]
+    fn w53z_failed_preparation_and_late_begin_do_not_reuse_replaced_selection() {
+        use std::cell::{Cell, RefCell};
+        use std::future::{Future, poll_fn, ready};
+        use std::task::{Context, Poll, Waker};
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Stage {
+            Begin(ChatRecipient, String),
+            Put(String),
+            Commit(ChatRecipient, String, bool),
+        }
+        let friend = ChatRecipient::Friend(17);
+        let group = ChatRecipient::Group { group_id: 4, chat_id: 9 };
+        for (old, new) in [(friend, group), (group, friend)] {
+            for revoke in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let path = temp.path().join("synthetic-selection.gif");
+                let old_bytes = tiny_gif();
+                std::fs::write(&path, &old_bytes).unwrap();
+                let old_image = read_image(ChatAttachment::Image(path.clone()), None, 0).unwrap();
+                assert_eq!(old_image.bytes, old_bytes);
+                let old_id = old_image.file_id.clone();
+                let old_name = old_image.name.clone();
+                let dropped = RefCell::new(Vec::new());
+                let calls = RefCell::new(Vec::new());
+                let settle = Cell::new(false);
+                let mut cx = Context::from_waker(Waker::noop());
+                // Model only the allocated local payload, not a network request.
+                let old_payload = (old_image, StageResource(1, &dropped));
+                let mut first = Box::pin(deliver_attachment_once(
+                    old,
+                    async {
+                        calls.borrow_mut().push(Stage::Begin(old, old_id.clone()));
+                        let payload = old_payload;
+                        poll_fn(|_| {
+                            if settle.get() { Poll::Ready(()) } else { Poll::Pending }
+                        }).await;
+                        drop(payload);
+                        Err::<(ChatImage, StageResource<'_>), _>("old begin refused".to_owned())
+                    },
+                    |(image, resource)| {
+                        calls.borrow_mut().push(Stage::Put(image.file_id.clone()));
+                        ready(((image, resource), Ok(())))
+                    },
+                    |to, (image, resource), success| {
+                        calls.borrow_mut().push(Stage::Commit(to, image.file_id, success));
+                        drop(resource);
+                        ready(CommitOutcome::Accepted)
+                    },
+                ));
+                assert!(first.as_mut().poll(&mut cx).is_pending());
+                assert!(first.as_mut().poll(&mut cx).is_pending());
+                assert!(dropped.borrow().is_empty());
+                assert_eq!(*calls.borrow(), [Stage::Begin(old, old_id.clone())]);
+
+                // The exact same filename now fails preparation; it cannot
+                // borrow the old prepared payload merely because the path matches.
+                std::fs::write(&path, b"synthetic invalid image").unwrap();
+                assert!(read_image(ChatAttachment::Image(path.clone()), None, 0).is_err());
+                assert_eq!(*calls.borrow(), [Stage::Begin(old, old_id.clone())]);
+
+                // A later independently selected in-memory image has new bytes
+                // and a new upload identity, despite the identical filename.
+                let mut fresh_bytes = Vec::new();
+                image::codecs::gif::GifEncoder::new(&mut fresh_bytes)
+                    .encode(&[255, 0, 0, 255, 0, 255, 0, 255], 2, 1, image::ExtendedColorType::Rgba8)
+                    .unwrap();
+                std::fs::write(&path, &fresh_bytes).unwrap();
+                let fresh = read_image(ChatAttachment::Image(path), None, 0).unwrap();
+                assert_eq!(fresh.bytes, fresh_bytes);
+                assert_eq!((fresh.width, fresh.height), (2, 1));
+                assert_ne!(fresh.bytes, old_bytes);
+                assert_ne!(fresh.file_id, old_id, "each prepared selection needs an independent identity");
+                assert_ne!(fresh.name, old_name);
+                let fresh_id = fresh.file_id.clone();
+
+                // A revoked pending begin releases its local payload before
+                // the fresh attempt. A delayed failure is instead allowed to
+                // settle after the new independent attempt has completed.
+                let mut first = Some(first);
+                if revoke {
+                    drop(first.take());
+                    assert_eq!(*dropped.borrow(), [1]);
+                }
+                let mut next = Box::pin(deliver_attachment_once(
+                    new,
+                    async {
+                        calls.borrow_mut().push(Stage::Begin(new, fresh_id.clone()));
+                        Ok((fresh, StageResource(2, &dropped)))
+                    },
+                    |(image, resource)| {
+                        calls.borrow_mut().push(Stage::Put(image.file_id.clone()));
+                        assert_eq!(image.bytes, fresh_bytes);
+                        ready(((image, resource), Ok(())))
+                    },
+                    |to, (image, resource), success| {
+                        calls.borrow_mut().push(Stage::Commit(to, image.file_id, success));
+                        drop(resource);
+                        ready(CommitOutcome::Accepted)
+                    },
+                ));
+                assert_eq!(next.as_mut().poll(&mut cx), Poll::Ready(AttachmentDelivery::Accepted));
+                assert_eq!(*dropped.borrow(), if revoke { vec![1, 2] } else { vec![2] });
+                drop(next);
+                settle.set(true);
+                if let Some(mut first) = first {
+                    assert_eq!(first.as_mut().poll(&mut cx), Poll::Ready(
+                        AttachmentDelivery::NotSubmitted("old begin refused".into())
+                    ));
+                    assert_eq!(*dropped.borrow(), [2, 1]);
+                }
+                assert_eq!(*calls.borrow(), [
+                    Stage::Begin(old, old_id.clone()),
+                    Stage::Begin(new, fresh_id.clone()),
+                    Stage::Put(fresh_id.clone()),
+                    Stage::Commit(new, fresh_id, true),
+                ]);
+            }
+        }
+    }
+
+    #[test]
     fn verify_commit_response_accepts_only_true_or_one() {
         for ok in [
             serde_json::json!({"success": true}),

@@ -930,4 +930,53 @@ mod tests {
         assert!(!panel.sync_wake_epoch(3));
         assert!(panel.requested);
     }
+
+    #[test]
+    fn m53z_alternating_drawers_wake_and_output_never_reuse_global_color_receipt() {
+        use crate::odin_sway::feedback::{DrmOutputFlip, DsiAppliedMode};
+        use crate::bigpicture::color_pass::{DisplayColorEngine, ColorPassPlan,
+            evaluate_color_pipeline_for_scanout};
+        let engine = DisplayColorEngine::default();
+        let prefs = engine.settings;
+        let grade = engine.to_pass_params(true, 0.7).with_confirmed_night_target(3400);
+        let plan = evaluate_color_pipeline_for_scanout(&grade, false, false, false);
+        assert!(matches!(plan, ColorPassPlan::Tier2ViewportOverlay { .. }));
+        let mut panels = [Panel::default(), Panel::default()];
+        // The actual QAM edit witness uses observed_generation/revision,
+        // distinct from the output node/activation of a flip in labels.
+        let owners = [egui::Id::unique(("Guide", 7)), egui::Id::unique(("QAM", 7))];
+        let edit_old = EditOutput::Sdr { wake: 17, identity: (51, 4) };
+        let edit_new = EditOutput::Sdr { wake: 18, identity: (52, 5) };
+        let flip = DrmOutputFlip { output_node: 3, activation: 40, commit_seq: 1,
+            present_ns: 1, asynchronous: false };
+        let old = LiveDisplayFeedback { managed: true, hdr: Some(false), direct_scanout: Some(false),
+            output_flip: Some(flip), ..Default::default() };
+        let hdr = LiveDisplayFeedback { output_flip: Some(DrmOutputFlip { output_node: 4,
+            activation: 41, ..flip }), hdr: Some(false), dsi_applied: Some(DsiAppliedMode::Auto), ..old };
+        for i in [0, 1, 0, 1] {
+            let scope = panels[i].prepare_view(false, 17);
+            assert!(sampled_labels(scope, |_| Some(old), || 17).2);
+            assert_eq!(panels[i].historical_preference(owners[i], Some(edit_old), Some(prefs)), None);
+            assert_eq!(panels[i].historical_preference(owners[i], Some(edit_old), None), Some(prefs));
+            panels[i].clear_check();
+        }
+        // Same raw SDR signal on the new mapped-HDR output is not the old
+        // grade. A retired wake's completed receipt cannot seed either UI.
+        let mut late = [Some(old), Some(hdr)].into_iter();
+        let scope = panels[0].prepare_view(false, 17);
+        assert_eq!(sampled_labels(scope, |_| late.next().unwrap(), || 18),
+            (18, current_color_labels(None), false));
+        assert!(!current_readback(Some(edit_old), || Some(edit_new)));
+        for (i, p) in panels.iter_mut().enumerate() {
+            let scope = p.prepare_view(false, 18);
+            assert_eq!(p.historical_preference(owners[i], Some(edit_new), None), None);
+            assert_eq!(sampled_labels(scope, |_| Some(hdr), || 18).1, current_color_labels(Some(hdr)));
+            assert!(p.summary().is_none());
+            assert!(!current_readback(Some(edit_old), || Some(edit_new)));
+        }
+        assert_eq!(evaluate_color_pipeline_for_scanout(&grade, hdr.color_observation().hdr_protected(false, false),
+            false, false), ColorPassPlan::BypassedForHdr);
+        assert_eq!(engine.settings, prefs, "drawer/readback must not modify the global preference");
+        assert_eq!(engine.to_pass_params(true, 0.7).with_confirmed_night_target(3400), grade);
+    }
 }
