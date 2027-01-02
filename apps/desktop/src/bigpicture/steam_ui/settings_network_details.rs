@@ -4024,6 +4024,119 @@ mod tests {
     }
 
     #[test]
+    fn m52f_cn_ssid_and_long_ipv6_after_same_owner_roam_keep_current_leaf_and_back() {
+        use crate::bigpicture::system::net_diag::{
+            default_network_details::{self, Wifi}, HttpProxyState, ScopedWifiReadback,
+            WifiBroadcast, WifiConnectionDetail, WifiIpv6Readback, WifiNetworkDetails,
+            WifiReachability, EthernetRoutes,
+        };
+        use std::time::{Duration,Instant};
+        use egui::{Pos2,Shape,vec2};
+        crate::builtin::with_language(i18n::Lang::English, || {
+            let ssid="\u{6d4b}\u{8bd5}\u{65e0}\u{7ebf}\u{7f51}\u{7edc}\u{540c}\u{540d}A";
+            let device="wlan-fixture";
+            let long_ipv6="2001:db8:abcd:ffff:eeee:dddd:cccc:10";
+            let old_rates=WifiLinkRates{tx_kbps:Some(866_700),rx_kbps:None};
+            let old=ScopedWifiReadback{
+                network:WifiNetworkDetails{detail:WifiConnectionDetail{
+                    device:device.into(),ssid:"old profile".into(),ip4_address:"192.0.2.27/24".into(),
+                    gateway:"192.0.2.1".into(),dns:vec!["192.0.2.53".into()],
+                    directional_link_rates:Some(old_rates),..Default::default()
+                },proxy:HttpProxyState::Automatic},
+                ap:Some(WifiBroadcast{ssid:ssid.into(),signal:Some(93)}),
+                ipv6:WifiIpv6Readback::default(),
+                link_rate_kbps:None,reachability:WifiReachability::Full,
+            };
+            let mut new=old.clone();
+            new.network.detail.ip4_address.clear();
+            new.network.detail.gateway.clear();
+            new.network.detail.dns=(0x51..=0x57).map(|n|format!("2001:db8:abcd:ffff:eeee:dddd:cccc:{n:x}"))
+                .chain(["fe80::53".to_owned()]).collect();
+            new.network.detail.directional_link_rates=Some(WifiLinkRates{tx_kbps:None,rx_kbps:Some(120_500)});
+            new.network.proxy=HttpProxyState::NotConfigured;
+            new.ap.as_mut().unwrap().signal=Some(17);
+            new.ipv6=WifiIpv6Readback{address:Some((long_ipv6.parse().unwrap(),64)),gateway:Some("fe80::2".parse().unwrap())};
+            let wired=EthernetReadback{status:EthernetStatus::Connected,routes:Some(EthernetRoutes{
+                device:Some("eth-fixture".into()),ipv4:"198.51.100.12/24".into(),gateway4:"198.51.100.1".into(),
+                dns:vec!["198.51.100.53".into()],reachability:EthernetReachability::Full,..Default::default()
+            })};
+            let opened=Instant::now();
+            let old=(old,opened);
+            let new=(new,opened+Duration::from_millis(1));
+            for (scale,pct) in [(1.0,100),(1.0,150),(1.42,150)] {
+                let ctx=egui::Context::default();ui::install_fonts(&ctx);
+                settings_paint::publish_native_text_scale(&ctx,pct);
+                let mut textures=crate::test_textures::FrameTextures::default();
+                let mut navigation=Navigation::default();
+                assert!(navigation.enter(true,Some(4),26.0,38.0));
+                let screen=Rect::from_min_size(Pos2::ZERO,vec2(640.0,2500.0));
+                let pane=Rect::from_min_size(pos2(20.0,10.0),vec2(220.0,2450.0));
+                for (stage,link,busy,readback) in [
+                    (0,Wifi::Connected,false,Some(&old.0)),
+                    (1,Wifi::Connected,true,Some(&old.0)),
+                    (2,Wifi::Disconnected,false,Some(&old.0)),
+                    (3,Wifi::Connected,false,ScopedWifiReadback::for_visit(Some(&old),opened)),
+                    (4,Wifi::Connected,false,ScopedWifiReadback::for_visit(Some(&new),opened)),
+                ]{
+                    let (root,receipt)=default_network_details::project_bound(link,busy,readback);
+                    let dns:Vec<_>=root.dns.iter().map(|v|(*v).to_owned()).collect();
+                    let known=receipt.is_some();
+                    let status=root.ssid.map(|name|format!("{} \u{b7} {name} ({}%) \u{b7} {} \u{b7} {}: {}",
+                        t!("Connected"),receipt.unwrap().ap.as_ref().unwrap().signal.unwrap(),t!("Wi-Fi"),t!("Internet"),t!("Connected")));
+                    let snapshot=CachedNetwork{
+                        link:if root.link==Wifi::Connected{Link::Connected}else{Link::Unknown},
+                        status_label:status.as_deref(),observed_ssid:root.ssid,cache_active_ssid:root.ssid,
+                        cache_unsettled:busy,address_receipt_current:known,
+                        addresses:known.then_some(CachedAddresses{ipv4:root.ipv4.unwrap_or_default(),gateway:root.gateway.unwrap_or_default(),dns:&dns}),
+                        clock_status:None,
+                    };
+                    let v6=receipt.map(|group|CachedIpv6{device:Some(group.network.detail.device.as_str()),address:group.ipv6.address,gateway:group.ipv6.gateway}).unwrap_or_default();
+                    let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:true,..Default::default()},|ui|{
+                        let layout=prepare_network_details(ui,pane,pane.x_range(),scale,&snapshot,Some(v6),Some(&wired),
+                            None,receipt.and_then(|g|g.network.detail.directional_link_rates),
+                            Some([(Some("eth-fixture"),false),(Some(device),false)]),root.no_dns_reported);
+                        let row=|key|layout.rows.iter().find(|(r,_,_)|r.key==key).unwrap();
+                        assert_eq!(row("wired-ipv4").0.value,"198.51.100.12/24");
+                        assert_eq!(row("wired-gw4").0.value,"198.51.100.1");
+                        assert_eq!(row("wired-dns").0.value,"198.51.100.53");
+                        assert_eq!(row("gw").0.value,t!("Unknown"));
+                        assert_eq!(row("ssid").0.value,if known{ssid}else{t!("Unknown")});
+                        let old=stage==0;let fresh=stage==4;
+                        assert_eq!(row("ipv4").0.value,if old{"192.0.2.27/24"}else{"Unknown"});
+                        assert_eq!(row("ipv6").0.value,if fresh{format!("{long_ipv6}/64")}else{"Unknown".to_owned()});
+                        assert_eq!(row("gw6").0.value,if fresh{"fe80::2%wlan-fixture"}else{"Unknown"});
+                        assert_eq!(row("wifi-rate").0.value,if old{"Transmit: 866.7 Mbit/s"}else if fresh{"Receive: 120.5 Mbit/s"}else{"Unknown"});
+                        assert_eq!(row("status").0.value.contains("(93%)"),old);
+                        assert_eq!(row("status").0.value.contains("(17%)"),fresh);
+                        let painter=ui.painter().with_clip_rect(pane);
+                        for (_,measured,r) in &layout.rows {
+                            let rect=r.translate(vec2(0.0,pane.top()));
+                            assert!(measured.value.size().x <= rect.width()-2.0*measured.inset+0.5);
+                            assert!(measured.value_top+measured.value.size().y<=rect.height()+0.5);
+                            measured.paint(&painter,rect);
+                        }
+                    });
+                    textures.finish(&mut out);
+                    let painted=|needle:&str|out.shapes.iter().any(|shape|matches!(&shape.shape,Shape::Text(text) if text.galley.job.text==needle&&!text.galley.elided));
+                    assert_eq!(painted("192.0.2.53"),stage==0);
+                    assert_eq!(painted(ssid),known);
+                    assert!(painted("198.51.100.53"));
+                    if stage==4 {
+                        let dns_shape=out.shapes.iter().find_map(|shape|match &shape.shape{
+                            Shape::Text(text) if text.galley.job.text.contains("fe80::53%wlan-fixture") => Some(text),
+                            _=>None
+                        }).expect("fresh complete resolver list");
+                        assert!(dns_shape.galley.rows.len()>1 && !dns_shape.galley.elided);
+                    }
+                }
+                assert!(navigation.is_open(),"refresh is not a back action");
+                assert_eq!(navigation.back(),Some(ReturnFocus{row:entry_id(),row_index:Some(4),scroll:26.0,scroll_target:38.0}));
+                assert_eq!(navigation.back(),None);
+            }
+        });
+    }
+
+    #[test]
     fn m49u_adapter_switch_keeps_details_from_only_the_current_receipt() {
         use crate::bigpicture::system::net_diag::EthernetRoutes;
         use egui::{Pos2, Shape, vec2};

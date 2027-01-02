@@ -314,6 +314,16 @@ impl PickerInstallScope {
     }
 }
 
+fn picker_install_retired(
+    previous: Option<&PickerInstallScope>, current: Option<&PickerInstallScope>, refreshed: bool,
+) -> bool {
+    refreshed && previous.is_some_and(|old| current != Some(old))
+}
+
+fn picker_retired_install_focus(retired: bool, old_anchor: bool) -> Option<Id> {
+    (retired && old_anchor).then(|| qa_id("decky-refresh"))
+}
+
 fn is_probe_fixture(inventory: &Inventory) -> bool {
     !inventory.unavailable
         && matches!(inventory.plugins.as_slice(), [item] if item.name == "Aurora Probe"
@@ -336,7 +346,7 @@ fn retain_picker_on_failure(
 pub(super) enum Navigation {
     #[cfg(any(test, target_arch = "aarch64"))]
     Open(usize),
-    OpenPlugin(PickerPluginIdentity),
+    OpenPlugin(PickerPluginIdentity, u64),
     Manage,
     Store,
     Focus(&'static str),
@@ -729,6 +739,12 @@ impl Panel {
         self.row_cache.clear();
     }
 
+    fn picker_open_navigation(&self, identity: PickerPluginIdentity) -> Navigation {
+        // The identity remains useful for focus, but only this exact painted
+        // catalog revision may supply a deferred Open action.
+        Navigation::OpenPlugin(identity, self.snapshot_rev)
+    }
+
     fn picker_activation_blocked(&mut self, frame: u64, active_pass: bool) -> bool {
         if active_pass && std::mem::take(&mut self.picker_input_fence) {
             self.picker_blocked_frame = Some(frame);
@@ -875,6 +891,12 @@ impl Panel {
     }
 
     pub(super) fn set_lock_screen_active(&mut self, active: bool) {
+        if self.lock_screen_active != active {
+            // Revocation and restoration both retire a previously painted
+            // action, even if the plugin list itself did not change.
+            self.picker_changed();
+            self.picker_input_fence = true;
+        }
         self.lock_screen_active = active;
         if active {
             self.native_modals.suspend();
@@ -1255,13 +1277,36 @@ impl Panel {
             rows.ui.ctx().request_repaint();
         }
         let was_checking = self.pending.is_some();
+        let previous_install = was_checking.then(|| self.picker_install.clone()).flatten();
         let projection_changed = self.collect();
         let refreshed = was_checking && self.pending.is_none();
+        let retired_install = picker_install_retired(
+            previous_install.as_ref(), self.picker_install.as_ref(), refreshed,
+        );
+        let retired_return = retired_install && self.picker_return_focus.take().is_some();
+        if retired_install && let Some((identity, list)) = self.detail.as_mut() {
+            // Even identical metadata cannot retain an old host/focus across
+            // a proven replacement/loss of its installation root.
+            *identity = None;
+            list.focus = Default::default();
+            list.focus.current = Some(qa_id("decky-refresh"));
+            list.steam_manual_row = None;
+            list.scroll.target = list.scroll.pos;
+            let _ = list.scroll.cancel_drawer_gesture();
+            self.native_modals.retire();
+            return Some(Navigation::Back);
+        }
         if returning || projection_changed || refreshed {
             self.picker_input_fence = true;
             let remembered = self.picker_refresh_focus.take();
             let prior_plugin_focus = prior_plugin_focus.as_ref().or(remembered.as_ref());
-            if steam_picker && self.detail.is_none()
+            if self.detail.is_none() && let Some(target) = picker_retired_install_focus(
+                retired_install, prior_plugin_focus.is_some() || retired_return,
+            ) {
+                rows.focus.current = Some(target);
+                rows.focus.by_pointer = false;
+                rows.focus.moved = true;
+            } else if steam_picker && self.detail.is_none()
                 && let Some(id) = rows.focus.current
                 && let Some(snapshot) = &self.snapshot
                 && let Some(target) = picker_footer_target(id, &snapshot.local)
@@ -1481,8 +1526,10 @@ impl Panel {
         }
         // Keep navigation and the row registered, but never open on the
         // first painted frame that replaces the input's source list/detail.
-        let active_picker_pass = rows.active && context_ready && !rows.ui.ctx().will_discard();
-        if let Some(target) = self.take_picker_return_target(active_picker_pass && !rows.ui.is_sizing_pass()) {
+        let authoritative_picker_pass = rows.active && !rows.ui.ctx().will_discard()
+            && !rows.ui.is_sizing_pass() && !live_lock_screen && !self.lock_screen_active;
+        let active_picker_pass = authoritative_picker_pass && context_ready;
+        if let Some(target) = self.take_picker_return_target(active_picker_pass) {
             rows.focus.current = Some(target);
             rows.focus.by_pointer = false;
             // Resolve the current row geometry (including reordering) through
@@ -1491,7 +1538,7 @@ impl Panel {
         }
         let block_picker_action = self.picker_activation_blocked(
             rows.ui.ctx().cumulative_frame_nr(), active_picker_pass,
-        );
+        ) || !authoritative_picker_pass;
         if block_picker_action || self.picker_wait_release {
             self.picker_wait_release = rows.ui.input(|i| i.pointer.primary_down());
             rows.focus.retire_drawer_pointer_for_repaint();
@@ -1639,7 +1686,7 @@ impl Panel {
             PickerAction::Open(identity) => {
                 self.bound = Some(current);
                 self.bound_login_epoch = Some(login_epoch);
-                Some(Navigation::OpenPlugin(identity))
+                Some(self.picker_open_navigation(identity))
             }
         }
     }
@@ -1939,10 +1986,11 @@ impl Panel {
                 let expected = self.snapshot.as_ref().and_then(|s| s.local.plugins.get(i)).map(PickerPluginIdentity::from);
                 self.enter_plugin(expected, section);
             }
-            Navigation::OpenPlugin(identity) => {
-                if self.pending.is_none() && self.snapshot.as_ref().is_some_and(|s| {
-                    s.runtime.is_ok() && identity.resolve(&s.local).is_some_and(|p| p.status != Status::Disabled)
-                }) {
+            Navigation::OpenPlugin(identity, revision) => {
+                if revision == self.snapshot_rev && !self.lock_screen_active
+                    && self.pending.is_none() && self.snapshot.as_ref().is_some_and(|s| {
+                        s.runtime.is_ok() && identity.resolve(&s.local).is_some_and(|p| p.status != Status::Disabled)
+                    }) {
                     self.enter_plugin(Some(identity), section);
                 }
             }
@@ -7573,7 +7621,7 @@ mod tests {
         assert!(matches!(panel.plugin_counts(), super::super::perf_status::DeckyPluginsStatus::InstalledLocal { installed: 4 }));
         assert_eq!(panel.picker_return_target(&key), plugin_id(&z));
         let mut section = SectionState::default();
-        panel.navigate(Navigation::OpenPlugin(key), &mut section);
+        panel.navigate(panel.picker_open_navigation(key), &mut section);
         assert!(panel.detail.is_none());
         panel.navigate(Navigation::Manage, &mut section);
         assert!(!panel.management.is_open());
@@ -7582,7 +7630,7 @@ mod tests {
             runtime: Ok(()),
         };
         assert!(send_picker_fixture(&mut panel, back, Some(root)));
-        panel.navigate(Navigation::OpenPlugin((&z).into()), &mut section);
+        panel.navigate(panel.picker_open_navigation((&z).into()), &mut section);
         assert!(panel.detail.is_some());
     }
 
@@ -7632,7 +7680,7 @@ mod tests {
         assert_eq!(anchor.target(Some(retained), false), qa_id("decky-refresh"));
         assert!(panel.picker_activation_blocked(22, true));
         let mut section = SectionState::default();
-        panel.navigate(Navigation::OpenPlugin((&gone).into()), &mut section);
+        panel.navigate(panel.picker_open_navigation((&gone).into()), &mut section);
         assert!(panel.detail.is_none());
     }
 
@@ -7719,7 +7767,7 @@ mod tests {
             local: Inventory { plugins: vec![first, second], ..Default::default() },
             runtime: Ok(()),
         });
-        panel.navigate(Navigation::OpenPlugin(second_key), &mut section);
+        panel.navigate(panel.picker_open_navigation(second_key), &mut section);
         panel.navigate(Navigation::Open(0), &mut section);
         assert_eq!(section.focus.current, Some(qa_id("decky-back")));
         let local = &mut panel.snapshot.as_mut().unwrap().local;
@@ -7767,7 +7815,7 @@ mod tests {
                 runtime: Ok(()),
             });
             let original = PickerPluginIdentity::from(&wanted);
-            panel.navigate(Navigation::OpenPlugin((&wanted).into()), &mut section);
+            panel.navigate(panel.picker_open_navigation((&wanted).into()), &mut section);
             assert!(panel.detail.is_some());
             // Model the current managed probe; it has withdrawn the old
             // actionable snapshot before B backs out of the detail.
@@ -7929,13 +7977,87 @@ mod tests {
 
         latest.plugins[1].version = Some("1.0.1".into());
         panel.snapshot = Some(Snapshot { local: latest, runtime: Ok(()) });
-        panel.navigate(Navigation::OpenPlugin(identity), &mut SectionState::default());
+        panel.navigate(panel.picker_open_navigation(identity), &mut SectionState::default());
         assert!(panel.detail.is_none());
         let latest = &mut panel.snapshot.as_mut().unwrap().local;
         let key = PickerPluginIdentity::from(&latest.plugins[1]);
         latest.plugins.push(latest.plugins[1].clone());
         assert!(key.resolve(latest).is_none());
         assert!(key.resolve(&Inventory::default()).is_none());
+    }
+
+
+    #[test]
+    fn w53_m52h_picker_open_callback_cannot_cross_revision_or_lock_roundtrip() {
+        let plugin = loaded_plugin("Synthetic package");
+        let mut panel = Panel::default();
+        let mut section = SectionState::default();
+        let snapshot = || Snapshot {
+            local: Inventory { plugins: vec![plugin.clone()], ..Default::default() },
+            runtime: Ok(()),
+        };
+        panel.snapshot = Some(snapshot());
+        let stale = panel.picker_open_navigation((&plugin).into());
+        // The worker and Back both retire the old projection even when the
+        // current manifest is byte-for-byte the same.
+        panel.picker_changed();
+        panel.snapshot = Some(snapshot());
+        panel.navigate(stale, &mut section);
+        assert!(panel.detail.is_none());
+        let stale = panel.picker_open_navigation((&plugin).into());
+        panel.set_lock_screen_active(true);
+        let locked = panel.picker_open_navigation((&plugin).into());
+        panel.navigate(locked, &mut section);
+        assert!(panel.detail.is_none());
+        panel.set_lock_screen_active(false);
+        panel.navigate(stale, &mut section);
+        assert!(panel.detail.is_none());
+        let before_back = panel.picker_open_navigation((&plugin).into());
+        panel.navigate(panel.picker_open_navigation((&plugin).into()), &mut section);
+        assert!(panel.detail.is_some());
+        assert!(panel.back(&mut section));
+        panel.navigate(before_back, &mut section);
+        assert!(panel.detail.is_none());
+        assert_eq!(section.focus.current, Some(plugin_id(&plugin)));
+        panel.navigate(panel.picker_open_navigation((&plugin).into()), &mut section);
+        assert!(panel.detail.is_some());
+    }
+
+
+    #[test]
+    fn w53_m52h_replaced_picker_root_never_restores_old_manifest_focus() {
+        let a = scoped_picker_root(11, 22);
+        let b = scoped_picker_root(11, 23);
+        let c = scoped_picker_root(12, 22);
+        for observed in [None, Some(&b), Some(&c)] {
+            assert!(picker_install_retired(Some(&a), observed, true));
+            assert_eq!(picker_retired_install_focus(true, true), Some(qa_id("decky-refresh")));
+            assert_eq!(picker_retired_install_focus(true, false), None);
+            assert!(!picker_install_retired(Some(&a), observed, false));
+        }
+        assert!(!picker_install_retired(Some(&a), Some(&a), true));
+        assert!(!picker_install_retired(None, Some(&a), true));
+        assert_eq!(picker_retired_install_focus(false, true), None);
+    }
+
+    #[tokio::test]
+    async fn w53_m52h_identical_manifest_after_refresh_requires_fresh_open_receipt() {
+        let plugin = loaded_plugin("Synthetic package");
+        let mut panel = Panel::default();
+        let mut section = SectionState::default();
+        panel.sync_picker_principal(scoped_picker_principal());
+        let snapshot = || Snapshot {
+            local: Inventory { plugins: vec![plugin.clone()], ..Default::default() },
+            runtime: Ok(()),
+        };
+        assert!(send_picker_fixture(&mut panel, snapshot(), Some(scoped_picker_root(11, 22))));
+        let old = panel.picker_open_navigation((&plugin).into());
+        // Identical name/api/version/root flag, but replaced proven install.
+        assert!(!send_picker_fixture(&mut panel, snapshot(), Some(scoped_picker_root(11, 23))));
+        panel.navigate(old, &mut section);
+        assert!(panel.detail.is_none());
+        panel.navigate(panel.picker_open_navigation((&plugin).into()), &mut section);
+        assert!(panel.detail.is_some());
     }
 
     #[tokio::test]
@@ -7951,7 +8073,7 @@ mod tests {
         withdraw_loaded_state(&mut panel.snapshot.as_mut().unwrap().local);
         let (tx, rx) = mpsc::channel();
         panel.pending = Some((rx, tokio::spawn(async {})));
-        panel.navigate(Navigation::OpenPlugin((&plugin).into()), &mut section);
+        panel.navigate(panel.picker_open_navigation((&plugin).into()), &mut section);
         assert!(panel.detail.is_none());
 
         assert!(tx.send((snapshot(), PanelAux::default())).is_ok());
@@ -7959,11 +8081,11 @@ mod tests {
         assert!(panel.picker_activation_blocked(4, true));
         assert!(!panel.picker_activation_blocked(5, true));
         panel.snapshot.as_mut().unwrap().local.plugins[0].status = Status::Disabled;
-        panel.navigate(Navigation::OpenPlugin((&plugin).into()), &mut section);
+        panel.navigate(panel.picker_open_navigation((&plugin).into()), &mut section);
         assert!(panel.detail.is_none());
         // Keep disconnected details available after checking finishes.
         panel.snapshot.as_mut().unwrap().local.plugins[0].status = Status::Missing;
-        panel.navigate(Navigation::OpenPlugin((&plugin).into()), &mut section);
+        panel.navigate(panel.picker_open_navigation((&plugin).into()), &mut section);
         assert!(panel.detail.is_some());
         panel.snapshot.as_mut().unwrap().local.plugins[0].version = Some("2.0".into());
         assert!(panel.back(&mut section));

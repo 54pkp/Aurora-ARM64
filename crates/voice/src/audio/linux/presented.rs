@@ -137,7 +137,14 @@ impl PresentedQueue {
             || !pcm.iter().all(|v|v.is_finite() && v.abs()<=1.0) {
             self.cut_ticket(ticket.epoch);return false;
         }
-        let Ok(mut s)=self.slot.try_lock() else {return false;};
+        let Ok(mut s)=self.slot.try_lock() else {
+            // History will abandon this failed publication. Cut its epoch
+            // before returning, so a capture between here and the outer
+            // cleanup cannot consume (or validate) the previous buffer.
+            // The CAS and best-effort wipe never block or cut a newer scope.
+            self.cut_ticket(ticket.epoch);
+            return false;
+        };
         if !self.sync(&mut s) || ticket.epoch!=s.epoch || s.origin!=Some(ticket.origin) {return false;}
         let step=if let Some((last,ended))=s.last {
             let Some(delta)=window.first_sample.checked_sub(last) else{self.cut_locked(&mut s,ticket.epoch);return false;};
@@ -449,6 +456,117 @@ mod tests {
             assert!(out.iter().all(|v| v.is_nan()));
             let slot = q.slot.lock().unwrap();
             assert!(slot.receipt.is_none() && slot.pcm.iter().all(|&v| v == 0.0));
+        }
+    }
+
+    #[test]
+    fn w53_m52h_failed_new_publication_cuts_prior_unread_buffer_before_return() {
+        check_failed_new_publication(false);
+    }
+    #[test]
+    fn w53_m52h_failed_new_publication_retires_consumed_receipt_before_return() {
+        check_failed_new_publication(true);
+    }
+    fn check_failed_new_publication(consumed: bool) {
+        {
+            let q = PresentedQueue::new();
+            let s = scope(14);
+            let base = PcmTime::now();
+            assert!(q.attach_once() && q.arm_scope(s));
+            let old = q.begin_at(base).unwrap();
+            let first = window(base, 0, Duration::ZERO);
+            let mut out = [f32::NAN; PLAYED_WINDOW];
+            assert!(q.publish_clocked(old, first, &[0.5; PLAYED_WINDOW]));
+            let r = consumed.then(|| q.try_copy(s, first.observed, &mut out).unwrap());
+            // The exact native producer returns an error on publish failure and
+            // then asks History to discard the ticket. Pause it between those
+            // two operations, as a capture callback can run in that interval.
+            let held = q.slot.lock().unwrap();
+            let next = window(base, FRAME as u64, Duration::from_millis(20));
+            assert!(!q.publish_clocked(old, next, &[-0.25; PLAYED_WINDOW]));
+            drop(held);
+            out.fill(f32::NAN);
+            if let Some(receipt) = r {
+                assert!(!q.receipt_current(s, receipt.sequence),
+                    "consumed old reference remained authoritative after failed new publish");
+            } else {
+                assert!(q.try_copy(s, next.observed, &mut out).is_none(),
+                    "old unread buffer escaped before History cleanup");
+            }
+            assert!(out.iter().all(|v| v.is_nan()));
+            assert!(q.begin_at(base).is_none());
+            // Delayed old cleanup cannot erase the already armed first fresh
+            // receipt, even when the same output/scope is reused.
+            assert!(q.arm_scope(s));
+            let fresh = q.begin_at(at(base, Duration::from_millis(40))).unwrap();
+            assert!(!old.same_scope(fresh));
+            let w = window(base, 2 * FRAME as u64, Duration::from_millis(40));
+            let pcm = [0.125; PLAYED_WINDOW];
+            assert!(q.publish_clocked(fresh, w, &pcm));
+            q.discard_ticket(old);
+            assert!(!q.publish_clocked(old, next, &[-0.25; PLAYED_WINDOW]));
+            assert!(q.try_copy(s, w.observed, &mut out).is_some());
+            assert_eq!(out, pcm);
+        }
+    }
+
+    #[test]
+    fn w53_m52h_consecutive_partial_rate_and_counter_cuts_reject_old_playback_and_recover() {
+        let q = PresentedQueue::new();
+        let base = PcmTime::now();
+        let s = scope(14);
+        assert!(q.attach_once());
+        let mut last = None;
+        let mut prior = None;
+        let mut out = [f32::NAN; PLAYED_WINDOW];
+        for i in 0..4u64 {
+            assert!(q.arm_scope(s));
+            let offset = Duration::from_millis(i * 100);
+            let t = q.begin_at(at(base, offset)).unwrap();
+            let start = (i + 1) * (4 * FRAME as u64);
+            let w = window(base, start, offset);
+            let level = (i as f32 + 1.0) / 8.0;
+            let pcm = [level; PLAYED_WINDOW];
+            assert!(q.publish_clocked(t, w, &pcm));
+            if let Some((old_t, old_w)) = prior {
+                q.discard_ticket(old_t);
+                assert!(!q.publish_clocked(old_t, old_w, &[0.75; PLAYED_WINDOW]));
+            }
+            // Earlier capture misses but must leave the first complete
+            // coherent window available to the correctly timed capture.
+            out.fill(f32::NAN);
+            assert!(q.try_copy(s, at(w.started, Duration::from_millis(1)), &mut out).is_none());
+            assert!(out.iter().all(|v| v.is_nan()));
+            let r = q.try_copy(s, w.observed, &mut out).unwrap();
+            assert_eq!(out, pcm);
+            if let Some(previous) = last {
+                assert_eq!(r.sequence, previous + 2);
+            }
+            last = Some(r.sequence);
+            let mut broken = window(base, start + FRAME as u64, offset + Duration::from_millis(20));
+            match i {
+                0 => { // Truncated period, exact 1ms rejection boundary.
+                    broken.ended = at(broken.started, WINDOW_LENGTH - Duration::from_millis(1));
+                    broken.observed = at(broken.ended, Duration::from_millis(1));
+                }
+                1 => { // Wrong sample-time conversion following a graph-rate change.
+                    broken.ended = at(broken.started, Duration::from_nanos(PLAYED_WINDOW as u64*1_000_000_000/44_100));
+                    broken.observed = at(broken.ended, Duration::from_millis(1));
+                }
+                2 => { // PCM sample counter discontinuity.
+                    broken.first_sample += 1;
+                }
+                _ => { // A coherent-looking new block still has a timestamp gap.
+                    broken = window(base, start + FRAME as u64, offset + Duration::from_millis(24));
+                }
+            }
+            assert!(!q.publish_clocked(t, broken, &[-level; PLAYED_WINDOW]));
+            assert!(!q.receipt_current(s, r.sequence));
+            assert!(q.begin_at(base).is_none());
+            out.fill(f32::NAN);
+            assert!(q.try_copy(s, broken.observed, &mut out).is_none());
+            assert!(out.iter().all(|v| v.is_nan()));
+            prior = Some((t, broken));
         }
     }
 }

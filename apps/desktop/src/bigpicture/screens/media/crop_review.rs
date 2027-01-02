@@ -1270,6 +1270,7 @@ pub(super) struct Modal {
     fence: MediaD01KeyFence,
     shown_as: Option<Id>,
     seen_review: Option<u64>,
+    review_contact: ReviewContact,
     edge_keys: EdgeKeys,
     pad_directions: PadDirections,
     direction: Option<(u64, CropDirection)>,
@@ -1373,6 +1374,7 @@ pub(super) fn begin(
     let state = Modal {
         key, instance, return_focus: origin, stage, permit,
         fence: MediaD01KeyFence::default(), shown_as: None, seen_review: None,
+        review_contact: ReviewContact::default(),
         edge_keys: EdgeKeys::default(), pad_directions: PadDirections::default(), direction: None,
     };
     restore_focus(&mut bp.focus, state.action("cancel"));
@@ -1497,8 +1499,50 @@ fn window_live(ui: &Ui) -> bool {
         && !i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))))
 }
 
+fn crop_presentation_identity(instance: u64, phase: u8, card: Rect, clip: Rect,
+    scale: f32, pixels_per_point: f32) -> Id {
+    // A DPI/scale transition can preserve every logical rectangle. The
+    // physical reviewed presentation and its held contact still changed.
+    media_d01_identity(instance, Id::new(phase), card, clip)
+        .with((scale.to_bits(), pixels_per_point.to_bits()))
+}
+
 fn fresh_preview(prior: Option<u64>, frame: u64, pass: usize, discard: bool, visible: bool) -> bool {
-    visible && pass == 0 && !discard && prior.is_some_and(|seen| seen < frame)
+    visible && pass == 0 && !discard
+        && prior.is_some_and(|seen| seen.checked_add(1) == Some(frame))
+}
+
+fn observe_review_frame(prior: &mut Option<u64>, frame: u64, pass: usize,
+    discard: bool, visible: bool) -> bool {
+    let fresh = fresh_preview(*prior, frame, pass, discard, visible);
+    if !visible || discard {
+        *prior = None;
+    } else if pass == 0 {
+        // Refresh the witness on every accepted visible frame. A skipped
+        // frame or a discarded/covered pass cannot donate confirmation.
+        *prior = Some(frame);
+    }
+    fresh
+}
+
+#[derive(Default)]
+struct ReviewContact {
+    wait_release: bool,
+    blocked_frame: Option<u64>,
+}
+
+impl ReviewContact {
+    fn permits(&mut self, frame: u64, fresh: bool, down: bool, primary_event: bool) -> bool {
+        if !fresh && (down || primary_event) {
+            self.wait_release |= down;
+            self.blocked_frame = Some(frame);
+        }
+        if self.wait_release {
+            self.blocked_frame = Some(frame);
+            if !down { self.wait_release = false; }
+        }
+        fresh && self.blocked_frame != Some(frame)
+    }
 }
 
 fn terminal_close_allowed(ready: bool, pass: usize, discard: bool, just_arrived: bool) -> bool {
@@ -1591,8 +1635,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId,
         return true;
     }
     let target = Rect::from_center_size(area.center(), vec2(745.0, 450.0) * scale);
-    let shown_as = media_d01_identity(modal.instance, Id::new(modal.stage.card_key()), target,
-        area.intersect(ui.clip_rect()));
+    let shown_as = crop_presentation_identity(modal.instance, modal.stage.card_key(), target,
+        area.intersect(ui.clip_rect()), scale, ui.ctx().pixels_per_point());
     if modal.shown_as != Some(shown_as) {
         modal.seen_review = None;
         modal.edge_keys.retire();
@@ -1801,12 +1845,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId,
     };
     let frame = ui.ctx().cumulative_frame_nr();
     let reviewed = ready && full_preview && media_d01_visible(ui, g.yes, g.clip);
-    let can_save = fresh_preview(modal.seen_review, frame, pass, discard, reviewed);
-    if reviewed && pass == 0 && !discard {
-        if modal.seen_review.is_none() { modal.seen_review = Some(frame); ui.ctx().request_repaint(); }
-    } else if !reviewed {
-        modal.seen_review = None;
-    }
+    let fresh = observe_review_frame(&mut modal.seen_review, frame, pass, discard, reviewed);
+    if reviewed && pass == 0 && !discard && !fresh { ui.ctx().request_repaint(); }
+    let can_save = pass == 0 && matches!(&modal.stage, Stage::Review { .. })
+        && ui.input(|i| {
+            let primary_event = i.raw.events.iter().any(|event| matches!(event,
+                egui::Event::PointerButton { button: egui::PointerButton::Primary, .. }));
+            modal.review_contact.permits(frame, fresh, i.pointer.primary_down(), primary_event)
+        });
     let positive_label = match &modal.stage {
         Stage::Edit { .. } => Some(t!("Preview")),
         Stage::Review { .. } => Some(t!("Save cropped copy")),
@@ -2015,6 +2061,53 @@ mod review_tests {
         assert!(!fresh_preview(Some(2), 3, 0, true, true));
         assert!(!fresh_preview(Some(2), 3, 1, false, true));
         assert!(fresh_preview(Some(2), 3, 0, false, true));
+    }
+
+
+    #[test]
+    fn w53_m52d_review_requires_adjacent_visible_committed_frame() {
+        let mut seen = None;
+        assert!(!observe_review_frame(&mut seen, 10, 0, false, true));
+        assert!(observe_review_frame(&mut seen, 11, 0, false, true));
+        assert_eq!(seen, Some(11));
+        // Layout visits may be folded away without running the modal at all.
+        assert!(!observe_review_frame(&mut seen, 13, 0, false, true));
+        assert!(observe_review_frame(&mut seen, 14, 0, false, true));
+        assert!(!observe_review_frame(&mut seen, 15, 0, true, true));
+        assert_eq!(seen, None);
+        assert!(!observe_review_frame(&mut seen, 16, 1, false, true));
+        assert!(!observe_review_frame(&mut seen, 17, 0, false, true));
+        assert!(observe_review_frame(&mut seen, 18, 0, false, true));
+        assert!(!observe_review_frame(&mut seen, 18, 1, false, true));
+        assert!(!observe_review_frame(&mut seen, 19, 0, false, false));
+        assert!(!observe_review_frame(&mut seen, 20, 0, false, true));
+        assert!(observe_review_frame(&mut seen, 21, 0, false, true));
+        assert!(!fresh_preview(Some(u64::MAX), 0, 0, false, true));
+    }
+
+    #[test]
+    fn w53_m52d_same_logical_rect_dpi_and_scale_reflow_retire_the_held_review_contact() {
+        let card = Rect::from_min_size(Pos2::ZERO, vec2(745.,450.));
+        let old = crop_presentation_identity(7, 4, card, card, 1.0, 1.0);
+        assert_ne!(old, crop_presentation_identity(7, 4, card, card, 1.0, 1.42));
+        assert_ne!(old, crop_presentation_identity(7, 4, card, card, 1.42, 1.0));
+        assert_ne!(old, crop_presentation_identity(8, 4, card, card, 1.0, 1.0));
+        let mut seen = None;
+        let mut contact = ReviewContact::default();
+        let first = observe_review_frame(&mut seen, 1, 0, false, true);
+        assert!(!contact.permits(1, first, false, false));
+        let held = observe_review_frame(&mut seen, 2, 0, false, true);
+        assert!(contact.permits(2, held, true, true));
+        // The reflow keeps the same logical card and button: first visible
+        // frame has no authority and must retire this earlier press.
+        seen = None;
+        let reflow = observe_review_frame(&mut seen, 3, 0, false, true);
+        assert!(!contact.permits(3, reflow, true, false));
+        let next = observe_review_frame(&mut seen, 4, 0, false, true);
+        assert!(!contact.permits(4, next, false, true));
+        assert!(!contact.permits(4, next, false, false)); // same-frame repaint
+        let fresh = observe_review_frame(&mut seen, 5, 0, false, true);
+        assert!(contact.permits(5, fresh, true, true));
     }
 
     #[test]

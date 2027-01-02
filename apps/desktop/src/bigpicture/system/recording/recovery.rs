@@ -1134,4 +1134,33 @@ mod tests {
             if linked { assert_eq!(fs::read(&target).unwrap(), fs::read(&stage).unwrap()); }
         }
     }
+    #[test]
+    fn m52h_same_directory_recycled_job_and_writer_cannot_retire_new_or_certify_unclosed() {
+        let previous=note();
+        let current=Note {
+            writer:Writer {started:previous.writer.started+std::time::Duration::from_secs(1),..previous.writer},
+            scope:RecordingScope {session:previous.scope.session+1,..previous.scope.clone()},
+            stamp:TrimSourceStamp {len:previous.stamp.len+1,..previous.stamp},
+            ..note()
+        };
+        let root=(11,22);
+        assert!(previous.binds(root,1,5)&&current.binds(root,1,5));
+        assert!(!current.retirement_allowed(root,1,5,previous.writer).unwrap(),
+            "late earlier writer receipt must not retire the newer journal");
+        assert!(!previous.retirement_allowed(root,1,5,current.writer).unwrap(),
+            "new writer must not retire cold evidence with recycled id");
+        assert!(current.retirement_allowed(root,1,5,current.writer).unwrap());
+        assert!(current.retirement_allowed((11,23),1,5,current.writer).is_err());
+        assert!(current.retirement_allowed(root,1,6,current.writer).is_err());
+        assert!(!Note{duration_ms:30_001,..note()}.binds(root,1,5));
+        assert!(!Note{stamp:TrimSourceStamp{len:0,..note().stamp},..note()}.binds(root,1,5));
+        // An advisory note with a syntactically valid duration cannot make
+        // absent/unsealed/replaced output available. Verified staged bytes
+        // are review evidence only; the exact index is a separate proof.
+        assert_eq!(classify(FileEvidence::Missing,FileEvidence::Missing,IndexEvidence::Missing),Candidate::Unavailable);
+        assert_eq!(classify(FileEvidence::Other,FileEvidence::Missing,IndexEvidence::Missing),Candidate::Unavailable);
+        assert_eq!(classify(FileEvidence::Exact,FileEvidence::Missing,IndexEvidence::Missing),Candidate::Review);
+        assert_eq!(classify(FileEvidence::Exact,FileEvidence::Other,IndexEvidence::Missing),Candidate::Unavailable);
+        assert_eq!(classify(FileEvidence::Exact,FileEvidence::Exact,IndexEvidence::Exact),Candidate::AlreadySaved);
+    }
 }

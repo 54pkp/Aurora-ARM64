@@ -765,6 +765,7 @@ mod tests {
                 state.source_pts = Some((1, 30_000_000_001));
                 state.accepted_source_ms.extend((0..30_000).step_by(100));
                 state.accepted_source_ms.extend([29_980, 30_000]);
+                state.source_arrivals.push_back((now,30_000));
                 state.latest_ms = 30_000;
                 state.last_end = Some(29_999);
                 state.next_seq = 15;
@@ -867,5 +868,115 @@ mod tests {
         assert_eq!(old_ring.state.lock().unwrap().readers, 0);
         assert!(old_ring.state.lock().unwrap().saved_replay_segments.is_empty());
         assert!(new_ring.state.lock().unwrap().saved_replay_segments.contains(&14));
+    }
+    #[test]
+    fn m52h_same_directory_hot_swap_early_exit_never_publishes_unsealed_successor() {
+        use super::super::{AsyncSaveStatus, ClosedReplaySegment, PublicationPermit, RecordingScope,
+            ReplayLedger, ReplayReadTicket, TrimSourceStamp, record_scoped_save_receipt};
+        use std::{path::PathBuf, sync::{Arc,Mutex,mpsc}, time::{Duration,Instant,SystemTime}};
+        let scope=RecordingScope {account:1,app_id:2,session:3,output:"same-synthetic-output".into()};
+        let root=PathBuf::from("same-synthetic-ring");
+        let old=Arc::new(ReplayLedger::new(root.clone(),"same-prefix".into()));
+        let replacement=Arc::new(ReplayLedger::new(root,"same-prefix".into()));
+        assert!(!Arc::ptr_eq(&old,&replacement));
+        let now=Instant::now();
+        let cutoff=now+Duration::from_millis(30);
+        let stamp=TrimSourceStamp {len:8,modified:SystemTime::UNIX_EPOCH,
+            #[cfg(unix)] unix:(0,0,0,0)};
+        let segment=|seq,start_ms,end_ms,path:&str,closed_at| ClosedReplaySegment {
+            seq,start_ms,end_ms,path:PathBuf::from(path),stamp,closed_at
+        };
+        {
+            let mut state=replacement.state.lock().unwrap();
+            state.origin=Some((now,SystemTime::UNIX_EPOCH));
+            state.last_frame=Some(now);
+            state.latest_ms=30_000;
+            state.source_pts=Some((1,30_000_000_001));
+            state.accepted_source_ms.extend((0..30_000).step_by(100));
+            state.accepted_source_ms.extend([29_980,30_000]);
+            state.closed.push_back(segment(13,0,28_000,"synthetic-head",now));
+            state.last_end=Some(28_000);
+            state.next_seq=14;
+        }
+        let status=Mutex::new(AsyncSaveStatus::default());
+        let admit=|id,source:&Arc<ReplayLedger>| {
+            let permit=PublicationPermit::new().for_managed_save();
+            let ticket=Arc::new(ReplayReadTicket {
+                source:Arc::downgrade(source),begin:0,end:30_000,
+                pending_audio_generation:None,deadline:OnceLock::new(),seal:Mutex::new(None)
+            });
+            ticket.deadline.set(now+Duration::from_secs(2)).unwrap();
+            let mut s=status.lock().unwrap();
+            s.check_replay_admission(&scope,&ticket,&permit).unwrap();
+            s.in_flight+=1;
+            s.scoped_pending.insert(id,scope.clone());
+            s.replay_reads.insert(id,ticket.clone());
+            s.save_permits.insert(id,permit.clone());
+            (permit,ticket)
+        };
+        let (prior,_prior_read)=admit(41,&old);
+        let control=prior.4.as_ref().unwrap();
+        control.advances_to(SaveJobPhase::WritingClip);
+        let (release,wait)=mpsc::channel::<()>();
+        control.attach_worker(std::thread::spawn(move||{let _=wait.recv();}));
+        assert!(prior.try_cancel_save_job());
+        old.stop_source();
+        status.lock().unwrap().revoke_replays_for_scope(&scope);
+        let (current,read)=admit(42,&replacement);
+        current.4.as_ref().unwrap().advances_to(SaveJobPhase::ClosingSource);
+        {
+            let state=replacement.state.lock().unwrap();
+            assert!(read.proved_segments(&state,cutoff).unwrap().is_none());
+            assert!(read.seal.lock().unwrap().is_none());
+        }
+        assert!(status.lock().unwrap().last_completed_clip.is_none());
+        release.send(()).unwrap();
+        let limit=Instant::now()+Duration::from_secs(5);
+        while !control.worker_exited(){
+            assert!(Instant::now()<limit,"synthetic retired worker did not exit");
+            std::thread::yield_now();
+        }
+        let path=PathBuf::from("same-synthetic-replay.mp4");
+        let exited=status.lock().unwrap().unreported_worker_exits();
+        assert_eq!(exited,vec![(41,scope.clone())]);
+        for (id,owner) in exited {
+            record_scoped_save_receipt(&status,id,Some(owner.app_id),None,Some(owner),
+                Err("Recording save not confirmed"),None,None);
+        }
+        let receipt=|job,result|record_scoped_save_receipt(&status,job,Some(scope.app_id),
+            Some(path.clone()),Some(scope.clone()),result,Some(30_000),None);
+        receipt(41,Ok(Some(path.clone())));
+        {
+            let s=status.lock().unwrap();
+            assert_eq!(s.completed[&41].result,Err(USER_CANCELLED));
+            assert!(s.last_completed_clip.is_none());
+            assert!(s.job_permit(&scope,42).unwrap().valid());
+            assert_eq!(s.in_flight,1);
+            assert!(!s.completed.contains_key(&42));
+        }
+        {
+            let mut state=replacement.state.lock().unwrap();
+            state.closed.push_back(segment(14,28_000,29_999,"synthetic-tail",now+Duration::from_millis(10)));
+            state.last_end=Some(29_999);state.next_seq=15;
+            let frozen=read.proved_segments(&state,cutoff).unwrap().unwrap();
+            assert_eq!(frozen.last().unwrap().end_ms,30_000);
+            assert_eq!(frozen.last().unwrap().seq,14);
+            assert!(read.seal.lock().unwrap().is_some());
+        }
+        current.4.as_ref().unwrap().advances_to(SaveJobPhase::VerifyingClip);
+        assert_eq!(current.publish(||Ok(())),Ok(())); // in-memory authorization only
+        receipt(42,Ok(Some(path.clone())));
+        receipt(41,Ok(Some(path.clone())));
+        let s=status.lock().unwrap();
+        assert_eq!(s.completed[&42].result,Ok(path.clone()));
+        assert_eq!(s.completed[&42].duration_ms,Some(30_000));
+        assert_eq!(s.last_completed_clip,Some(path));
+        assert_eq!(s.pending_delivery.iter().map(|r|r.job_id).collect::<Vec<_>>(),[41,42]);
+        assert!(s.replay_reads.is_empty()&&s.scoped_pending.is_empty()&&s.in_flight==0);
+        // The old cancellation remains a FIFO-delivery obligation even
+        // after its worker exited. It must not own the successor's permit.
+        assert!(s.delivery_ready(41)&&s.delivery_ready(42));
+        assert_eq!(s.cancel_exits.keys().copied().collect::<Vec<_>>(),[41]);
+        assert!(s.has_active_save(),"the old cancellation is still queued for delivery");
     }
 }

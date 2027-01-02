@@ -193,7 +193,16 @@ impl MotionCapture {
         // A late callback can carry an already-read report newer than the
         // snapshot obtained on entry. It updates the watermark, not the sample count.
         if self.started_at.is_some_and(|started| stamp.received_at <= started) { return; }
-        // A slow UI may coalesce independent reports, but never recounts a report.
+        // A UI frame may coalesce independent reports, but a subsequent
+        // near-rest sample must not conceal observed motion from the bias gate.
+        // Use the calibrator's fixed zero-rate envelope, not an output setting.
+        fn beyond_rest(rate: [f32; 3]) -> bool {
+            let limit = f64::from(client::pads::gyro::DEFAULT_DEADZONE_DEG_S);
+            rate.into_iter().map(|axis| f64::from(axis).powi(2)).sum::<f64>() > limit * limit
+        }
+        if self.pending.is_some_and(|(_, previous)| beyond_rest(previous)) && !beyond_rest(rate) {
+            return;
+        }
         self.pending = Some((stamp, rate));
     }
 
@@ -799,5 +808,85 @@ mod tests {
         capture.publish_scoped(Some(gyro_report(31, 103, observed)), true, new_rate, observed);
         assert_eq!(capture.take(observed), Some(new_rate));
         assert_eq!(capture.take(observed), None);
+    }
+#[test]
+    fn m52f_coalesced_motion_cannot_be_hidden_by_the_threshold_sample() {
+        use client::pads::gyro::{CalibrationSampleOutcome, CalibrationState, GyroBias,
+            GyroCalibrator, DEFAULT_CALIBRATION_SAMPLES};
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let at = |n| start + Duration::from_millis(n);
+        let prior = GyroBias { offset_deg_s: [-0.125, 0.0, 0.0], calibrated: true };
+        let rest = [0.25, 0.0, 0.0];
+        let mut capture = MotionCapture::default();
+        let mut cal = GyroCalibrator::with_prior_bias(true, prior);
+        assert!(capture.start(Some(gyro_report(8, 1, start)), start));
+        cal.start().unwrap();
+
+        for n in 1..DEFAULT_CALIBRATION_SAMPLES as u64 {
+            let t = at(n * 8);
+            capture.publish(Some(gyro_report(8, n + 1, t)), rest, t);
+            assert!(matches!(cal.push_sample(capture.take(t).unwrap()).unwrap(),
+                CalibrationSampleOutcome::Accepted { collected, .. } if collected == n as usize));
+        }
+        let n = DEFAULT_CALIBRATION_SAMPLES as u64;
+        let before_draw = at(n * 8);
+        let draw = at(n * 8 + 1);
+        // Real callbacks can publish twice before UI consumption. This report
+        // is below the spike cutoff, but makes the stationary window invalid.
+        let moving = gyro_report(8, n + 2, before_draw);
+        let still = gyro_report(8, n + 3, draw);
+        capture.publish(Some(moving), [12.0, 0.0, 0.0], before_draw);
+        capture.publish(Some(still), rest, draw);
+        assert!(matches!(cal.push_sample(capture.take(draw).unwrap()).unwrap(),
+            CalibrationSampleOutcome::RejectedSpike { .. }), "motion was lost and a false stationary bias became writable");
+        assert!(matches!(cal.state(), CalibrationState::Sampling { collected: 0, .. }));
+        assert_eq!(cal.bias(), prior);
+        capture.publish(Some(still), rest, draw);
+        assert_eq!(capture.take(draw), None, "the coalesced report must never be recounted");
+
+        // Real independent stationary reports can still finish after rejection;
+        // sample count, timeout and verified-bias ownership stay unchanged.
+        for i in 1..=n {
+            let t = draw + Duration::from_millis(i * 8);
+            capture.publish(Some(gyro_report(8, n + 3 + i, t)), rest, t);
+            let outcome = cal.push_sample(capture.take(t).unwrap()).unwrap();
+            if i == n {
+                assert_eq!(outcome, CalibrationSampleOutcome::Completed(GyroBias {
+                    offset_deg_s: rest, calibrated: true,
+                }));
+            } else {
+                assert!(matches!(outcome, CalibrationSampleOutcome::Accepted { .. }));
+                assert_eq!(cal.bias(), prior);
+            }
+        }
+    }
+
+    #[test]
+    fn m52f_coalesced_motion_does_not_cross_cancel_or_seed_the_new_scope() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |n| start + Duration::from_millis(n);
+        let mut capture = MotionCapture::default();
+        assert!(capture.start(Some(gyro_report(3, 1, at(0))), at(0)));
+        capture.publish(Some(gyro_report(3, 2, at(1))), [0.0, 0.0, 20.0], at(1));
+        capture.publish(Some(gyro_report(3, 3, at(2))), [0.0; 3], at(2));
+        capture.stop();
+        let twin = gyro_report(4, 1, at(3));
+        assert!(capture.start(Some(twin), at(3)));
+        assert_eq!(capture.take(at(3)), None);
+        let latest_rest = [0.0, 0.5, 0.0];
+        capture.publish(Some(gyro_report(4, 2, at(4))), [0.25, 0.0, 0.0], at(4));
+        capture.publish(Some(gyro_report(4, 3, at(5))), latest_rest, at(5));
+        assert_eq!(capture.take(at(5)), Some(latest_rest));
+        assert_eq!(capture.take(at(5)), None);
+
+        // At a live generation change the older unconsumed motion cannot be
+        // used, even though neither sample's freshness window has elapsed.
+        capture.publish(Some(gyro_report(4, 4, at(6))), [20.0, 0.0, 0.0], at(6));
+        capture.publish(Some(gyro_report(5, 1, at(7))), [0.0; 3], at(7));
+        assert_eq!(capture.failure_at(at(7)), Some(MotionFailure::Lost));
+        assert_eq!(capture.take(at(7)), None);
     }
 }

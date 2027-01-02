@@ -485,6 +485,80 @@ mod tests {
     }
 
     #[test]
+    fn m52f_same_device_same_broadcast_new_peer_does_not_borrow_retired_station() {
+        use super::super::{WifiBroadcast, WifiIpv6Readback, WifiRouteWitness};
+        use std::time::{Duration, Instant};
+        let device = "wlan-fixture";
+        let ssid = "\u{6d4b}\u{8bd5}\u{65e0}\u{7ebf}\u{7f51}\u{7edc}\u{540c}\u{540d}A";
+        let peer_a = "02:01:02:03:04:05";
+        let peer_b = "02:01:02:03:04:06";
+        let dump_a = format!("Station {peer_a} (on {device})\n\ttx bitrate:\t866.7 MBit/s\n");
+        let dump_b = format!("Station {peer_b} (on {device})\n\trx bitrate:\t120.5 MBit/s\n");
+        let mut first_witness = WifiRouteWitness {
+            ap: Some("/synthetic/ap/1".into()), ip4: Some("/synthetic/ip4/1".into()),
+            ip6: Some("/synthetic/ip6/1".into()), default4: true, default6: true,
+            connectivity: [Some(4), Some(4)],
+        };
+        let mut new_witness = first_witness.clone();
+        new_witness.ap = Some("/synthetic/ap/2".into());
+        assert!(!first_witness.same_routes(&new_witness), "same device/name is not AP identity");
+        assert_eq!(parse_station_rates(&dump_a, device, peer_b), None,
+            "late station receipt from the previous BSSID on the same device");
+        assert_eq!(parse_station_rates(&format!("{dump_a}{dump_b}"), device, peer_b), None);
+        let next_rates = parse_station_rates(&dump_b, device, peer_b).unwrap();
+        assert_eq!(next_rates, WifiLinkRates { tx_kbps: None, rx_kbps: Some(120_500) });
+        let first = ScopedWifiReadback {
+            network: WifiNetworkDetails {
+                detail: WifiConnectionDetail { device: device.into(), ssid: "old profile".into(),
+                    ip4_address: "192.0.2.10/24".into(), gateway: "192.0.2.1".into(),
+                    dns: vec!["192.0.2.53".into()],
+                    directional_link_rates: parse_station_rates(&dump_a, device, peer_a),
+                    ..Default::default() },
+                proxy: HttpProxyState::Automatic,
+            },
+            ap: Some(WifiBroadcast { ssid: ssid.into(), signal: Some(93) }),
+            ipv6: WifiIpv6Readback::default(), link_rate_kbps: None, reachability: WifiReachability::Full,
+        };
+        let mut next = first.clone();
+        next.network.detail.ssid = "new profile".into();
+        next.network.detail.ip4_address.clear();
+        next.network.detail.gateway.clear();
+        next.network.detail.dns = vec!["fe80::53".into(),"2001:db8:abcd:ffff:eeee:dddd:cccc:53".into()];
+        next.network.detail.directional_link_rates = Some(next_rates);
+        next.network.proxy = HttpProxyState::NotConfigured;
+        next.ipv6 = WifiIpv6Readback {address:Some(("2001:db8:abcd:ffff:eeee:dddd:cccc:10".parse().unwrap(),64)),
+            gateway:Some("fe80::2".parse().unwrap())};
+        next.ap.as_mut().unwrap().signal=Some(17);
+        let opened=Instant::now();
+        let old=(first,opened);
+        let fresh=(next,opened+Duration::from_millis(1));
+        let (prior,group)=project_bound(Wifi::Connected,false,Some(&old.0));
+        assert_eq!(group.unwrap().ap.as_ref().unwrap().signal,Some(93));
+        assert!(prior.detail_value().contains("192.0.2.53"));
+        for (link,busy,receipt) in [(Wifi::Connected,false,ScopedWifiReadback::for_visit(Some(&old),opened)),
+            (Wifi::Connected,true,Some(&old.0)),(Wifi::Disconnected,false,Some(&old.0))] {
+            let (hidden,group)=project_bound(link,busy,receipt);
+            assert!(group.is_none());
+            assert_eq!((hidden.ssid,hidden.ipv4,hidden.gateway,hidden.gateway6.as_deref()),(None,None,None,None));
+            assert!(hidden.dns.is_empty());
+            assert_eq!(hidden.reachability,WifiReachability::Unknown);
+        }
+        let (mut current,group)=project_bound(Wifi::Connected,false,
+            ScopedWifiReadback::for_visit(Some(&fresh),opened));
+        current.settle_default_interfaces([(Some("eth-fixture"),false),(Some(device),false)]);
+        let group=group.unwrap();
+        assert_eq!(current.ssid,Some(ssid));
+        assert_eq!(group.ap.as_ref().unwrap().signal,Some(17));
+        assert_eq!(group.network.detail.directional_link_rates,Some(next_rates));
+        assert_eq!(current.scoped_wifi_proxy_mode(),HttpProxyState::NotConfigured);
+        assert_eq!(current.gateway6.as_deref(),Some("fe80::2%wlan-fixture"));
+        assert!(current.detail_value().contains("fe80::53%wlan-fixture"));
+        assert!(!current.detail_value().contains("192.0.2."));
+        first_witness.ap = new_witness.ap.clone();
+        assert!(first_witness.same_routes(&new_witness));
+    }
+
+    #[test]
     fn proxy_summary_only_sees_the_scheme_and_reconnect_retires_old_routes() {
         let proxy = configured_proxy(|k| (k == "ALL_PROXY").then(|| "socks5h://demo:fixture@example.invalid/secret".to_owned()));
         assert_eq!(proxy, Some(ProxyKind::Socks));

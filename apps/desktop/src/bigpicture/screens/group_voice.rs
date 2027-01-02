@@ -1315,6 +1315,56 @@ mod tests {
     }
 
     #[test]
+    fn m52h_room_membership_and_media_retire_on_same_group_successor_and_friend() {
+        use model::{ChatRoomChannel, Relationship};
+        use model::voice::{CallTarget, VoiceCallScope, VoiceRoomTicket, Participant};
+        let (mut state, session) = w52_room_mic_status_fixture();
+        let prior = state.voice_call_scope.unwrap();
+        let old_peer = model::account_to_steam_id(9);
+        let new_peer = model::account_to_steam_id(10);
+        let old_ticket = VoiceRoomTicket { session, group: 22, room: 8, lease: 1 };
+        let new_ticket = VoiceRoomTicket { session, group: 22, room: 9, lease: 2 };
+        state.chat_groups.get_mut(&22).unwrap().rooms[0].name = "Same".into();
+        state.chat_groups.get_mut(&22).unwrap().rooms.push(ChatRoomChannel {
+            id: 9, name: "Same".into(), voice_allowed: true, members_in_voice: vec![10], ..Default::default()
+        });
+        let review = RoomMembership::read(&state, old_ticket).unwrap();
+        assert!(!review.current(&state, new_ticket));
+        state.voice_settings.readback.session = Some(session);
+        let original = current_call_media(&state, prior, |_, g, r| g == 22 && r == 8).unwrap();
+        let current = VoiceCallScope { target: new_ticket.target(), generation: prior.generation + 1, ..prior };
+        // The old A scope must not act on a newly published B raw call.
+        state.voice.call.as_mut().unwrap().target = current.target;
+        assert!(current_call_media(&state, prior, |_, _, _| true).is_none());
+        assert!(current_call_media(&state, current, |_, _, _| true).is_none());
+        state.voice_call_scope = Some(current);
+        state.voice.call.as_mut().unwrap().people = vec![
+            Participant { steam_id: old_peer, stream_revision: 3, talking: true, muted: true, ..Default::default() },
+            Participant { steam_id: new_peer, stream_revision: 4, ..Default::default() },
+        ];
+        assert!(original.party_roster(&state, current).is_empty(), "A readout cannot claim B");
+        let media = current_call_media(&state, current, |_, g, r| g == 22 && r == 9).unwrap();
+        let raw = state.voice.call.as_ref().unwrap();
+        let roster = current_room(&state, 22, 9);
+        assert_eq!(friends_voice::visible_participant_status(&state, current, raw, &raw.people[0], roster),
+            (i18n::t!("Not confirmed"), None), "late A occupant cannot report sound off in B");
+        assert_eq!(friends_voice::visible_participant_status(&state, current, raw, &raw.people[0], current_room(&state,22,8)),
+            (i18n::t!("Not confirmed"), None), "same group's retired room cannot authorize B activity");
+        state.friends.insert(new_peer, Relationship::Friend);
+        let friend = VoiceCallScope { target: CallTarget::Friend(new_peer), generation: current.generation + 1, ..current };
+        state.voice.call.as_mut().unwrap().target = friend.target;
+        state.voice_call_scope = Some(friend);
+        assert!(media.party_roster(&state, friend).is_empty(), "B readout cannot claim direct call");
+        assert!(current_call_media(&state, current, |_, _, _| true).is_none());
+        assert!(current_call_media(&state, friend, |_, _, _| true).unwrap().party_roster(&state, friend).is_empty());
+        // An old same-name room refresh does not recreate the original reviewed ticket.
+        state.chat_groups.get_mut(&22).unwrap().rooms[0].members_in_voice = vec![9, 10];
+        assert!(!review.current(&state, old_ticket));
+        let renewed = VoiceRoomTicket { lease: 5, ..old_ticket };
+        assert!(!review.current(&state, renewed));
+    }
+
+    #[test]
     fn m27u_group_friend_handoff_keeps_default_mute_and_rejects_stale_member_or_ptt() {
         use model::voice::{CallTarget, Participant, VoiceCallScope, VoicePttActivity};
         let (mut state, session) = w52_room_mic_status_fixture();

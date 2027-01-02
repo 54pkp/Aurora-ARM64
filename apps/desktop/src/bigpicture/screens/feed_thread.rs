@@ -1857,6 +1857,116 @@ mod tests {
     }
 
     #[test]
+    fn m52h_paged_long_reply_reorders_then_retires_without_reusing_review_or_draft() {
+        use egui::{RawInput, Rect, pos2, vec2};
+        let parent = FriendThreadComment {author: 7, text: "synthetic parent".into(), ..comment(10)};
+        let expanded = FriendThreadComment {author: 8,
+            text: "\u{7f16}\u{8f91}\u{5185}\u{5bb9} long expanded reply ".repeat(48), ..comment(20)};
+        let sibling = FriendThreadComment {author: 9, text: "another reply".into(), ..comment(30)};
+        let older = FriendThreadComment {author: 11, text: "older receipt".into(), ..comment(40)};
+        let original = [parent.clone(), expanded.clone(), sibling.clone()];
+        assert!(can_append(&original, std::slice::from_ref(&older)));
+        assert!(!can_append(&original, &[older.clone(), expanded.clone()]));
+        assert!(!can_append(&original, &[comment(0)]));
+        for scale in [1.0_f32, 1.42, 1.5] {
+            let ctx=Context::default();
+            ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+            ui::install_fonts(&ctx);
+            let mut textures=crate::test_textures::FrameTextures::default();
+            let scope=Id::new(("m52h-paged-long",scale.to_bits()));
+            let view=Rect::from_min_size(pos2(0.0,0.0),vec2(340.0,420.0));
+            let mut bp=BigPicture::default();
+            let mut anchor=None;
+            let mut output=ctx.run_ui(RawInput{screen_rect:Some(view),focused:true,..Default::default()},|ui|{
+                ui.set_clip_rect(view);
+                bp.focus.begin(ui,None,false);
+                status_thread::draw_home_reply_return_rows_for_test(&mut bp,ui,scope,1,&original,view,1.0,12.0,|_,_,geometry|{
+                    let focus=geometry.visible_reading_stop(20,0.0,None).expect("expanded visible");
+                    anchor=ReplyReadingAnchor::capture(&original,geometry,1.0,Some(focus));
+                    0.0
+                });
+            });
+            textures.finish(&mut output);
+            let anchor=anchor.expect("exact expanded reading anchor");
+            assert_eq!((anchor.comment,anchor.author),(20,8));
+            let narrowed=Rect::from_min_size(pos2(0.0,0.0),vec2(288.0,370.0));
+            let mut current=vec![older.clone(),sibling.clone(),expanded.clone()];
+            for case in 0..3 {
+                if case==1 {
+                    // Old parent and expanded row both disappeared; the
+                    // nearest same-ID duplicate is not a trustworthy stop.
+                    current=vec![comment(41),comment(41),comment(50)];
+                }
+                if case==2 {
+                    current=vec![FriendThreadComment{author:99,..expanded.clone()},comment(50)];
+                }
+                let mut observed=None;
+                let mut output=ctx.run_ui(RawInput{screen_rect:Some(narrowed),focused:true,..Default::default()},|ui|{
+                    ui.set_clip_rect(narrowed);
+                    bp.focus.begin(ui,None,false);
+                    status_thread::draw_home_reply_return_rows_for_test(&mut bp,ui,scope,2+case,&current,narrowed,scale,10.0,|_,_,geometry|{
+                        let mut scroll=Scroller::default();scroll.pos=2000.0;scroll.target=2000.0;
+                        let restored=anchor.restore(&current,geometry,&mut scroll,scale);
+                        let expected=if case==0 {20} else {50};
+                        let focus_current=restored.is_some_and(|(shift,id)|
+                            geometry.visible_reading_stop(expected,shift,Some(id))==Some(id));
+                        observed=Some((restored,focus_current,scroll.pos,scroll.target));
+                        restored.map_or(0.0,|(shift,_)|shift)
+                    });
+                });
+                textures.finish(&mut output);
+                let (restored,belongs,pos,target)=observed.unwrap();
+                if case==0 {
+                    assert!(restored.is_some() && belongs,"reordered surviving ID and author");
+                    assert_eq!(pos,target);
+                } else if case==1 {
+                    assert_eq!(restored.map(|(shift,_)|shift),Some(0.0));
+                    assert!(belongs,"verified passive neighbor only; duplicated nearest row is excluded");
+                    assert_eq!((pos,target),(2000.0,2000.0));
+                } else {
+                    assert!(restored.is_none() && !belongs,"reused ID with changed author is not deletion fallback");
+                    assert_eq!((pos,target),(2000.0,2000.0));
+                }
+            }
+
+            let draft="\u{672a}\u{53d1}\u{8349}\u{7a3f} local reply";
+            let cursor=ActivityCursor::capture(draft,4,Some(2),false);
+            let mut actions=Actions::default();
+            actions.availability.0=Some(true);
+            actions.draft=draft.into(); actions.cursor=Some(cursor);
+            let suspended=suspend_local_reply(&mut actions,ThreadScroll {pos:37.0,target:41.0,scale:1.0}).unwrap();
+            assert!(actions.draft.is_empty());
+            settle_read_actions(&mut actions,(Some(true),None));
+            assert!(!may_restore_suspended_reply(actions.availability.0,true,true),"older attempt still pending");
+            assert!(may_restore_suspended_reply(actions.availability.0,true,false));
+            assert_eq!(restore_suspended_reply(&mut actions,suspended).restore(scale).pos,37.0*scale);
+            assert_eq!((actions.draft.as_str(),actions.cursor),(draft,Some(cursor)));
+            assert!(!actions.busy());
+            let mut intent=Some(ActionIntent::Reply);
+            let mut suspended=None;let mut rows=original.to_vec();let mut page_cursor=None;let mut access=None;
+            let mut stage=Stage::Ready;let mut revision=7;
+            let cancelled=cancel_action_state(&mut actions,&mut intent,&mut suspended,&mut rows,&mut page_cursor,
+                &mut access,&mut stage,&mut revision,scope,true);
+            assert_eq!(cancelled,scope.with(("thread-action-card","reply")));
+            assert!(intent.is_none()&&!actions.busy());
+            assert_eq!((actions.draft.as_str(),actions.cursor),(draft,Some(cursor)));
+            let revised=format!("{draft} fresh");
+            assert!(!cursor.current(&revised));
+            actions.draft=revised.clone();
+            actions.cursor=Some(ActivityCursor::capture(&revised,2,None,false));
+            assert!(ActionIntent::Reply.matches(&FriendThreadIntent::Reply(revised.clone()),&actions.draft));
+            assert!(!ActionIntent::Reply.matches(&FriendThreadIntent::Reply(draft.into()),&actions.draft));
+            settle_read_actions(&mut actions,(None,None));
+            assert!(actions.draft.is_empty()&&actions.cursor.is_none()&&!actions.busy());
+            settle_read_actions(&mut actions,(Some(true),None));
+            assert!(actions.draft.is_empty(),"renewed permission must not resurrect revoked draft");
+            assert!(!ActionIntent::Reply.matches(&FriendThreadIntent::Reply(revised),&actions.draft));
+            actions.draft="new legal local draft".into();
+            assert!(ActionIntent::Reply.matches(&FriendThreadIntent::Reply(actions.draft.clone()),&actions.draft));
+        }
+    }
+
+    #[test]
     fn w53_thread_review_cancel_and_back_preserve_unsent_draft_only_before_send() {
         let event = Id::new("w53-home-review-cancel");
         let origin = Origin {

@@ -3239,6 +3239,133 @@ mod tests {
         assert!(available.allows(&state, reconnect, target, now), "new server row has its own identity");
     }
 
+
+    #[test]
+    fn m52d_cross_surface_old_response_cannot_retire_same_group_new_inviter() {
+        let (mut state, login, _) = group_ticket_fixture();
+        let target = ChatTarget::Group(3, 4);
+        let room = state.group_messages.get_or_default((3, 4));
+        room.truncate(1);
+        room[0].group_invite = None;
+        room[0].invite = Some(GameInvite { app_id: 42, connect: "+connect_lobby 5".into() });
+        let first = room[0].clone();
+        let mut next = first.clone();
+        next.from = 8;
+        next.ordinal += 1;
+        for sender in [2, 8] {
+            state.personas.insert(sender, model::Persona {
+                steam_id: sender, name: "Same display name".into(),
+                state: PersonaState::Online, game_app_id: Some(42),
+                lobby: Some(5), ..Default::default()
+            });
+        }
+        let ctx = egui::Context::default();
+        let mut guard = InviteGuard::default();
+        let account = Id::unique(("bp-chat-invite-owner", login.owner));
+        let scope = Id::unique((login.owner, target));
+        guard.bind_session(account, scope, invite_login_scope(login.owner, login.login, login.epoch));
+        let project = |state: &client::State, login, guard: &InviteGuard| {
+            with_group_game_invites(&ctx, |availability|
+                qam_group_invite_at(state, login, target, first.time, guard, availability))
+        };
+        let original = project(&state, login, &guard).unwrap();
+        let old = invite_id(&state, target).unwrap();
+        assert!(guard.allow(true, Some(old)));
+        let bounds = Rect::from_min_size(pos2(20.0, 20.0), vec2(150.0, 80.0));
+        let new_login = GroupInviteLogin { login: login.login + 1, epoch: login.epoch + 1, ..login };
+        let mut textures = FrameTextures::default();
+        let mut commits = 0;
+        for step in 0..6 {
+            if step == 2 {
+                // Withdraw the first invite and observe its tombstone on the other surface.
+                state.apply(&client::Event::GroupMessageDeleted {
+                    group_id: 3, chat_id: 4,
+                    messages: vec![(first.time as u32, first.ordinal)],
+                });
+                assert!(project(&state, login, &guard).is_none());
+                state.link = client::Link::Offline;
+                assert!(project(&state, login, &guard).is_none());
+                assert!(!guard.allow(false, None));
+                state.link = client::Link::Online;
+                state.launch_epoch = new_login.epoch;
+                guard.bind_session(account, scope,
+                    invite_login_scope(new_login.owner, new_login.login, new_login.epoch));
+                state.group_messages.get_or_default((3, 4)).push(next.clone());
+                let replacement = project(&state, new_login, &guard).unwrap();
+                assert_ne!(replacement.identity, original.identity);
+                let fresh = invite_id(&state, target).unwrap();
+                assert_ne!(old, fresh);
+                // Two stale responses: previous login and previous event in the current login.
+                // Neither may retire the room's new invitation.
+                with_group_game_invites(&ctx, |availability| {
+                    availability.respond(login, target, old);
+                    availability.respond(new_login, target, old);
+                });
+                assert_eq!(project(&state, new_login, &guard), Some(replacement));
+                assert!(guard.allow(true, Some(fresh)));
+            }
+            let active = if step < 2 { login } else { new_login };
+            let id = invite_id(&state, target).unwrap();
+            let phase = match step { 1 | 4 => Some(egui::TouchPhase::Start),
+                2 | 5 => Some(egui::TouchPhase::End), _ => None };
+            let events = phase.into_iter().map(|phase| egui::Event::Touch {
+                device_id: egui::TouchDeviceId(7), id: egui::TouchId(11),
+                phase, pos: bounds.center(), force: None,
+            }).collect();
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                let stable = guard.presented_with_neutral(id, ui.ctx().cumulative_frame_nr(), phase.is_none());
+                let released = if stable { guard.tap.release(ui, &[(id, bounds)]) } else { None };
+                if released == Some(id) {
+                    commits += 1;
+                    guard.record(id, InviteDecision::Declined);
+                }
+            });
+            textures.finish(&mut out);
+            assert_eq!(commits, if step == 5 { 1 } else { 0 });
+            if step == 5 {
+                with_group_game_invites(&ctx, |a| a.respond(active, target, id));
+                assert!(project(&state, active, &guard).is_none());
+                assert!(!guard.allow(true, Some(id)));
+            } else {
+                assert!(project(&state, active, &guard).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn m52d_old_return_bookmark_cannot_close_replacement_same_group_review() {
+        let (mut state, login, _) = group_ticket_fixture();
+        let target = ChatTarget::Group(3, 4);
+        let reference = model::GroupInviteRef::Direct { group_id: 5, chat_id: 6 };
+        let rows = state.group_messages.get_or_default((3, 4));
+        rows[0].group_invite = Some(reference.clone());
+        rows[1].group_invite = Some(reference.clone());
+        rows[1].from = 8;
+        let a = GroupInviteTicket::new(Some(login), target, 2, 9, 1, 0, "", Some(&reference)).unwrap();
+        let b = GroupInviteTicket::new(Some(login), target, 8, 9, 2, 1, "", Some(&reference)).unwrap();
+        let scope = Id::unique(("fixture-reader", target));
+        let through = Id::unique("fixture-reviewed-group");
+        let ctx = egui::Context::default();
+        let bookmark = |t: &GroupInviteTicket| ReaderReturn {
+            scope, through: Some(through), via: t.widget_id(4), focus: t.widget_id(1),
+            group_ticket: Some(t.clone()), follow: false, position: 41.25, target_position: 43.5,
+        };
+        assert!(a.live(&state, Some(login)) && b.live(&state, Some(login)));
+        state.group_messages.get_or_default((3,4))[0].deleted = true;
+        assert!(!a.live(&state, Some(login)) && b.live(&state, Some(login)));
+        ctx.data_mut(|d| d.insert_temp(return_key(false), bookmark(&a)));
+        assert!(take_reader(&ctx, false, through, None).is_none());
+        // B from the replacement's focused action must not apply A's saved return.
+        assert!(take_reader(&ctx, false, scope, Some(b.widget_id(4))).is_none());
+        assert!(take_reader(&ctx, false, scope, Some(a.widget_id(4))).is_none());
+        // The genuinely new review's own return applies exactly once.
+        ctx.data_mut(|d| d.insert_temp(return_key(false), bookmark(&b)));
+        let returned = take_reader(&ctx, false, scope, Some(b.widget_id(4))).unwrap();
+        assert_eq!(returned.group_ticket.as_ref(), Some(&b));
+        assert_eq!((returned.position, returned.target_position), (41.25, 43.5));
+        assert!(take_reader(&ctx, false, scope, Some(b.widget_id(4))).is_none());
+    }
+
     #[test]
     fn m25l_qam_invite_identity_follows_the_received_event_not_friend_presence() {
         let (mut state, login, _) = group_ticket_fixture();

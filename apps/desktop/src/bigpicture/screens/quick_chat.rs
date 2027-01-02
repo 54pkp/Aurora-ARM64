@@ -355,6 +355,23 @@ fn tray_slot_focus(
         .or_else(|| painted.iter().find(|(_, _, fit)| *fit).map(|(id, _, _)| *id))
 }
 
+// The physical composer routes native IME before this tray paints. A late
+// terminal may still be present in raw input after the tray took ownership
+// (and cleared its saved preedit flag). Never treat that same batch, or an
+// auto-repeating confirm, as a new phrase edit. Windows' generic keyboard
+// mapping can also supply a Press::A for repeat; native pad/touch remains
+// available on a fresh, unambiguous batch.
+fn tray_input_quarantined(ui: &Ui) -> bool {
+    ui.input(|input| input.raw.events.iter().any(|event| matches!(event,
+        egui::Event::Ime(_) | egui::Event::Key {
+            key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: true, ..
+        })))
+}
+
+fn tray_pick_ready(stable: bool, browsing: bool, quarantined: bool) -> bool {
+    stable && !browsing && !quarantined
+}
+
 fn picked_slot(current: Option<Id>, id: Id, activated: bool, stable: bool) -> bool {
     stable && activated && current == Some(id)
 }
@@ -448,10 +465,17 @@ pub(super) fn draw(
     let preview_rect = Rect::from_min_max(header.min,
         pos2(header.right() - undo_width, header.bottom()));
     let pixels_per_point = ctx.pixels_per_point();
+    let quarantined = tray_input_quarantined(ui);
+    if first && quarantined {
+        // Do not carry a pointer down from this or an earlier batch across
+        // an IME/repeat frame. The picker still paints the exact live draft.
+        let _ = bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+    }
     let mut old_preview = ctx.data(|d| d.get_temp::<PhrasePreview>(preview_key));
     let mut browsing = false;
     if let Some(old) = &mut old_preview {
-        if stable && old.precedes(owner, scope, frame, preview_rect, s, pixels_per_point) {
+        if stable && !quarantined && old.precedes(owner, scope, frame, preview_rect, s, pixels_per_point) {
             browsing = old.browse(ui, preview_key, f.lb, f.rb);
         } else {
             old.tap = VisibleTap::default();
@@ -463,7 +487,7 @@ pub(super) fn draw(
         let _ = bp.focus.take_press();
         bp.focus.retire_drawer_pointer_for_repaint();
     }
-    let picks_live = stable && !browsing;
+    let picks_live = tray_pick_ready(stable, browsing, quarantined);
     let mut tap = if picks_live { prior.map_or_else(VisibleTap::default, |previous| previous.tap) }
         else { VisibleTap::default() };
     // Moving a finger retires its tap; Quick Chat has no swipe paging.
@@ -566,6 +590,92 @@ mod tests {
     use crate::test_textures::FrameTextures;
     use super::*;
     use egui::Pos2;
+
+    #[test]
+    fn m52d_quick_chat_ime_terminal_and_auto_repeat_cannot_be_new_phrase_edits() {
+        use egui::{Event, ImeEvent, Key, Modifiers, RawInput};
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let target = ChatTarget::Friend(41);
+        let slot = slot_id(target, 0);
+        let key = |key, pressed, repeat| Event::Key { key, physical_key: None, pressed,
+            repeat, modifiers: Modifiers::NONE };
+        let enter = || key(Key::Enter, true, false);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 180.0));
+        // The Windows generic keyboard consumer uses consume_key. The raw
+        // Ime/Key provenance remains available even after it consumes Press A.
+        let mut outcomes = Vec::new();
+        for (events, admitted) in [
+            (vec![Event::Ime(ImeEvent::Preedit { text: "旧组合".into(), active_range_chars: None }), enter()], false),
+            (vec![key(Key::Enter, false, false)], false),
+            (vec![Event::Ime(ImeEvent::Commit("旧组合".into())), enter()], false),
+            (vec![key(Key::Enter, false, false)], false),
+            (vec![Event::Ime(ImeEvent::Disabled), enter()], false),
+            (vec![key(Key::Enter, true, true)], false),
+            (vec![key(Key::Space, true, false)], true),
+            (vec![key(Key::Space, true, true)], false),
+            (vec![key(Key::Enter, false, false), key(Key::Space, false, false)], false),
+            (vec![enter()], true),
+            (vec![key(Key::Space, true, false)], true),
+        ] {
+            let mut actual = false;
+            let mut out = ctx.run_ui(RawInput {
+                screen_rect: Some(screen), events, ..Default::default()
+            }, |ui| {
+                let activated = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)
+                    || i.consume_key(Modifiers::NONE, Key::Space));
+                actual = picked_slot(Some(slot), slot, activated,
+                    tray_pick_ready(true, false, tray_input_quarantined(ui)));
+            });
+            textures.finish(&mut out);
+            outcomes.push((actual, admitted));
+        }
+        assert_eq!(outcomes.iter().map(|(actual, _)| *actual).collect::<Vec<_>>(),
+            outcomes.iter().map(|(_, expected)| *expected).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn m52d_quick_chat_ime_batch_retires_touch_instead_of_replaying_into_next_draft() {
+        use egui::{Event, ImeEvent, RawInput, TouchPhase};
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let target = ChatTarget::Group(51, 52);
+        let slot = slot_id(target, 0);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(430.0, 150.0));
+        let ((_, slots, _), _) = fit_slot_layout(screen, 1.5).unwrap();
+        let items = [(slot, slots[0])];
+        let touch = |phase| Event::Touch {
+            device_id: egui::TouchDeviceId(1), id: egui::TouchId(2), phase,
+            pos: slots[0].center(), force: None,
+        };
+        let mut tap = VisibleTap::default();
+        let mut edits = 0;
+        for (events, expected) in [
+            (vec![touch(TouchPhase::Start)], 0),
+            // A native terminal from the previous editing surface arrived
+            // while the current contact is still down.
+            (vec![Event::Ime(ImeEvent::Commit("旧组合".into()))], 0),
+            (vec![touch(TouchPhase::End)], 0),
+            (vec![touch(TouchPhase::Start)], 0),
+            (vec![touch(TouchPhase::End)], 1),
+        ] {
+            let mut out = ctx.run_ui(RawInput {
+                screen_rect: Some(screen), events, ..Default::default()
+            }, |ui| {
+                let picks_live = tray_pick_ready(true, false, tray_input_quarantined(ui));
+                if !picks_live {
+                    tap = VisibleTap::default();
+                }
+                let (released, _) = if picks_live { tap.cell_gesture(ui, &items) } else { (None, false) };
+                let native = ui.input(|input| native_popup_release(released, &input.raw.events));
+                if picked_slot(Some(slot), slot, native == Some(slot), picks_live) {
+                    edits += 1;
+                }
+            });
+            textures.finish(&mut out);
+            assert_eq!(edits, expected);
+        }
+    }
 
     #[test]
     fn w52_quick_chat_discards_old_geometry_and_uses_one_final_owner() {
@@ -1284,12 +1394,14 @@ mod tests {
         let emoji = "\u{1f469}\u{1f3fd}\u{200d}\u{1f680} \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
         // A cleared override reads the localized default, not the old phrase
         // or an empty string. Exercise both routes independently.
-        for (replacement, late_touch) in [(emoji, true), ("", false)] {
-            with_quick_chat_replay_fixture(BigPicture::default, |bp| {
-                replay_quick_chat_slot_revision_case(
-                    app, bp, account, target, emoji, replacement, late_touch,
-                );
-            });
+        for in_game in [false, true] {
+            for (replacement, late_touch) in [(emoji, true), ("", false)] {
+                with_quick_chat_replay_fixture(BigPicture::default, |bp| {
+                    replay_quick_chat_slot_revision_case(
+                        app, bp, account, target, emoji, replacement, late_touch, in_game,
+                    );
+                });
+            }
         }
 
         #[inline(never)]
@@ -1301,6 +1413,7 @@ mod tests {
             emoji: &str,
             replacement: &str,
             late_touch: bool,
+            in_game: bool,
         ) {
             use crate::bigpicture::{Page, osk::ActivityCursor, osk_prefs::quick_chat::{
                 VisitRead, snapshot, visit_fixture::Fixture, visit_snapshot,
@@ -1338,6 +1451,9 @@ mod tests {
             let original = "draft e\u{301} / ";
             bp.active = true;
             bp.open(Page::Chat(target), 1.0);
+            bp.surface = if in_game { crate::bigpicture::PictureSurface::Pages }
+                else { crate::bigpicture::PictureSurface::Launcher };
+            assert_eq!(bp.in_game(), in_game);
             bp.chat_for = Some(target);
             bp.drafts.bind(account);
             bp.drafts.select(Some(target));
@@ -1423,6 +1539,15 @@ mod tests {
 
             assert!(paint(bp, &after, true, false, vec![]));
             assert!(paint(bp, &after, false, false, vec![]));
+            // A terminal from the old composition must not convert this
+            // confirm to a phrase edit, and holding Enter cannot retry it.
+            assert!(paint(bp, &after, false, false, vec![
+                Event::Ime(egui::ImeEvent::Commit("旧组合".into())), enter(true, false),
+            ]));
+            assert_eq!(bp.drafts.text, original);
+            assert!(paint(bp, &after, false, false, vec![enter(true, true)]));
+            assert_eq!(bp.drafts.text, original);
+            assert!(paint(bp, &after, false, false, vec![enter(false, false)]));
             assert!(paint(bp, &after, false, false, vec![enter(true, false)]));
             let expected = format!("{original}{}", after.slots[0]);
             assert_eq!(bp.drafts.text, expected);

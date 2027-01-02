@@ -1559,6 +1559,151 @@ mod tests {
     }
 
     #[test]
+    fn m52f_empty_library_after_account_switch_is_not_a_completed_read() {
+        use client::cloud::{CloudPendingPublication as Publication, CloudPendingPublicationState as P};
+        use std::collections::BTreeSet;
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                let old_key = CloudPendingKey { owner: 7, login_epoch: 8, connection: 3, read: 1 };
+                let new_key = CloudPendingKey { owner: 8, login_epoch: 9, connection: 5, read: 1 };
+                let ready = |key, pending: BTreeSet<AppId>, owned: BTreeSet<AppId>| {
+                    Event::CloudPendingPaired(Publication { key, state: P::Ready { pending, owned } })
+                };
+                let loading = |key| Event::CloudPendingPaired(Publication { key, state: P::Loading });
+                let report = |app_id, finished, uploaded, errors| Event::CloudReport {
+                    held_launch: None,
+                    report: model::CloudReport { app_id, finished, uploaded, errors, ..Default::default() },
+                };
+                let mut state = online_state(7, 8);
+                let mut page = Receipts::default();
+                let mut transport = TransportObservation::new(true);
+                let mut connection = Arc::new(());
+                let old_token = connection.clone();
+                let begin = |app_id| Event::CloudSyncing { app_id };
+                apply(&mut page, &mut state, loading(old_key));
+                apply(&mut page, &mut state, ready(old_key, BTreeSet::from([41]), BTreeSet::from([41])));
+                apply(&mut page, &mut state, begin(41));
+                apply(&mut page, &mut state, report(41, 100, 2, vec![]));
+                assert_eq!(page.last_transfer.map(|(id, _, _)| id), Some(41));
+                let values = |p: &Receipts, hold| {
+                    let [last, transfer] = history_rows(p, hold, &BTreeSet::new(), &BTreeMap::new(), 200, |_, _| None);
+                    let Row::Info { label: operation, value: last } = last else { panic!("readout action") };
+                    let Row::Info { label: history, value: transfer } = transfer else { panic!("history action") };
+                    assert_eq!(operation, t!("Last cloud operation"));
+                    assert_eq!(history, t!("Last successful file transfer"));
+                    (last, transfer)
+                };
+                let pending_value = |visibility: CloudConnection, p: &Receipts| {
+                    let (row, buttons) = pending_readout(visibility, &p.pending, &BTreeSet::new(),
+                        |_, _| panic!("an absent/failed/empty membership cannot create an action"));
+                    assert!(buttons.is_empty());
+                    let Some(Row::Info { label, value }) = row else { panic!("missing pending state") };
+                    assert_eq!(label, t!("Pending offline saves (games)"));
+                    value
+                };
+                assert!(values(&page, None).0.contains(t!("Files transferred")));
+
+                // Transport loses authority before the UI link catches up.
+                // An old result cannot republish old-account success on recovery.
+                transport.observe(Link::Online, false, &mut connection, &mut page);
+                assert!(!Arc::ptr_eq(&old_token, &connection));
+                let late = report(41, 101, 4, vec![]);
+                state.apply(&late);
+                page.observe_current(&state, &late, transport);
+                transport.observe(Link::Online, true, &mut connection, &mut page);
+                assert!(!transport.current_actor_online());
+                let (shown, retired) = page.clone().for_display(Link::Online, transport.current_actor_online());
+                assert_eq!(shown, CloudConnection::Unverified);
+                assert_eq!(pending_value(shown, &retired), t!("Not yet verified"));
+                assert_eq!(values(&retired, shown.hold_reason()),
+                    (t!("Not yet verified").into(), t!("Not yet verified").into()));
+
+                let previous_owner = Owner::current(&state).unwrap();
+                let mut boundary = LoginBoundary::default();
+                state.apply(&Event::Link(Link::Offline));
+                let logged_in = Event::LoggedIn { steam_id: 8, account: "synthetic-empty".into() };
+                state.apply(&logged_in);
+                assert!(!boundary.accept(&state, &logged_in));
+                let online = Event::Link(Link::Online);
+                state.apply(&online);
+                assert!(!boundary.accept(&state, &online));
+                let late_epoch = Event::LaunchEpoch { owner: 7, epoch: 10 };
+                state.apply(&late_epoch);
+                assert!(!boundary.accept(&state, &late_epoch));
+                let epoch = Event::LaunchEpoch { owner: 8, epoch: 9 };
+                state.apply(&epoch);
+                assert!(boundary.accept(&state, &epoch));
+                let owner = Owner::current(&state).unwrap();
+                assert!(!keeps_connection((previous_owner, true), (owner, true), false, false));
+                state.apps = Some(Default::default()); // known empty library, not a queue read
+                let mut current = Receipts::default();
+                current.observe(&state, &epoch);
+                let late_queue = ready(old_key, BTreeSet::from([41]), BTreeSet::from([41]));
+                apply(&mut current, &mut state, late_queue);
+                assert!(current.pending.ready().is_none());
+                assert_ne!(pending_value(CloudConnection::Online, &current), t!("No pending cloud saves"));
+                assert_eq!(values(&current, None).1, t!("No verified transfer in this session"));
+                assert!(matches!(quota_scope_row(), Row::Info { label, value }
+                    if label == t!("Account cloud quota")
+                    && value == t!("Steam reports usage and limits per game; no account total is available here.")));
+
+                // An incomplete ownership read is Failed, never an empty set.
+                apply(&mut current, &mut state, loading(new_key));
+                apply(&mut current, &mut state, ready(new_key, BTreeSet::from([73]), BTreeSet::new()));
+                assert_eq!(current.pending, CloudPendingReadout::Failed);
+                assert_eq!(pending_value(CloudConnection::Online, &current), t!("Could not check pending cloud saves"));
+                assert_eq!(values(&current, None).1, t!("No verified transfer in this session"));
+
+                // Only a newly paired, genuinely complete empty queue may
+                // say there are no pending saves. It still is not a transfer.
+                let next = CloudPendingKey { read: 2, ..new_key };
+                apply(&mut current, &mut state, loading(next));
+                apply(&mut current, &mut state, ready(next, BTreeSet::new(), BTreeSet::new()));
+                assert_eq!(current.pending.ready().map(|(key, apps)| (key, apps.len())), Some((next, 0)));
+                assert_eq!(pending_value(CloudConnection::Online, &current), t!("No pending cloud saves"));
+                assert_eq!(values(&current, None).1, t!("No verified transfer in this session"));
+
+                // Later a different game appears. A partial transfer with
+                // a real error is an admitted failed read, not success.
+                state.apps = Some([(73, model::OwnedApp { app_id: 73, name: "synthetic".into(),
+                    cloud: Some(Default::default()), ..Default::default() })].into_iter().collect());
+                apply(&mut current, &mut state, begin(73));
+                apply(&mut current, &mut state, report(73, 102, 3,
+                    vec![("synthetic".into(), CloudIssue::PermissionChanged.interruption_reason().into())]));
+                assert_eq!(current.last.map(|(id, _, result, _)| (id, result)), Some((73, CloudRunResult::Failed)));
+                assert_eq!(current.last_issue, Some(CloudIssue::PermissionChanged));
+                let (last, transfer) = values(&current, None);
+                assert!(last.contains(super::super::super::cloud_conflict::issue_reason(CloudIssue::PermissionChanged)));
+                assert!(!last.contains(t!("Files transferred")));
+                assert_eq!(transfer, t!("No verified transfer in this session"));
+
+                // A checked no-op isn't a successful file transfer, but a
+                // genuinely positive fresh result on B's turn is visible.
+                apply(&mut current, &mut state, begin(73));
+                apply(&mut current, &mut state, report(73, 103, 0, vec![]));
+                assert!(values(&current, None).0.contains(t!("Checked; no transfer")));
+                assert_eq!(values(&current, None).1, t!("No verified transfer in this session"));
+                apply(&mut current, &mut state, begin(73));
+                apply(&mut current, &mut state, report(73, 104, 1, vec![]));
+                assert_eq!(current.last_transfer.map(|(id, stamp, _)| (id, stamp)), Some((73, 104)));
+                assert!(values(&current, None).0.contains(t!("Files transferred")));
+                let next_nonempty = CloudPendingKey { read: 3, ..new_key };
+                apply(&mut current, &mut state, loading(next_nonempty));
+                apply(&mut current, &mut state, ready(next_nonempty, BTreeSet::from([73]), BTreeSet::from([73])));
+                // A newly proven non-empty queue yields only the new exact
+                // ticket. Late old-account Ready can't replace that action.
+                apply(&mut current, &mut state, ready(old_key, BTreeSet::from([41]), BTreeSet::from([41])));
+                let mut built = Vec::new();
+                let (count, rows) = pending_readout(CloudConnection::Online, &current.pending, &BTreeSet::new(),
+                    |key, app| { built.push((key, app)); act(|_,_,_| panic!("paint must not dispatch")) });
+                assert_eq!(built, [(next_nonempty, 73)]);
+                assert!(matches!(count, Some(Row::Info { value, .. }) if value == t!("{n} games pending sync", n = 1)));
+                assert!(matches!(&rows[..], [Row::Button { key, .. }] if key == "cloud-check-73-8-9-5-3"));
+            });
+        }
+    }
+
+    #[test]
     fn w53_m43b_quota_scope_survives_unknown_overview_without_account_values() {
         let reconnect = Link::Reconnecting { attempt: 2, retry_in: 1 };
         for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {

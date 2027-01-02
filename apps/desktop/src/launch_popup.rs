@@ -2796,6 +2796,26 @@ fn failure_keys(ctx: &egui::Context, owned: bool, steam: bool, pad: (i8, bool, i
     })
 }
 
+// Observe the real visible reading pane before its ScrollArea consumes input.
+// A body contact (including a touch moving over the fixed footer) is reading,
+// not fresh consent for a simultaneously queued keyboard/pad action.
+fn failure_read_pointer_gesture(ctx: &egui::Context, body: egui::Rect) -> bool {
+    body.is_finite() && body.is_positive() && ctx.input(|i| {
+        let hovered = i.pointer.hover_pos().is_some_and(|pos| body.contains(pos));
+        let wheel = hovered && (i.smooth_scroll_delta.y != 0.0
+            || i.raw.events.iter().any(|event| matches!(event,
+                egui::Event::MouseWheel { delta, .. } if delta.y != 0.0)));
+        let held = i.pointer.primary_down()
+            && i.pointer.press_origin().is_some_and(|pos| body.contains(pos));
+        let contact = i.raw.events.iter().any(|event| match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, .. }
+            | egui::Event::Touch { pos, .. } => pos.is_finite() && body.contains(*pos),
+            _ => false,
+        });
+        wheel || held || contact
+    })
+}
+
 fn legacy_failure_key_action(
     failure: &mut FailureFocus, frame: u64, retryable: bool, legacy_secondary: Option<FailureAction>,
     keys: FailureKeys, pad_accept: bool, cloud_arm: bool,
@@ -3614,7 +3634,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
             let identity = visit.with((
                 retryable, (close_label, destination), prefix_blocked, device_witness, secondary, verify_generation, recheck_generation,
                 rect_key(screen), rect_key(layout.card), s.to_bits(), css_s.to_bits(),
-                (layout.pad.to_bits(), layout.footer_h.to_bits(), layout.gap.to_bits()),
+                (layout.pad.to_bits(), layout.footer_h.to_bits(), layout.gap.to_bits(), layout.text.pct),
             ));
             let offered_retry = layout.offers(FailureAction::Retry);
             let offered_secondary = secondary.filter(|&action| layout.offers(action));
@@ -3635,12 +3655,12 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                     let body = egui::Rect::from_min_max(
                         inner.min, pos2(inner.right(), (footer.top() - layout.gap).max(inner.top())),
                     );
-                    // Wheel/trackpad reading can share a frame with A or a
-                    // touch release just like the keyboard/pad reader. Sample
-                    // it before ScrollArea consumes the delta.
-                    if ordinary_steam && ready && owner && body.is_positive() && ctx.input(|i|
-                        i.smooth_scroll_delta.y != 0.0
-                            && i.pointer.hover_pos().is_some_and(|pos| body.contains(pos)))
+                    // All native failure variants own reading input, including
+                    // offline, cloud and permission recovery. A body contact
+                    // may leave for the footer; steam_confirm_allowed retires
+                    // its held/release edge instead of reinterpreting it.
+                    if ready && owner && failure_read_pointer_gesture(ctx,
+                        body.intersect(ui.clip_rect()).intersect(screen))
                     {
                         keys.suppress_confirmation_while_reading();
                     }
@@ -3665,15 +3685,15 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                                     let step = if page { body.height() * 0.85 } else { 42.0 * s };
                                     ui.scroll_with_delta(vec2(0.0, -f32::from(direction) * step));
                                 }
-                                ui.add(egui::Label::new(w::text_bold(&name, (20.0 * s).max(18.0), pal.header_text)).wrap());
+                                ui.add(egui::Label::new(w::text_bold(&name, layout.text.name, pal.header_text)).wrap());
                                 ui.add_space(6.0 * s);
                                 if waiting {
                                     ui.horizontal(|ui| {
                                         ui.add(egui::Spinner::new().color(pal.body_text));
-                                        ui.add(egui::Label::new(w::text(&headline, (15.5 * s).max(14.5), pal.body_text)).wrap());
+                                        ui.add(egui::Label::new(w::text(&headline, layout.text.headline, pal.body_text)).wrap());
                                     });
                                 } else {
-                                    ui.add(egui::Label::new(w::text(&headline, (15.5 * s).max(14.5), pal.destructive_accent)).wrap());
+                                    ui.add(egui::Label::new(w::text(&headline, layout.text.headline, pal.destructive_accent)).wrap());
                                 }
                                 if let Some(guide) = &visible_guidance {
                                     ui.add_space(10.0 * s);
@@ -3685,7 +3705,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                                             (10.0 * s).round().clamp(6.0,16.0) as i8,
                                         ))
                                         .show(ui, |ui| {
-                                            ui.add(egui::Label::new(w::text(guide, (14.0 * s).max(13.0), pal.body_text)).wrap());
+                                            ui.add(egui::Label::new(w::text(guide, layout.text.guidance, pal.body_text)).wrap());
                                         });
                                 }
                             });
@@ -4633,8 +4653,33 @@ struct SteamFailureButton {
     label: std::sync::Arc<egui::Galley>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct FailureTextMetrics {
+    pct: u8,
+    name: f32,
+    headline: f32,
+    guidance: f32,
+    button: f32,
+    reading_min: f32,
+}
+
+fn failure_text_metrics(ctx: &egui::Context, scale: f32) -> FailureTextMetrics {
+    use crate::bigpicture::steam_ui::settings_paint;
+    let pct = settings_paint::native_text_scale_pct(ctx);
+    let factor = settings_paint::text_scale_factor(pct);
+    FailureTextMetrics {
+        pct,
+        name: (20.0 * scale).max(18.0) * factor,
+        headline: (15.5 * scale).max(14.5) * factor,
+        guidance: (14.0 * scale).max(13.0) * factor,
+        button: (15.0 * scale).max(14.0) * factor,
+        reading_min: (22.0 * scale).max(20.0) * factor,
+    }
+}
+
 struct SteamFailureLayout {
     card: egui::Rect,
+    text: FailureTextMetrics,
     pad: f32,
     footer_h: f32,
     gap: f32,
@@ -4648,10 +4693,10 @@ impl SteamFailureLayout {
 }
 
 fn steam_failure_footer_layout(
-    p: &egui::Painter, inner: f32, scale: f32, spacing: egui::Vec2,
+    p: &egui::Painter, inner: f32, scale: f32, text_size: f32, spacing: egui::Vec2,
     labels: &[(FailureAction, &str, bool)],
 ) -> (Vec<SteamFailureButton>, f32) {
-    let font = w::font_bold((15.0 * scale).max(14.0));
+    let font = w::font_bold(text_size);
     let pad_x = (18.0 * scale).min(inner * 0.25);
     let mut buttons = Vec::with_capacity(labels.len());
     let (mut x, mut y, mut row_h) = (0.0_f32, 0.0_f32, 0.0_f32);
@@ -4696,7 +4741,8 @@ fn steam_failure_layout_secondary(
     let max_h = (screen.height() - 16.0 * css_s).max(1.0);
     // Give up decorative padding before starving the reading viewport of a
     // complete text line next to the minimum usable Close button.
-    let reading_min = (22.0 * s).max(20.0);
+    let text = failure_text_metrics(ctx, s);
+    let reading_min = text.reading_min;
     let close_min = (48.0 * s).max(48.0);
     let pad = pad.min(width * 0.2).min((screen.height() * 0.15).max(0.0))
         .min(((max_h - close_min - reading_min) * 0.5).max(0.0));
@@ -4706,13 +4752,13 @@ fn steam_failure_layout_secondary(
     let wrapped_height = |text: &str, size: f32, bold: bool, color: Color32, width: f32| {
         p.layout(text.to_owned(), if bold { w::font_bold(size) } else { w::font(size) }, color, width.max(1.0)).size().y
     };
-    let mut body = wrapped_height(name, (20.0 * s).max(18.0), true, pal.header_text, inner)
-        + 6.0 * s + wrapped_height(headline, (15.5 * s).max(14.5), false, pal.destructive_accent, inner)
+    let mut body = wrapped_height(name, text.name, true, pal.header_text, inner)
+        + 6.0 * s + wrapped_height(headline, text.headline, false, pal.destructive_accent, inner)
         + 8.0 * s;
     let guide_pad = (12.0 * s).round().clamp(8.0, 20.0);
     if let Some(guide) = guidance {
         body += 10.0 * s + 2.0 * (10.0 * s).round().clamp(6.0, 16.0) + wrapped_height(
-            guide, (14.0 * s).max(13.0), false, pal.body_text, inner - 2.0 * guide_pad,
+            guide, text.guidance, false, pal.body_text, inner - 2.0 * guide_pad,
         ) + 4.0 * s;
     }
     let spacing = ctx.global_style().spacing.item_spacing;
@@ -4722,11 +4768,11 @@ fn steam_failure_layout_secondary(
     labels.push((FailureAction::Close, close_label, true));
     let inner_max_h = (max_h - 2.0 * pad).max(0.0);
     let mut gap = 14.0 * s;
-    let (mut buttons, mut footer_h) = steam_failure_footer_layout(&p, inner, s, spacing, &labels);
-    if footer_h + gap + (22.0 * s).min(inner_max_h * 0.25) > inner_max_h {
+    let (mut buttons, mut footer_h) = steam_failure_footer_layout(&p, inner, s, text.button, spacing, &labels);
+    if footer_h + gap + (22.0 * s * crate::bigpicture::steam_ui::settings_paint::text_scale_factor(text.pct)).min(inner_max_h * 0.25) > inner_max_h {
         // No phantom focus/hit boxes when physically unable to fit the full
         // footer. Keep the safe dismissal before sacrificing the whole card.
-        (buttons, footer_h) = steam_failure_footer_layout(&p, inner, s, spacing, &labels[labels.len()-1..]);
+        (buttons, footer_h) = steam_failure_footer_layout(&p, inner, s, text.button, spacing, &labels[labels.len()-1..]);
     }
     if footer_h > inner_max_h {
         buttons.clear();
@@ -4735,7 +4781,7 @@ fn steam_failure_layout_secondary(
     let remaining = (inner_max_h - footer_h).max(0.0);
     gap = gap.min((remaining - reading_min.min(remaining)).max(0.0));
     let height = (2.0 * pad + body + gap + footer_h).min(max_h);
-    SteamFailureLayout { card: egui::Rect::from_center_size(screen.center(), vec2(width, height)), pad, footer_h, gap, buttons }
+    SteamFailureLayout { card: egui::Rect::from_center_size(screen.center(), vec2(width, height)), text, pad, footer_h, gap, buttons }
 }
 
 /// Official `MainPanelAppRunning` (`sp.js` `mod 23644`) input handler:
@@ -7918,6 +7964,111 @@ mod tests {
         assert!(!focus.steam_read_input_continuous(16, false));
         assert!(!focus.steam_read_input_continuous(17, true));
         assert!(focus.steam_read_input_continuous(18, true));
+    }
+
+
+    #[test]
+    fn m52h_failure_body_contact_retires_neighbor_and_keeps_back() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(850.0, 500.0));
+        let mut focus = FailureFocus::default();
+        let id = egui::Id::new("m52h-reading");
+        let pal = SteamModalPalette::steam_deck();
+        let long = "Synthetic permission / offline diagnostic with no live operation. ".repeat(40);
+        let mut body = egui::Rect::NOTHING;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+            ..Default::default() }, |_| {
+            let layout = steam_failure_layout_secondary(&ctx, screen, 540.0, 1.0, 1.0,
+                true, Some(FailureAction::Verify), "Return to game details", "Fixture", &long,
+                Some(&long), &pal, true);
+            assert!(layout.offers(FailureAction::Retry) && layout.offers(FailureAction::Verify));
+            let inner = layout.card.shrink(layout.pad);
+            body = egui::Rect::from_min_max(inner.min, pos2(inner.right(),
+                inner.bottom() - layout.footer_h - layout.gap));
+        });
+        textures.finish(&mut out);
+        let from = body.center();
+        let to = pos2(from.x, body.bottom() + 32.0);
+        let edge = |pos, pressed| egui::Event::PointerButton { pos,
+            button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let mut frame = |events: Vec<egui::Event>, pad, dismiss, index| {
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                focused: true, events, ..Default::default() }, |ui| {
+                focus.steam_read_visit(id,index);
+                focus.steam_read_input_continuous(index,true);
+                let mut keys = failure_keys(&ctx,true,true,pad,dismiss);
+                if failure_read_pointer_gesture(&ctx,body) {keys.suppress_confirmation_while_reading();}
+                let back = focus.step_secondary(index,true,Some(FailureAction::Verify),keys.direction,false,keys.back);
+                let (down,released)=ctx.input(|i|(i.pointer.any_down(),i.pointer.any_released()));
+                let armed=focus.steam_confirm_allowed(index,!keys.reading_gesture,keys.down,keys.released,down,released);
+                let action=merge_failure_actions(back,(armed && keys.accept && keys.direction==0).then_some(focus.selected));
+                let mut reader=ui.new_child(egui::UiBuilder::new().max_rect(body)
+                    .layout(Layout::top_down(Align::Min)));
+                reader.set_clip_rect(body.intersect(ui.clip_rect()));
+                egui::ScrollArea::vertical().id_salt(id).max_height(body.height())
+                    .auto_shrink([false,false]).show(&mut reader,|ui|{ui.label(&long);});
+                result=Some((keys.reading_gesture,focus.selected,action));
+            });
+            textures.finish(&mut out);
+            result.unwrap()
+        };
+        assert_eq!(frame(vec![],(0,false,0),false,10).2,None);
+        assert_eq!(frame(vec![],(-1,false,0),false,11).1,FailureAction::Verify);
+        assert_eq!(frame(vec![egui::Event::PointerMoved(from),edge(from,true)],(0,true,0),false,12),
+            (true,FailureAction::Verify,None));
+        // Moving an owned reading contact into the footer must not make it a
+        // new button gesture or spend a competing A.
+        assert_eq!(frame(vec![egui::Event::PointerMoved(to)],(1,true,0),false,13), (true,FailureAction::Verify,None));
+        let released=frame(vec![edge(to,false)],(0,true,0),true,14);
+        assert_eq!(released.2,Some(FailureAction::Close),"B wins while retiring a reading contact");
+        assert_eq!(frame(vec![],(0,false,0),false,15).2,None);
+        assert_eq!(frame(vec![],(0,true,0),false,16).2,Some(FailureAction::Verify));
+    }
+
+    #[test]
+    fn m52h_failure_footer_and_body_share_native_text_scale() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let pal = SteamModalPalette::steam_deck();
+        use crate::bigpicture::steam_ui::settings_paint::NATIVE_TEXT_SCALE_KEY;
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            let close_label = i18n::tr_for_language(lang, "Close");
+            for scale in [1.0_f32,1.42,1.5] {
+                let screen=egui::Rect::from_min_size(egui::Pos2::ZERO,vec2(1280.0,720.0));
+                let long = if lang == i18n::Lang::English {
+                    "Permission denied / offline diagnostic / retry after review\n".repeat(24)
+                } else { "\u{6743}\u{9650}\u{4e0d}\u{8db3}\u{ff0c}\u{79bb}\u{7ebf}\u{8be6}\u{60c5}\n".repeat(24) };
+                let mut sizes = Vec::new();
+                for pct in [100u8,150] {
+                    ctx.data_mut(|d|d.insert_temp(egui::Id::unique(NATIVE_TEXT_SCALE_KEY),pct));
+                    let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),focused:true,..Default::default()},|ui|{
+                        let layout=steam_failure_layout_secondary(&ctx,screen,540.0*scale,scale,scale,true,
+                            Some(FailureAction::RecheckFamily),close_label,"Fixture",&long,
+                            Some(&long),&pal,false);
+                        assert!(layout.offers(FailureAction::Close));
+                        let inner=layout.card.shrink(layout.pad);
+                        let footer=egui::Rect::from_min_max(pos2(inner.left(),inner.bottom()-layout.footer_h),inner.max);
+                        let body=egui::Rect::from_min_max(inner.min,pos2(inner.right(),footer.top()-layout.gap));
+                        assert!(screen.contains_rect(layout.card) && body.is_positive() && footer.is_positive());
+                        for (i,button) in layout.buttons.iter().enumerate() {
+                            assert!(footer.expand(0.01).contains_rect(button.local.translate(footer.min.to_vec2())));
+                            assert!(button.local.height()>button.label.size().y);
+                            assert!(button.local.width()>=button.label.size().x);
+                            assert!(layout.buttons[..i].iter().all(|prior| !prior.local.intersect(button.local).is_positive()));
+                        }
+                        let close=layout.buttons.iter().find(|b| b.action==FailureAction::Close).unwrap();
+                        sizes.push(close.label.job.sections[0].format.font_id.size);
+                        let _ = ui.interact(footer,egui::Id::new(("m52h-footer",pct)),Sense::hover());
+                    });
+                    textures.finish(&mut out);
+                }
+                assert!((sizes[1] - sizes[0]*1.5).abs()<0.01,"actual measured footer glyphs must follow text scale");
+            }
+        }
     }
 
     #[test]

@@ -331,9 +331,12 @@ impl RecordingPropertyAvailability {
     {
         let adjacent=prior.filter(|old| old.scope==scope && frame>=old.frame && frame-old.frame<=1);
         let changed=adjacent.is_none_or(|old| old.available!=available);
-        let blocked_frame=!available || changed || adjacent.is_some_and(|old|
+        // Clearing wait_pointer_up on a neutral observation must not make
+        // another paint in this same logical frame a fresh input witness.
+        let draining=prior.is_some_and(|old| old.wait_pointer_up);
+        let blocked_frame=!available || changed || draining || adjacent.is_some_and(|old|
             old.frame==frame && old.blocked_frame);
-        let held=prior.is_some_and(|old| old.wait_pointer_up) || (blocked_frame && pointer_active);
+        let held=draining || (blocked_frame && pointer_active);
         let ready=available && !blocked_frame && !held;
         // The neutral release frame itself never re-arms the old contact.
         let wait_pointer_up=held && pointer_active;
@@ -3109,5 +3112,81 @@ mod tests {
             }
         });
         textures.finish(&mut output);
+    }
+
+    #[test]
+    fn m52f_recording_neutral_drain_repaint_never_reopens_same_frame() {
+        use super::{RecordingPropertyAvailability as Gate, recording_property_input_pass};
+        use egui::{Event, Modifiers, PointerButton, RawInput, Rect, Pos2, pos2, vec2};
+        let ctx = egui::Context::default();
+        ctx.options_mut(|opts| opts.max_passes = 2.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
+        let scope = Id::unique("recording-neutral-drain-repaint");
+        let at = pos2(400.0, 260.0);
+        let button = |pressed| Event::PointerButton {
+            pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let mut gate = None;
+        let mut frame_visible = Vec::new();
+        let steps = [
+            (vec![], true, false), // initial snapshot warms, no input
+            (vec![Event::PointerMoved(at), button(true)], true, false),
+            (vec![], false, false), // manager busy while the old touch is held
+            (vec![], true, false), // same visit recovers while still held
+            (vec![button(false)], true, false),
+            (vec![], true, true), // neutral drain; text/layout asks for rerun
+            (vec![button(true)], true, false), // next frame is genuinely new
+        ];
+        for (events, available, rerun) in steps {
+            let mut readiness = Vec::new();
+            let mut accepted = Vec::new();
+            let mut output = ctx.run_ui(RawInput {
+                screen_rect: Some(screen), events, ..Default::default()
+            }, |ui| {
+                let ctx = ui.ctx();
+                let frame = ctx.cumulative_frame_nr();
+                let pointer_active=ui.input(|i| i.pointer.primary_down() || i.pointer.primary_pressed()
+                    || i.pointer.primary_released() || i.events.iter().any(|e|matches!(e,egui::Event::Touch{..})));
+                let (next, ready) = Gate::observe(gate, scope, frame, available, pointer_active);
+                gate = Some(next);
+                readiness.push(ready);
+                if rerun && ctx.current_pass_index() == 0 {
+                    ctx.request_discard("synthetic recording text reflow");
+                }
+                accepted.push(ready && recording_property_input_pass(ctx));
+            });
+            textures.finish(&mut output);
+            if rerun {
+                // Outer input-pass policy is still a distinct defense. The
+                // recovery witness itself must never change in this frame.
+                assert_eq!(accepted, [false, false]);
+            }
+            frame_visible.push(readiness);
+        }
+        assert_eq!(frame_visible, vec![
+            vec![false], vec![true], vec![false], vec![false], vec![false],
+            vec![false,false], vec![true],
+        ]);
+    }
+
+    #[test]
+    fn m52f_recording_neutral_drain_duplicate_first_pass_observation_is_sticky() {
+        use super::RecordingPropertyAvailability as Gate;
+        let scope = Id::unique("recording-recovery-first-pass");
+        let (gate, _) = Gate::observe(None,scope,20,false,true);
+        let (gate, ready) = Gate::observe(Some(gate),scope,21,true,true);
+        assert!(!ready);
+        let (gate, ready) = Gate::observe(Some(gate),scope,22,true,false);
+        assert!(!ready);
+        // Even repeated observations from the same logical paint cannot
+        // turn the neutral recovery into transferable input authority.
+        let (gate, ready) = Gate::observe(Some(gate),scope,22,true,false);
+        assert!(!ready);
+        let (gate, ready) = Gate::observe(Some(gate),scope,22,true,true);
+        assert!(!ready);
+        let (gate, ready) = Gate::observe(Some(gate),scope,23,true,false);
+        assert!(!ready);
+        assert!(Gate::observe(Some(gate),scope,24,true,true).1);
     }
 }

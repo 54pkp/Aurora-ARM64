@@ -547,7 +547,11 @@ fn move_sample(
         MoveReceiptStage::Active => {
             let (stage, meter) = match phase {
                 Preparing => (0, None),
-                Copying => (1, Some((MeterAxis::Disk, bytes))),
+                // The walked estimate can be exceeded while copying a
+                // changing source before the worker's length check fails.
+                // Do not clamp that contradictory observation to a full
+                // meter or store it as the floor for a revised estimate.
+                Copying => (1, (bytes.0 <= bytes.1).then_some((MeterAxis::Disk, bytes))),
                 Publishing => (2, None),
                 CopiedSourceRetained => (3, None),
                 Committing => (4, None),
@@ -3391,4 +3395,172 @@ fn w53_m46q_back_from_downloads_never_restores_the_previous_game_opener() {
         bp.back(t + 5.0);
         assert_eq!(bp.page(), Page::Tab(Tab::Library));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn m52h_move_overrun_never_admits_false_full_or_poisons_reestimated_total() {
+    use local::manage::MovePhase::*;
+    use std::path::Path;
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let key = egui::Id::unique(("bp-manage-move-receipt", 71u64, 4u64, 41u32));
+    let dest = Some(Path::new("/fixture/dest"));
+    let mut tick = |job, phase, in_flight, pair| {
+        let mut readback = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            readback = move_sample(phase, move_receipt_stage(phase, in_flight), pair)
+                .map(|sample| observe_job_receipt(ui.ctx(), key, job, dest, sample));
+        });
+        textures.finish(&mut out);
+        readback
+    };
+    assert_eq!(tick(11, Copying, true, (80, 100)).unwrap().bytes, Some((80, 100)));
+    // The copy loop can increment bytes beyond the walked estimate before
+    // its final length check fails. This is an invalid meter, not 100%.
+    let over = tick(11, Copying, true, (108, 100)).unwrap();
+    assert_eq!(over.label, move_phase_label(Copying));
+    assert_eq!((over.bytes, over.received, over.stale_stage), (None, None, false));
+    assert_eq!(over.bytes.map(readout_fraction), None);
+    // Do not cache the clamped false full value. If the next estimate is
+    // valid and does not regress the last admitted fraction it is displayable.
+    let revised = tick(11, Copying, true, (110, 130)).unwrap();
+    assert_eq!(revised.bytes, Some((110, 130)));
+    assert!(revised.bytes.map(readout_fraction).unwrap() < 1.0);
+    assert_eq!(tick(11, Copying, true, (130, 130)).unwrap().bytes.map(readout_fraction), Some(1.0));
+    assert_eq!(move_receipt_stage(Copying, true), MoveReceiptStage::Active);
+    // During verification/publish, zero counters are not a new zero bar.
+    let verify = tick(11, CopiedSourceRetained, true, (0, 0)).unwrap();
+    assert_eq!(verify.label, move_phase_label(CopiedSourceRetained));
+    assert!(verify.bytes.is_none());
+    assert!(tick(11, Copying, true, (130, 130)).unwrap().stale_stage);
+    assert!(tick(11, StopRequested, true, (0, 0)).unwrap().bytes.is_none());
+    assert!(tick(11, Cancelled, true, (130, 130)).unwrap().bytes.is_none());
+    assert!(tick(11, Cancelled, false, (130, 130)).is_none());
+    assert!(tick(11, Copying, true, (130, 130)).unwrap().stale_stage);
+
+    // A genuinely admitted successor on the same app/destination resets
+    // the floor. An unmeasured pair is different from measured zero.
+    let unknown = tick(12, Copying, true, (0, 0)).unwrap();
+    assert_eq!((unknown.bytes, unknown.stale_stage), (None, false));
+    assert_eq!(tick(12, Copying, true, (0, 200)).unwrap().bytes.map(readout_fraction), Some(0.0));
+    assert_eq!(tick(12, Copying, true, (10, 200)).unwrap().bytes, Some((10, 200)));
+    let first_bad = tick(13, Copying, true, (u64::MAX, u64::MAX-1)).unwrap();
+    assert_eq!((first_bad.bytes, first_bad.stale_stage), (None, false));
+    assert!(tick(13, Copying, true, (u64::MAX-1, u64::MAX)).unwrap()
+        .bytes.map(readout_fraction).unwrap() < 1.0);
+}
+
+#[cfg(test)]
+#[test]
+fn m52h_move_download_handoff_keeps_same_app_successor_and_verification_separate() {
+    use crate::builtin::downloads::{NativeTransfer, NativeTransferResult};
+    use local::manage::MovePhase::*;
+    use std::path::Path;
+    let (owner, epoch, id) = (71, 4, 41);
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let old_dir = Path::new("/fixture/old/Title");
+    let new_dir = Path::new("/fixture/new/Title");
+    let terminal = NativeTransferResult {
+        owner, login_epoch: epoch, app: id, job: 9, outcome: NativeTransferOutcome::Cancelled,
+    };
+    let old = DownloadStatus { app_id:id, phase:DownloadPhase::Failed, downloaded:100,
+        download_total:100, error:Some("synthetic failure".into()), install_dir:Some(old_dir.to_owned()), ..Default::default() };
+    let next = DownloadStatus { app_id:id, phase:DownloadPhase::Downloading, downloaded:0,
+        download_total:64, install_dir:Some(new_dir.to_owned()), ..Default::default() };
+    let frame = |status: Option<&DownloadStatus>| NativeQueueFrame {
+        worker:Some((id,10)),current:status.map(|d| NativeTransfer {
+            owner,login_epoch:epoch,app:id,job:10,
+            metrics:client::download::transfer_readback(d,true,None),
+            cancellable:false,pausable:false,resumable:false,
+        }),upcoming:Vec::new(),queue_published:true,catalog_ready:true,last_result:Some(terminal),
+    };
+    let dt = current_download(Some(&old),false,false,true);
+    assert!(dt.is_none());
+    let preparing = scoped_worker_transfer(owner,epoch,id,Some((id,10)),Some(&frame(None)),true,None);
+    assert_eq!(Summary::read(None,dt,None,None,preparing),Some(Summary::PendingTransfer("Preparing…")));
+    let movement = Summary::Moving((8,32));
+    assert_eq!(Summary::read(Some(movement),dt,None,None,preparing),Some(movement));
+    assert!(!movement.opens_downloads());
+
+    let read = |d: &DownloadStatus| {
+        let mut result = None;
+        let out=ctx.run_ui(egui::RawInput::default(),|ui| {
+            let f=frame(Some(d));
+            let transfer=scoped_worker_transfer(owner,epoch,id,Some((id,10)),Some(&f),true,None);
+            let download=current_download(Some(d),false,false,true);
+            let summary=Summary::read(None,download,None,None,transfer).unwrap();
+            let lifecycle=observe_lifecycle(ui.ctx(),owner,epoch,id,download,false,true);
+            let readout = match transfer {
+                Some(TransferPresentation::Observed(metrics)) => download
+                    .and_then(|status| managed_download_sample(status,metrics))
+                    .map(|sample| observe_job_receipt(ui.ctx(),
+                        egui::Id::unique(("bp-manage-download-receipt",owner,epoch,id)),
+                        10,d.install_dir.as_deref(),sample)),
+                _=>None,
+            };
+            let bytes = if lifecycle.shows_progress_bar() {
+                readout.map_or_else(|| summary.bytes(),|r|r.bytes)
+            } else {None};
+            result=Some((summary,bytes,bytes.map(readout_fraction)));
+        });
+        result.map(|v|(v,out))
+    };
+    let ((_,bytes,fraction),mut out)=read(&next).unwrap();
+    textures.finish(&mut out);
+    assert_eq!((bytes,fraction),(Some((0,64)),Some(0.0)));
+    let verification=DownloadStatus { phase:DownloadPhase::Verifying, disk_done:0,disk_total:0,
+        downloaded:64,download_total:64,..next.clone() };
+    let ((summary,bytes,fraction),mut out)=read(&verification).unwrap();
+    textures.finish(&mut out);
+    assert!(matches!(summary,Summary::Transfer("Verifying files…",_)));
+    assert_eq!((bytes,fraction),(None,None));
+    let known=DownloadStatus{disk_total:64,..verification};
+    let ((_,bytes,fraction),mut out)=read(&known).unwrap();
+    textures.finish(&mut out);
+    assert_eq!((bytes,fraction),(Some((0,64)),Some(0.0)));
+
+    // Failure is historical and copy-specific. No old location can attach to
+    // the new installation; the user can navigate but not reuse old bytes.
+    assert_eq!(terminal_move_scope(Failed,false,true,false,true,false),MoveTerminalScope::CheckOriginal);
+    assert_eq!(terminal_move_scope(Failed,false,false,true,true,true),MoveTerminalScope::Hidden);
+    let problem=move_terminal_text(MoveTerminalScope::CheckOriginal,move_phase_label(Failed),
+        move_phase_label(Failed).to_owned(),old_dir,new_dir).unwrap();
+    assert!(!problem.contains(old_dir.to_str().unwrap()) && !problem.contains(new_dir.to_str().unwrap()));
+    assert_eq!(receipt_location(Some(new_dir),false,Some(old_dir)),ReceiptLocation::Other(old_dir));
+    let failure=Summary::read(None,Some(&old),None,None,None).unwrap();
+    assert_eq!(failure,Summary::Incomplete);
+    assert!(failure.opens_downloads() && failure.bytes().is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn m52h_failed_transfer_back_returns_to_same_app_then_fresh_move_restarts_meter() {
+    use crate::bigpicture::{BigPicture, Page, Tab, tab_id};
+    use local::manage::MovePhase::*;
+    let id=41;
+    let mut bp=BigPicture{active:true,..Default::default()};
+    bp.tab=Tab::Library;
+    bp.open(Page::Game(id),1.0);
+    bp.open(Page::GameManage(id),2.0);
+    let old=DownloadStatus{app_id:id,phase:DownloadPhase::Failed,error:Some("synthetic".into()),
+        downloaded:100,download_total:100,..Default::default()};
+    let failed=Summary::read(None,Some(&old),None,None,None).unwrap();
+    assert!(failed.opens_downloads() && failed.bytes().is_none());
+    let opener=downloads_recovery_id(71,4,id);
+    bp.focus.current=Some(opener);
+    assert!(open_downloads_recovery(&mut bp,3.0));
+    assert_eq!(bp.page(),Page::Tab(Tab::Downloads));
+    assert_eq!(bp.focus.current,Some(tab_id(Tab::Downloads)));
+    bp.back(4.0);
+    assert_eq!(bp.page(),Page::GameManage(id));
+    assert_eq!(bp.focus.current,Some(opener));
+    let mut water=ReceiptWatermark::default();
+    let old_pending=move_sample(Failed, MoveReceiptStage::AwaitingTerminal,(100,100)).unwrap();
+    assert!(water.observe(9,None,old_pending).bytes.is_none());
+    let restart=move_sample(Copying,MoveReceiptStage::Active,(0,64)).unwrap();
+    assert_eq!(water.observe(10,None,restart).bytes,Some((0,64)));
+    bp.back(5.0);
+    assert_eq!(bp.page(),Page::Game(id));
 }

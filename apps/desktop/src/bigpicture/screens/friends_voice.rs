@@ -3252,7 +3252,11 @@ impl Controls {
             }
             if dispatched != Some(self.frame) && requests.allows_intent(&intent)
                 && intent_room_lease_current(&f.app.state, &intent, painted_room,
-                    current_call_room_ticket(&f.app.state, &f.app.client)) {
+                    current_call_room_ticket(&f.app.state, &f.app.client))
+                && (!matches!(&intent, Intent::Settings(press) if press.is_member_edit())
+                    || member_intent_roster_current(&f.app.state, &intent,
+                    painted_room.and_then(|ticket|
+                        confirmed_room_roster(&f.app.state, &f.app.client, ticket).map(|(room, _)| room)))) {
                 // The registry can have a newer occupant set without issuing
                 // a new admission lease. Recheck at the final UI boundary;
                 // the State-to-State review alone cannot see that update.
@@ -3633,6 +3637,44 @@ fn member_edit_route(state: &State, scope: VoiceCallScope, who: SteamId,
     state.voice_settings.readback.output_device.verified_route.as_ref()
         .filter(|(owner, id)| *owner == scope && !id.is_empty())
         .map(|(_, id)| id.as_str()).ok_or(Unverified)
+}
+
+// A room's call/stream and the independently confirmed roster must agree.
+// A stale member may survive in raw call.people while a new room's output
+// route is already verified; that route cannot confer a personal edit.
+fn member_on_confirmed_roster(scope: VoiceCallScope, who: SteamId,
+    room: Option<&model::ChatRoomChannel>) -> bool {
+    match scope.target {
+        CallTarget::Room { room: expected, .. } => {
+            let account = model::account_id(who);
+            account != 0 && room.is_some_and(|room|
+                room.id == expected && room.voice_allowed && room.members_in_voice.contains(&account))
+        }
+        CallTarget::Friend(_) => true,
+    }
+}
+
+fn member_edit_route_for_room<'a>(state: &'a State, scope: VoiceCallScope, who: SteamId,
+    revision: u64, room: Option<&model::ChatRoomChannel>) -> Result<&'a str, MemberEditUnavailable> {
+    if !member_on_confirmed_roster(scope, who, room) {
+        return Err(MemberEditUnavailable::Unverified);
+    }
+    member_edit_route(state, scope, who, revision)
+}
+
+// The caller supplies only a current actor-corroborated room receipt.
+// Re-check an old gain/mute gesture here as well as when it was painted.
+fn member_intent_roster_current(state: &State, intent: &Intent,
+    room: Option<&model::ChatRoomChannel>) -> bool {
+    let Intent::Settings(press) = intent else { return true; };
+    let (who, revision) = match &press.edit {
+        SettingsEdit::Gain { target: GainTarget::Member(who, revision), .. } => (*who, *revision),
+        SettingsEdit::PersonMute { who, stream_revision, .. } => (*who, *stream_revision),
+        _ => return true,
+    };
+    press.baseline.call.is_some_and(|scope|
+        member_edit_route_for_room(state, scope, who, revision, room).is_ok_and(|route|
+            press.member_route.as_deref() == Some(route)))
 }
 
 fn audible_gain(gain: f32) -> bool { gain.is_finite() && gain > 0.0 }
@@ -4132,7 +4174,8 @@ fn render_call_details(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut 
             panel.text(ui, t!("This voice setting is unavailable."), false);
             continue;
         }
-        let availability = member_edit_route(state, scope, id, stream_revision);
+        let roster_current = member_on_confirmed_roster(scope, id, room);
+        let availability = member_edit_route_for_room(state, scope, id, stream_revision, room);
         let member_route = availability.as_ref().ok().copied();
         let ready = live && enabled && member_route.is_some();
         if opened {
@@ -4143,7 +4186,7 @@ fn render_call_details(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut 
             ready, baseline, target, member_route, member) {
             controls.choose(Intent::Settings(press));
         }
-        if live && state.voice_settings.readback.member_gain_not_saved(scope, id, stream_revision) {
+        if live && roster_current && state.voice_settings.readback.member_gain_not_saved(scope, id, stream_revision) {
             panel.stage_text(ui, t!("Applied this session; not saved."), false);
         }
         let muted = state.voice_settings.muted_for_me(id);
@@ -4158,7 +4201,7 @@ fn render_call_details(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut 
         if let Err(reason) = availability {
             panel.stage_text(ui, &reason.label(), false);
         }
-        if live && let Some(receipt) = member_receipt
+        if live && roster_current && let Some(receipt) = member_receipt
             && member_receipt_matches(&receipt.change, id, stream_revision)
             && let Some(label) = settings_outcome_label(&receipt.outcome) {
             panel.stage_text(ui, label, false);
@@ -10784,6 +10827,116 @@ mod tests {
         assert!(state.voice.call.is_none());
         state.personas.get_mut(&9).unwrap().state = model::PersonaState::Offline;
         assert_eq!(friend_presence(&state, 9), Some(t!("Offline")));
+    }
+
+    #[test]
+    fn m52h_expired_invite_and_split_same_group_switch_never_restore_old_action() {
+        let (mut state, session, a) = w17_state(w36_room());
+        w52_current_rooms(&mut state);
+        let old_ticket = VoiceRoomTicket { session, group:22, room:8, lease:4 };
+        let next_ticket = VoiceRoomTicket { session, group:22, room:9, lease:5 };
+        let place = w36_place(session);
+        let leave = leave_row_id(a, place.visit);
+        let waiting = RoomLeaveFocus { place,call:a,ticket:old_ticket,step:RoomLeaveStep::Wait };
+        let return_to_a = SameGroupRoomReturn::observe(&state,place,next_ticket).unwrap();
+        assert_eq!(return_to_a.destination(&state,place,|ticket| ticket==next_ticket),Some(leave));
+        let b = VoiceCallScope {target:next_ticket.target(),generation:a.generation+1,..a};
+        // Scope can change before the raw State; reject both stale and premature actions.
+        state.voice_call_scope=Some(b);
+        assert!(!fresh_snapshot(session,session_scope(&state),a,call_scope(&state)));
+        assert!(!fresh_snapshot(session,session_scope(&state),b,call_scope(&state)));
+        let next = FeedbackPlace {frame:place.frame+1,..place};
+        assert_eq!(waiting.observe(next,&state,Some(old_ticket),LeaveStatus::ProcessedLocally,Some(leave)),None);
+        assert!(return_to_a.destination(&state,place,|_| true).is_none());
+        state.voice.call.as_mut().unwrap().target=b.target;
+        assert!(fresh_snapshot(session,session_scope(&state),b,call_scope(&state)));
+        assert!(!fresh_snapshot(session,session_scope(&state),a,call_scope(&state)));
+        assert_ne!(leave_row_id(b,place.visit),leave);
+        // Direct invitation is withdrawn while B is still current; no redial,
+        // no old Accept permission and no automatic focus handoff.
+        let peer=77;
+        state.friends.insert(peer, Relationship::Friend);
+        let invite=VoiceInviteTicket {session,peer,voice_chat:81,generation:1};
+        let friend_place=FeedbackPlace {view:View::Friend(Some(peer)),visit:place.visit+1,frame:next.frame,..place};
+        let origin=voice_id((invite,"accept"));
+        let handoff=VoiceFocusReturn::new(friend_place,origin,VoiceFocusOwner::Invitation(invite));
+        state.voice.incoming=vec![peer];
+        state.voice.incoming_tickets=vec![invite];
+        assert!(current_invite(&state,invite));
+        state.voice.incoming.clear();
+        state.voice.incoming_tickets.clear();
+        assert!(!current_invite(&state,invite));
+        assert!(handoff.observe(friend_place,&state,Some(origin),true,|_| false).is_none());
+        // Old room member refresh after expiry cannot turn B into the
+        // originally reviewed A room. A stale Leave must not return to it.
+        state.chat_groups.get_mut(&22).unwrap().rooms[0].members_in_voice=vec![77];
+        assert_eq!(waiting.observe(next,&state,Some(old_ticket),LeaveStatus::ProcessedLocally,Some(leave)),None);
+        state.voice.call=None;
+        state.voice_call_scope=None;
+        state.friends.remove(&peer);
+        assert!(handoff.observe(friend_place,&state,Some(origin),true,|_| false).is_none(),
+            "returning friend conversation disappeared");
+        state.friends.insert(peer, Relationship::Friend);
+        let replacement=VoiceInviteTicket {generation:2,..invite};
+        state.voice.incoming_tickets=vec![replacement];
+        state.voice.incoming=vec![peer];
+        assert!(current_invite(&state,replacement));
+        assert!(!current_invite(&state,invite));
+        assert!(handoff.observe(friend_place,&state,Some(origin),true,|_| false).is_none(),
+            "same peer's new invitation does not adopt prior return");
+        // Positive: an actually available original peer, empty call slot and
+        // no current invitation allow navigation only; not an Accept.
+        state.voice.incoming.clear();
+        state.voice.incoming_tickets.clear();
+        assert_eq!(handoff.observe(friend_place,&state,Some(origin),true,|_| false).unwrap().step,
+            VoiceFocusStep::Returned(friend_start_row_id(Some(session),peer)));
+        assert!(!current_invite(&state,invite));
+        assert!(handoff.observe(FeedbackPlace {visit:friend_place.visit+1,..friend_place},
+            &state,Some(origin),true,|_| false).is_none());
+    }
+
+    #[test]
+    fn m52h_stale_room_member_with_new_output_proof_cannot_edit() {
+        use model::voice::Participant;
+        let (mut state, _session, old_scope)=w17_state(w36_room());
+        state.phase=client::state::Phase::LoggedIn; state.account="fixture".into();
+        w52_current_rooms(&mut state);
+        let old=model::account_to_steam_id(9);
+        let new=model::account_to_steam_id(10);
+        state.chat_groups.get_mut(&22).unwrap().rooms[0].members_in_voice=vec![9];
+        state.chat_groups.get_mut(&22).unwrap().rooms[1].members_in_voice=vec![10];
+        let scope=VoiceCallScope {target:CallTarget::Room {group:22,room:9},generation:old_scope.generation+1,..old_scope};
+        state.voice_call_scope=Some(scope);
+        let call=state.voice.call.as_mut().unwrap();
+        call.target=scope.target;
+        call.people=vec![Participant{steam_id:old,stream_revision:4,..Default::default()},
+            Participant{steam_id:new,stream_revision:5,..Default::default()}];
+        state.voice_settings.output_volume=1.0;
+        state.voice_settings.readback.output_device.verified_route=Some((scope,"a".into()));
+        assert_eq!(call_playback_readout(&state,scope),Some(CallPlaybackReadout::Ready));
+        let room=super::super::group_voice::current_room(&state,22,9);
+        assert_eq!(member_edit_route_for_room(&state,scope,new,5,room),Ok("a"));
+        assert!(member_edit_route_for_room(&state,scope,old,4,room).is_err(),
+            "old A member must not gain B's current output proof");
+        let make_press=|who,stream_revision| Intent::Settings(SettingsPress {
+            baseline:SettingsBaseline {session:scope.session,call:Some(scope),revision:5},
+            edit:SettingsEdit::PersonMute {who,stream_revision,original:false,desired:true},
+            member_route:Some("a".into()),
+        });
+        assert!(member_intent_roster_current(&state,&make_press(new,5),room));
+        assert!(!member_intent_roster_current(&state,&make_press(old,4),room));
+        assert!(!member_intent_roster_current(&state,&make_press(new,5),None));
+        assert!(member_edit_route_for_room(&state,scope,new,5,None).is_err(),
+            "a lease alone is not a fresh roster");
+        assert!(member_edit_route_for_room(&state,scope,old,4,
+            super::super::group_voice::current_room(&state,22,8)).is_err(),"same group sibling is not current");
+        state.voice.call.as_mut().unwrap().target=CallTarget::Friend(new);
+        let direct=VoiceCallScope {target:CallTarget::Friend(new),generation:scope.generation+1,..scope};
+        state.voice_call_scope=Some(direct);
+        state.friends.insert(new,Relationship::Friend);
+        state.voice_settings.readback.output_device.verified_route=Some((direct,"a".into()));
+        assert_eq!(member_edit_route_for_room(&state,direct,new,5,None),Ok("a"));
+        assert!(member_edit_route_for_room(&state,direct,old,4,None).is_err());
     }
 
     #[test]
