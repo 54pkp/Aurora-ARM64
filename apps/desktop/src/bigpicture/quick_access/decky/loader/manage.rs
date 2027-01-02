@@ -2040,6 +2040,86 @@ mod stage_inventory_receipt_tests {
         }
     }
 
+    fn reload_catalog(entries: &[(&str, &str)]) -> Snapshot {
+        Snapshot::test_snapshot(
+            "v3.3.1",
+            entries
+                .iter()
+                .map(|&(name, version)| Entry {
+                    name: name.into(),
+                    version: Some(version.into()),
+                    hidden: false,
+                    disabled: false,
+                })
+                .collect(),
+            false,
+        )
+    }
+
+    #[test]
+    fn late_reload_after_catalog_change_reports_the_original_plan_target() {
+        let before = reload_catalog(&[("Opening", "1"), ("Next", "1")]);
+        let plan = before
+            .plan(Change::Lifecycle(Target {
+                operation: Operation::Reload,
+                name: "Opening".into(),
+                version: "1".into(),
+                root: false,
+                api: Some(1),
+            }))
+            .unwrap();
+
+        // The UI can move its cursor to Next without changing the plan's target.
+        let next_row = &before.plugins[1];
+        assert_eq!(next_row.name, "Next");
+        assert_eq!(plan.reload_name(), Some("Opening"));
+        assert_eq!(plan.lifecycle_name(), Some("Opening"));
+        for (after, original_bit) in [
+            (reload_catalog(&[("Replacement", "1"), ("Next", "1")]), None),
+            (reload_catalog(&[("Opening", "2"), ("Next", "1")]), Some(false)),
+            (reload_catalog(&[("Next", "1"), ("Opening", "1")]), Some(false)),
+        ] {
+            let Outcome::ReadbackMismatch(receipt) = plan.confirm_runtime_receipt(after, true)
+            else {
+                panic!("an earlier reload must not certify a changed catalog");
+            };
+            assert_eq!(receipt.name, "Opening");
+            assert_eq!(receipt.observed_disabled, original_bit);
+        }
+
+        // Moving just the UI selection does not invalidate genuine unchanged readback.
+        let Outcome::Verified(verified) = plan.confirm_runtime_receipt(before.clone(), true) else {
+            panic!("matching import with an unchanged catalog should verify");
+        };
+        assert_eq!(verified.plugins[1].name, next_row.name);
+        assert_eq!(plan.reload_name(), Some("Opening"));
+    }
+
+    #[test]
+    fn fresh_reload_plan_after_readback_drift_needs_its_own_import() {
+        let refreshed = reload_catalog(&[("Next", "2"), ("Opening", "1")]);
+        let fresh = refreshed
+            .plan(Change::Lifecycle(Target {
+                operation: Operation::Reload,
+                name: "Next".into(),
+                version: "2".into(),
+                root: false,
+                api: Some(1),
+            }))
+            .unwrap();
+
+        // A fresh read is not an import receipt for this explicit new plan.
+        let Outcome::ReadbackMismatch(receipt) = fresh.confirm_runtime_receipt(refreshed.clone(), false) else {
+            panic!("fresh readback without an import must not verify");
+        };
+        assert_eq!(receipt.name, "Next");
+        let Outcome::Verified(verified) = fresh.confirm_runtime_receipt(refreshed, true) else {
+            panic!("fresh matching import should verify");
+        };
+        assert_eq!(fresh.reload_name(), Some("Next"));
+        assert_eq!(verified.plugins[0].version.as_deref(), Some("2"));
+    }
+
     #[test]
     fn lifecycle_receipts_require_the_matching_event_exact_persistence_and_unchanged_siblings() {
         for operation in [Operation::Enable, Operation::Disable, Operation::Reload] {

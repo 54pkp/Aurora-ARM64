@@ -3213,4 +3213,93 @@ mod tests {
         assert_eq!(state.achievements.get(&B), Some(&(0, 1)), "B is still locked without its own list snapshot");
         assert_eq!(state.achievements.get(&A), Some(&(1, 1)));
     }
+
+    #[test]
+    fn m55n_boot_cap_after_screenshot_resume_and_same_key_new_game() {
+        let t0 = Instant::now() + Duration::from_secs(30);
+        let boot = |ms| Some(Duration::from_millis(ms));
+        let award = |body: &str, at| Achievement {
+            name: "Shared synthetic label".into(), icon: "same-icon".into(),
+            description: body.into(), unlocked: true, unlock_time: at,
+            ..Default::default()
+        };
+
+        // Real presentation admission and paint-clock methods receive the
+        // synthetic boot timestamp explicitly, even on a Windows test host.
+        // Neither elapsed wall time nor a fresh paint may renew a screen-
+        // shot-paused card's absolute admission bound after suspend.
+        let mut n = Notifications::default();
+        n.start_at(7, 100);
+        n.queue_completion_at(&award("old", 100), t0, Duration::ZERO, boot(100_000));
+        let second_at = t0 + Duration::from_secs(2);
+        n.queue_completion_at(&award("next", 102), second_at, Duration::ZERO, boot(102_000));
+        let first_paint = t0 + Duration::from_secs(16);
+        n.advance_with_boot_at(first_paint, true, boot(116_000));
+        let [first, second, empty] = n.visible_signature_with_boot_at(first_paint, boot(116_000));
+        assert!(first > 0 && second > first && empty == 0);
+        assert_eq!(n.active[0].begin_paint_with_boot_at(first_paint, boot(116_000)), Some(TOAST_DURATION));
+        assert_eq!(n.active[1].visible_until.get(), None);
+        let pause = first_paint + Duration::from_secs(1);
+        n.active[0].pause_for_screenshot_at(pause, boot(117_000));
+        assert_eq!(n.active[0].screenshot_remaining.get(), Some(Duration::from_secs(4)));
+
+        // Suspend compresses boot-time progression into a small monotonic
+        // step. The real fade clock resumes the 4s budget, but only 1ms of
+        // admission remains. The next frame cannot show the old card.
+        let resume = pause + Duration::from_millis(100);
+        assert_eq!(n.active[0].begin_paint_with_boot_at(resume, boot(119_999)), Some(Duration::from_secs(4)));
+        assert_eq!(n.active[0].remaining_at(resume, boot(119_999)), Duration::from_millis(1));
+        let cap = resume + Duration::from_millis(1);
+        assert_eq!(n.active[0].begin_paint_with_boot_at(cap, boot(120_000)), None);
+        assert_eq!(n.visible_signature_with_boot_at(cap, boot(120_000)), [second, 0, 0]);
+        n.advance_with_boot_at(cap, true, boot(120_000));
+        assert_eq!(n.active.len(), 1);
+        assert_eq!(n.active[0].id, second);
+        assert_eq!(n.active[0].achievement.description, "next");
+        assert_eq!(n.active[0].begin_paint_with_boot_at(cap, boot(120_000)), Some(TOAST_DURATION));
+        n.advance_with_boot_at(cap + Duration::from_millis(100), false, boot(120_100));
+        assert!(n.active.is_empty() && n.queue.is_empty() && n.waiting.is_empty());
+
+        // In a separate delivery lifecycle, use the exact stored and poll
+        // admission functions. A short cover retires the painted receipt,
+        // not its unpainted numeric sibling with the same full dedupe key.
+        let mut m = Notifications::default();
+        m.start_at(7, 200);
+        let a = m.session.unwrap().1;
+        let now = t0 + Duration::from_secs(25);
+        m.enqueue_stored_at(7, &[award("A first", 200)], now, 200);
+        m.enqueue_at(7, a, &[(17, award("A first", 200)), (18, award("A sibling", 200))], now, 200);
+        m.advance(now, true);
+        let [a_first, a_next, none] = m.visible_signature_at(now);
+        assert!(a_first > 0 && a_next > a_first && none == 0);
+        assert_eq!(m.active[0].begin_paint_at(now), Some(TOAST_DURATION));
+        let hidden = now + Duration::from_millis(250);
+        m.advance(hidden, false);
+        assert_eq!(m.queue.len(), 1);
+        assert_eq!(m.queue[0].id, a_next);
+        assert_eq!(m.queue[0].admitted, now);
+        let shown = hidden + Duration::from_millis(250);
+        m.enqueue_stored_at(7, &[award("A replay", 200)], shown, 200);
+        m.enqueue_at(7, a, &[(17, award("A replay", 200)), (18, award("A sibling replay", 200))], shown, 200);
+        m.advance(shown, true);
+        assert_eq!(m.visible_signature_at(shown), [a_next, 0, 0]);
+        assert_eq!(m.active[0].achievement.description, "A sibling");
+        assert_eq!(m.active[0].begin_paint_at(shown), Some(TOAST_DURATION));
+
+        // Same label, icon and numeric key in B are independent. A late
+        // return from A cannot consume B's new key even in the same second.
+        m.start_at(8, 201);
+        let b = m.session.unwrap().1;
+        m.enqueue_at(7, a, &[(17, award("A late", 201))], shown, 201);
+        m.enqueue_stored_at(7, &[award("A late", 201)], shown, 201);
+        m.enqueue_at(8, b, &[(17, award("B current", 201))], shown, 201);
+        m.enqueue_stored_at(8, &[award("B current", 201)], shown, 201);
+        m.advance(shown, true);
+        let [b_card, zero1, zero2] = m.visible_signature_at(shown);
+        assert!(b_card > a_next && zero1 == 0 && zero2 == 0);
+        assert_eq!(m.active[0].achievement.description, "B current");
+        assert_eq!(m.active[0].begin_paint_at(shown), Some(TOAST_DURATION));
+        assert_eq!(m.advance(shown + TOAST_DURATION, true), None);
+        assert!(m.active.is_empty() && m.queue.is_empty() && m.waiting.is_empty());
+    }
 }

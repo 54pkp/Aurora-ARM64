@@ -518,6 +518,103 @@ mod w42_storage_tests {
         assert_eq!(dir.read(id_a).unwrap(), other_game);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn w55o_native_publish_failure_keeps_same_caption_device_slots_retryable() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use vdf::controller::LayoutDocument;
+
+        let root = tempfile::tempdir().unwrap();
+        let slots = Directory::open(
+            root.path(),
+            &["controller-bindings", "655", "42", "custom"],
+            true,
+        )
+        .unwrap();
+        let xbox_id = "44444444444444444444444444444444.vdf";
+        let ps_id = "55555555555555555555555555555555.vdf";
+        let xbox = "\"controller_mappings\" { \"title\" \"Same caption\" \"controller_type\" \"controller_xboxone\" \"future_metadata\" \"X\" }\r\n";
+        let ps = "\"controller_mappings\" { \"title\" \"Same caption\" \"controller_type\" \"controller_ps4\" \"future_metadata\" \"P\" }\r\n";
+        slots.commit_new(xbox_id, xbox.as_bytes()).unwrap();
+        slots.commit_new(ps_id, ps.as_bytes()).unwrap();
+        let xbox_preview = LayoutDocument::parse(&slots.read(xbox_id).unwrap()).unwrap();
+        let ps_preview = LayoutDocument::parse(&slots.read(ps_id).unwrap()).unwrap();
+        assert_eq!(xbox_preview.title(), ps_preview.title());
+
+        // A live reader on Windows denies DELETE, so the real publish (not
+        // the earlier admission guard or byte comparison) must fail.
+        let reader = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(slots.path.join(xbox_id))
+            .unwrap();
+        let mut draft = xbox_preview.clone();
+        draft.set_title("Renamed Xbox");
+        let entered_publish = std::cell::Cell::new(false);
+        let failure = slots
+            .replace_checked_guarded(xbox_id, xbox, draft.write().as_bytes(), || {
+                entered_publish.set(true);
+                true
+            })
+            .unwrap_err();
+        assert!(entered_publish.get(), "{failure}");
+        assert!(failure.raw_os_error().is_some(), "{failure}");
+        assert_eq!(slots.read(xbox_id).unwrap(), xbox);
+        assert_eq!(slots.read(ps_id).unwrap(), ps);
+        assert_eq!(fs::read_dir(&slots.path).unwrap().count(), 2);
+
+        // Switching the selected source reuses neither the old ID nor its
+        // draft. The second device is still writable while the first is held.
+        let mut next = ps_preview;
+        next.set_title("Renamed PlayStation");
+        let encoded = next.write();
+        slots
+            .replace_checked(ps_id, ps, encoded.as_bytes())
+            .unwrap();
+        drop(reader);
+        drop(slots);
+        let slots = Directory::open(
+            root.path(),
+            &["controller-bindings", "655", "42", "custom"],
+            false,
+        )
+        .unwrap();
+        let persisted = LayoutDocument::parse(&slots.read(ps_id).unwrap()).unwrap();
+        assert_eq!(persisted, next);
+        assert_eq!(persisted.mappings().str("future_metadata"), Some("P"));
+        assert_eq!(
+            persisted.mappings().str("controller_type"),
+            Some("controller_ps4")
+        );
+        assert_eq!(slots.read(xbox_id).unwrap(), xbox);
+        assert_eq!(fs::read_dir(&slots.path).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn w55o_empty_snapshot_is_not_absent_or_a_valid_unbound_preview() {
+        use vdf::controller::LayoutDocument;
+
+        let root = tempfile::tempdir().unwrap();
+        let slots = Directory::open(root.path(), &["custom"], true).unwrap();
+        let occupied = "66666666666666666666666666666666.vdf";
+        let fresh = "77777777777777777777777777777777.vdf";
+        slots.commit_new(occupied, b"").unwrap();
+        let empty = slots.read(occupied).unwrap();
+        assert!(empty.is_empty());
+        assert!(LayoutDocument::parse(&empty).is_err());
+        let mut unbound = LayoutDocument::automatic();
+        unbound.set_title("Intentional unbound layout");
+        let raw = unbound.write();
+        assert!(slots.commit_new(occupied, raw.as_bytes()).is_err());
+        assert_eq!(slots.read(occupied).unwrap(), "");
+        slots.commit_new(fresh, raw.as_bytes()).unwrap();
+        let saved = LayoutDocument::parse(&slots.read(fresh).unwrap()).unwrap();
+        assert_eq!(saved, unbound);
+        assert_eq!(saved.title(), Some("Intentional unbound layout"));
+        assert_eq!(saved.overrides().count(), 0);
+        assert_eq!(fs::read_dir(&slots.path).unwrap().count(), 2);
+    }
+
     #[test]
     fn w42_contended_private_replace_fails_without_modifying_original() {
         let root = std::env::temp_dir().join(format!("w42-private-store-{}",crate::ipc::os_random_hex(16)));

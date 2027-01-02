@@ -1242,6 +1242,138 @@ mod transition_tests {
     }
 
     #[test]
+    fn w53_resume_chrome_clock_wake_rejects_late_output_and_admits_first_rotated_key() {
+        use super::{
+            DelayEdge, Duration, Input, Instant, WAKE_DEBOUNCE, WakeDebouncer, state::State,
+        };
+        use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect};
+        use tokio::sync::watch;
+
+        let t = Instant::now();
+        let mut state = State::default();
+        assert_eq!(state.snapshot(false), None);
+        let mut debounce = WakeDebouncer::default();
+        let mut clock = ClockOffsets::default();
+        clock.remember_valid(Some(10));
+        let (tx, mut gui) = watch::channel(InputStamp::default());
+        let input = Input(gui.clone());
+        let publish = |action| tx.send_modify(|stamp| stamp.invalidate(action));
+        let mut tracker = TransitionTracker::default();
+        let mut take = || {
+            let stamp = gui.borrow_and_update();
+            tracker.observe(stamp.has_changed(), *stamp)
+        };
+
+        let ctx = egui::Context::default();
+        ctx.data_mut(|data| data.insert_temp(egui::Id::NULL, input.clone()));
+        Input::install_output_gate(&ctx);
+        let key = |repeat| Event::Key {
+            key: Key::Enter,
+            physical_key: Some(Key::Enter),
+            pressed: true,
+            repeat,
+            modifiers: Modifiers::NONE,
+        };
+        let frame = |portrait, events| {
+            let size = if portrait {
+                egui::vec2(360.0, 640.0)
+            } else {
+                egui::vec2(640.0, 360.0)
+            };
+            let mut raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            Input::filter_wake_touches(&ctx, &mut raw, Input::output_blocked(&ctx));
+            let retained = raw.events.clone();
+            let mut pressed = false;
+            let mut output = ctx.run_ui(raw, |ui| {
+                ui.label("Resume chrome");
+                pressed |= ui.input(|i| i.key_pressed(Key::Enter));
+            });
+            crate::test_textures::finish_frame(&ctx, &mut output);
+            (pressed, retained)
+        };
+        let (pressed, _) = frame(false, vec![key(false)]);
+        assert!(pressed, "awake baseline did not receive Enter");
+
+        // First use the ordinary logind edges; the display from this wake
+        // will finish late, after the subsequent clock-only observation.
+        let (prepare, fd) = debounce.logind_signal(true, state.signal(true), t);
+        assert_eq!(fd, DelayEdge::None);
+        publish(prepare.unwrap());
+        assert_eq!(take().unwrap().action, Action::PrepareForSleep);
+        let wake = t + Duration::from_millis(1);
+        assert_eq!(
+            debounce.logind_signal(false, state.signal(false), wake),
+            (None, DelayEdge::Rearm)
+        );
+        let first_due = wake + WAKE_DEBOUNCE;
+        publish(debounce.poll_settled(first_due).unwrap());
+        assert_eq!(take().unwrap().action, Action::Resume);
+        assert_eq!(take(), None);
+        let previous = input.stamp();
+        Input::output_cleanup(&ctx, previous);
+
+        // Same live path as LoopTick::ClockCheck, now with a synthetic
+        // positive jump. It blocks immediately, but must not emit a wake
+        // until settled or take the late ordinary false as another resume.
+        let clock_at = first_due + Duration::from_millis(1);
+        assert!(debounce.observe_clock_offset(&mut clock, Some(2010), clock_at));
+        assert!(tx.send_if_modified(InputStamp::begin_clock_settle));
+        let _ = state.signal(false);
+        assert_eq!(take(), None);
+        let due = clock_at + WAKE_DEBOUNCE;
+        let last_false = due - Duration::from_millis(1);
+        assert_eq!(
+            debounce.logind_signal(false, state.signal(false), last_false),
+            (None, DelayEdge::None)
+        );
+        let (pressed, retained) = frame(true, vec![Event::WindowFocused(true), key(true)]);
+        assert!(!pressed);
+        assert_eq!(retained, vec![Event::WindowFocused(true)]);
+        assert_eq!(debounce.poll_settled(last_false), None);
+        let current_action = debounce.poll_settled(due);
+        assert_eq!(current_action, Some(Action::Resume));
+        publish(current_action.unwrap());
+        assert_eq!(
+            take(),
+            Some(Transition {
+                action: Action::Resume,
+                overtook_prepare: false
+            })
+        );
+        assert_eq!(take(), None);
+        let current = input.stamp();
+        assert_ne!(current, previous);
+
+        Input::output_cleanup(&ctx, current);
+        Input::output_witness(&ctx, current, false, true);
+        Input::output_witness(&ctx, previous, true, false);
+        assert!(
+            Input::output_blocked(&ctx),
+            "old output cannot unlock rotated chrome"
+        );
+        assert!(!Input::queued_native_edge_current(&ctx, Some(previous)));
+        Input::output_witness(&ctx, current, true, false);
+        assert!(Input::queued_native_edge_current(&ctx, Some(current)));
+        // An old held-key repeat and a real new down reach the same first
+        // open portrait frame. Keep only the fresh input, with no idle frame.
+        let (pressed, retained) = frame(true, vec![key(true), key(false)]);
+        assert!(pressed, "first fresh key was swallowed");
+        assert_eq!(retained, vec![key(false)]);
+        assert_eq!(
+            debounce.logind_signal(false, state.signal(false), due),
+            (None, DelayEdge::None)
+        );
+        assert_eq!(debounce.poll_settled(due + WAKE_DEBOUNCE), None);
+        assert_eq!(take(), None);
+        assert_eq!(input.stamp(), current);
+    }
+
+    #[test]
     fn w52_clock_settle_is_input_only_until_real_debounced_resume() {
         use super::{Duration, Instant, WAKE_DEBOUNCE, WakeDebouncer};
         let t = Instant::now();

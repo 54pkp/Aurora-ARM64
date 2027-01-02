@@ -1666,3 +1666,73 @@ fn m46a_security_summary_wraps_live_and_unavailable_notices_in_its_painted_row()
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn m55o_security_summary_reentry_remeasures_current_text_and_keeps_following_target_visible() {
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 1800.0));
+    let clip = Rect::from_min_max(pos2(20.0, 24.0), pos2(944.0, 1700.0));
+    let at = pos2(36.0, 42.0);
+    let longer = "Current display information with an unusually long translated notice; the next action row must remain visible after the text is remeasured for the resized page.";
+    let shorter = "New presentation";
+    let mut previous_height = 0.0;
+    // No action or credential is supplied. Change only render inputs and focus.
+    for (i, (width, unit, value, open, focused)) in [
+        (410.0, 1.0, shorter, false, false),
+        (280.0, 1.5, longer, true, true),
+        (280.0, 1.5, longer, false, false),
+        (410.0, 1.0, shorter, true, true),
+    ].into_iter().enumerate() {
+        let mut row = Rect::NOTHING;
+        let mut following = Rect::NOTHING;
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), ..Default::default()
+        }, |ui| {
+            let painter = ui.painter().with_clip_rect(clip);
+            row = w201_security_summary(&painter, at, width, unit, value, open, focused);
+            following = Rect::from_min_size(pos2(at.x, row.bottom() + 8.0 * unit),
+                vec2(width, 60.0 * unit));
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        assert!(clip.contains_rect(row));
+        assert!(clip.contains_rect(following));
+        let mut seen = 0;
+        for clipped in &out.shapes {
+            if let egui::Shape::Text(text) = &clipped.shape
+                && text.galley.job.text.contains(t!("Local PIN settings")) {
+                seen += 1;
+                assert!(text.galley.job.text.contains(value));
+                assert!(!text.galley.job.text.contains(if value == longer { shorter } else { longer }));
+                assert!(!text.galley.elided);
+                let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                assert!(row.expand(0.5).contains_rect(ink), "summary text must remain in its measured row: {row:?} vs {ink:?}");
+                assert!(clipped.clip_rect.expand(0.5).contains_rect(ink));
+                assert!(!ink.intersects(following), "following row must not be obscured");
+            }
+        }
+        assert_eq!(seen, 1);
+        if i == 0 { previous_height = row.height(); }
+        if i == 1 || i == 2 { assert!(row.height() > 84.0 * unit); }
+        if i == 3 { assert_eq!(row.height(), previous_height); }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m55o_presentation_focus_reentry_keeps_other_section_return_rows_out() {
+    let mut settings = SettingsState::default();
+    let first = Id::unique(("m55o-visual-fixture", SECURITY, 0));
+    let second = Id::unique(("m55o-visual-fixture", ACCOUNT, 1));
+    settings.section = SECURITY;
+    assert!(settings.restore_pin_row(SECURITY, first));
+    assert_eq!(settings.last_focus, Some(first));
+    settings.section = ACCOUNT;
+    assert!(settings.restore_pin_row(ACCOUNT, second));
+    assert!(!settings.restore_pin_row(SECURITY, first));
+    assert_eq!(settings.last_focus, Some(second));
+    settings.section = SECURITY;
+    assert!(settings.restore_pin_row(SECURITY, first));
+    assert!(!settings.restore_pin_row(ACCOUNT, second));
+    assert_eq!(settings.last_focus, Some(first));
+}

@@ -2614,3 +2614,100 @@ pub(super) fn desktop_settings_available(bp: &BigPicture, f: &Frame) -> bool {
     // settings even when a button with that key exists in an older row supplier.
     !client::STANDALONE_ARM && !bp.in_game() && !f.app.demo && !f.app.exiting
 }
+
+#[cfg(test)]
+#[test]
+fn m55o_scale_restore_and_language_receipt_are_independent_across_quick_changes() {
+    use crate::bigpicture::system::display_ergonomics::ViewScalePreference as View;
+    let ctx = egui::Context::default();
+    let screen = egui::Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(1100., 600.));
+    let keys = client::game_language::PLATFORM;
+    let english = i18n::Lang::English;
+    let french = i18n::Lang::French;
+    let long_key = "brazilian";
+    let english_index = keys.iter().position(|&key| key == "english").unwrap();
+    let long_index = keys.iter().position(|&key| key == long_key).unwrap();
+    let french_index = keys.iter().position(|&key| key == "french").unwrap();
+
+    for (legacy, before, after) in [(1.23, 2, 3), (1.42, 4, 5)] {
+        let manual = View::from_manual(legacy).unwrap();
+        let auto = manual.request_auto(true).unwrap();
+        assert_eq!(auto.request_auto(false), Some(manual));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            for scale in [1.0, 1.42, 1.5] {
+                let Row::Choice { wide_slider: Some(disabled), slider_fraction: Some(saved), value, .. } =
+                    display_view_slider(legacy, true, step_act(|_,_,_,_| {})) else { panic!("Display rail") };
+                assert_eq!(value, format!("{}%", (legacy*100.).round() as u32));
+                assert!(!disabled.enabled);
+                let field = egui::Rect::from_min_size(egui::pos2(25., 50.), egui::vec2(400., 28.*scale));
+                let geom = primitives::compute_sp_slider_geometry(field, saved, scale);
+                assert_eq!(settings_wide_slider_pick(disabled, Some(saved), field, scale, geom.track.right()), None);
+
+                let Row::Choice { wide_slider: Some(enabled), slider_fraction: Some(fraction), value, .. } =
+                    accessibility_view_slider(auto, step_act(|_,_,_,_| {})) else { panic!("Accessibility rail") };
+                assert_eq!(value, t!("Automatic"));
+                assert_eq!(fraction, saved);
+                assert!(enabled.enabled);
+                let geom = primitives::compute_sp_slider_geometry(field, fraction, scale);
+                for index in [before, after] {
+                    let x = geom.track.left() + geom.track.width() * index as f32 / 5.;
+                    let picked = settings_wide_slider_pick(enabled, Some(fraction), field, scale, x);
+                    assert_eq!(picked, Some(index));
+                    let next = accessibility_view_change(auto, ChoiceChange::Pick(picked.unwrap())).unwrap();
+                    assert_eq!(next, View::Manual(SIZES[index]));
+                    let Row::Choice { slider_fraction: Some(new_fraction), value, .. } =
+                        accessibility_view_slider(next, step_act(|_,_,_,_| {})) else { panic!() };
+                    assert!((new_fraction - index as f32 / 5.).abs() < 0.000_01);
+                    assert_eq!(value, format!("{}%", (SIZES[index]*100.).round() as u32));
+                    assert_eq!(next.request_auto(true).unwrap().request_auto(false), Some(next));
+                }
+
+                // 125% legacy text has its own even steps; at the same
+                // pointer fractions it must not inherit the uneven View steps.
+                let text = WideSlider { kind: WideSliderKind::TextScale,
+                    steps: TEXT_SCALE_STEPS.len(), enabled: true };
+                let text_track = primitives::compute_sp_slider_geometry(field, 0.5, scale).track;
+                for (index, pct) in [(2, 120), (3, 130)] {
+                    let x = text_track.left() + text_track.width() * index as f32 / 5.;
+                    let picked = settings_wide_slider_pick(text, Some(0.5), field, scale, x);
+                    assert_eq!(picked, Some(index));
+                    assert_eq!(TEXT_SCALE_STEPS[picked.unwrap()], pct);
+                    assert_ne!(pct, (SIZES[index]*100.).round() as u8);
+                }
+                assert_eq!(auto.request_auto(false), Some(manual));
+                // The language source survives rail changes; a runtime-only
+                // language keeps the translated UI independent of the saved key.
+                let Row::Choice { key, value, step, .. } =
+                    system_language_row_for(english, Some(long_key)) else { panic!("language row") };
+                assert_eq!(key, "gen-lang");
+                assert_eq!(value, "Português (Brasil)");
+                let menu = step.menu.unwrap();
+                assert_eq!(menu.selected, Some(long_index));
+                assert_eq!(menu.entries[long_index].0, long_key);
+                let galley = ui.painter().layout_no_wrap(value.clone(), egui::FontId::proportional(18.*scale), egui::Color32::WHITE);
+                assert!(galley.size().x < 300.*scale);
+                ui.painter().galley(egui::pos2(25., 180.), galley, egui::Color32::WHITE);
+                assert_eq!(system_language_choice(long_index, ChoiceChange::Pick(long_index)), None);
+                assert_eq!(system_language_choice(english_index, ChoiceChange::Pick(long_index)), Some((long_key, None)));
+                assert_eq!(system_language_choice(long_index, ChoiceChange::Pick(french_index)), Some(("french", Some(french))));
+                // IPC and local saved values may change independently during
+                // quick switches; the painted action cannot be replayed.
+                let receipt = |locale, ipc, saved, generation|
+                    system_language_receipt_current(english, Some(long_key), 31, locale, ipc, saved, generation);
+                assert!(receipt(english, Some(long_key), Some(long_key), 31));
+                assert!(!receipt(english, Some(long_key), Some("french"), 31));
+                assert!(!receipt(english, Some("french"), Some(long_key), 31));
+                assert!(!receipt(french, Some(long_key), Some(long_key), 31));
+                assert!(!receipt(english, Some(long_key), Some(long_key), 32));
+                // Returning after fully applied translated key starts on the
+                // new checked row, not the old unlocalized runtime candidate.
+                let Row::Choice { value, step, .. } =
+                    system_language_row_for(french, Some("french")) else { panic!() };
+                assert_eq!(value, french.native_name());
+                assert_eq!(step.menu.unwrap().selected, Some(french_index));
+            }
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        assert_eq!(auto.manual_restore_value(), legacy);
+    }
+}

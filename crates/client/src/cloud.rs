@@ -673,6 +673,16 @@ pub struct CloudRuntimeSummary {
     pub(crate) awaiting_queue_owner: bool,
 }
 
+fn runtime_cloud_report_admitted(before: &crate::State, report: &CloudReport, held: bool) -> bool {
+    if held && before.current_cloud_launch_review_scope(report).is_none() {
+        return false;
+    }
+    let app = report.app_id;
+    before.cloud_pending_readout_stamp(app).is_some()
+        || before.cloud_review_origins.get(&app).is_some_and(|(key, _)|
+            report.review.as_ref().is_some_and(|r| std::sync::Arc::ptr_eq(key, r)))
+}
+
 impl CloudRuntimeView {
     pub fn snapshot(&self) -> Option<CloudRuntimeSummary> {
         let cell = self.0.upgrade()?;
@@ -726,7 +736,14 @@ impl CloudRuntimeView {
                 if before.pending_cloud_read_matches(*owner, *epoch, *app_id, *read) => {
                 s.active.remove(app_id);
             }
-            Event::CloudReport { report, .. } if before.online() && report.app_id != 0 => {
+            Event::CloudReport { report, held_launch } if before.online() && report.app_id != 0 => {
+                // This observer runs before State::apply. An authenticated
+                // event can still be stale for an individual game's retired
+                // read or launch. Mirror State's exact report admission before
+                // allowing it to revive conflicts or replace the summary.
+                if !runtime_cloud_report_admitted(before, report, held_launch.is_some()) {
+                    return;
+                }
                 s.online = true;
                 s.active.remove(&report.app_id);
                 s.conflicts.remove(&report.app_id);
@@ -825,18 +842,26 @@ mod runtime_summary_tests {
         // ownership in this read generation nor an empty queue.
         view.observe(&st, &Event::CloudPendingOwned { owner: 7, apps: vec![] });
         assert!(view.snapshot().unwrap().pending.is_none());
-        view.observe(&st, &Event::CloudSyncing { app_id: 11 });
+        let begin = Event::CloudSyncing { app_id: 11 };
+        view.observe(&st, &begin);
+        st.apply(&begin);
         assert!(view.snapshot().unwrap().active.contains(&11));
-        view.observe(&st, &Event::CloudReport { report: CloudReport {
+        let failed = Event::CloudReport { report: CloudReport {
             app_id: 11, finished: 123, errors: vec![(String::new(), "failure".into())], ..Default::default()
-        }, held_launch: None });
+        }, held_launch: None };
+        view.observe(&st, &failed);
+        st.apply(&failed);
         let s = view.snapshot().unwrap();
         assert_eq!(s.last, Some((11, 123, CloudRunResult::Failed)));
         assert!(s.active.is_empty() && s.last_transfer.is_none());
         for (finished, uploaded) in [(124, 1), (130, 0)] {
-            view.observe(&st, &Event::CloudReport { report: CloudReport {
+            view.observe(&st, &begin);
+            st.apply(&begin);
+            let result = Event::CloudReport { report: CloudReport {
                 app_id: 11, finished, uploaded, ..Default::default()
-            }, held_launch: None });
+            }, held_launch: None };
+            view.observe(&st, &result);
+            st.apply(&result);
         }
         assert_eq!(view.snapshot().unwrap().last_transfer, Some((11, 124)));
         assert_eq!(view.snapshot().unwrap().last, Some((11, 130, CloudRunResult::Checked)));
@@ -846,6 +871,102 @@ mod runtime_summary_tests {
         assert!(view.snapshot().unwrap().active.is_empty());
         drop(cell);
         assert!(view.snapshot().is_none());
+    }
+
+
+    #[test]
+    fn m55o_retired_game_report_cannot_revive_conflict_or_replace_current_retry() {
+        let cell = Arc::new(Mutex::new(CloudRuntimeSummary { owner: 7, ..Default::default() }));
+        let view = CloudRuntimeView(Arc::downgrade(&cell));
+        let mut st = State::default();
+        let emit = |st: &mut State, ev: Event| {
+            view.observe(st, &ev);
+            st.apply(&ev);
+        };
+        emit(&mut st, Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        emit(&mut st, Event::Link(Link::Online));
+        // State accepts this cancellation/retirement, not a fabricated finish.
+        emit(&mut st, Event::LaunchEpoch { owner: 7, epoch: 9 });
+        emit(&mut st, Event::CloudSyncing { app_id: 11 });
+        emit(&mut st, Event::CloudQuotaReadStarted { owner: 7, epoch: 9, app_id: 11, read: 21 });
+        emit(&mut st, Event::CloudExitUploadRetired { owner: 7, epoch: 9, app_id: 11, read: 21 });
+        assert!(st.cloud_pending_readout_stamp(11).is_none());
+        assert!(!view.snapshot().unwrap().active.contains(&11));
+        emit(&mut st, Event::CloudSyncing { app_id: 22 });
+        let b_review = Arc::new(());
+        let conflict = CloudConflict { name: "fixture-slot".into(), local_time: 1, local_size: 20, cloud_time: 2, cloud_size: 30 };
+        let b = CloudReport {
+            app_id: 22, finished: 120, review: Some(b_review.clone()), conflicts: vec![conflict.clone()], ..Default::default()
+        };
+        emit(&mut st, Event::CloudReport { report: b.clone(), held_launch: None });
+        let current = view.snapshot().unwrap();
+        assert_eq!(current.last, Some((22, 120, CloudRunResult::Conflicts)));
+        assert_eq!(current.conflicts, [22].into_iter().collect());
+        // These are two possible late A responses to a read that no longer
+        // has a live begin or matching reviewed origin.
+        emit(&mut st, Event::CloudReport { report: CloudReport {
+            app_id: 11, finished: 121, conflicts: vec![conflict], ..Default::default()
+        }, held_launch: None });
+        let after_conflict = view.snapshot().unwrap();
+        assert_eq!(after_conflict.last, current.last);
+        assert_eq!(after_conflict.conflicts, current.conflicts);
+        emit(&mut st, Event::CloudReport { report: CloudReport {
+            app_id: 11, finished: 122, uploaded: 1, ..Default::default()
+        }, held_launch: None });
+        let after = view.snapshot().unwrap();
+        assert_eq!(after.last, current.last);
+        assert_eq!(after.last_transfer, current.last_transfer);
+        assert_eq!(after.conflicts, current.conflicts);
+        assert!(st.cloud.get(&11).is_none());
+        assert!(Arc::ptr_eq(st.cloud[&22].review.as_ref().unwrap(), &b_review));
+        // A genuinely started new A operation still contributes to summary
+        // without replacing B's exact review.
+        emit(&mut st, Event::CloudSyncing { app_id: 11 });
+        emit(&mut st, Event::CloudReport { report: CloudReport {
+            app_id: 11, finished: 123, uploaded: 1, ..Default::default()
+        }, held_launch: None });
+        let fresh = view.snapshot().unwrap();
+        assert_eq!(fresh.last_transfer, Some((11, 123)));
+        assert_eq!(fresh.conflicts, [22].into_iter().collect());
+        assert!(Arc::ptr_eq(st.cloud[&22].review.as_ref().unwrap(), &b_review));
+    }
+
+
+    #[test]
+    fn m55o_report_origin_can_publish_but_wrong_held_terminal_cannot_spend_new_read() {
+        let cell = Arc::new(Mutex::new(CloudRuntimeSummary { owner: 7, ..Default::default() }));
+        let view = CloudRuntimeView(Arc::downgrade(&cell));
+        let mut st = State::default();
+        let emit = |st: &mut State, ev: Event| {
+            view.observe(st, &ev);
+            st.apply(&ev);
+        };
+        emit(&mut st, Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        emit(&mut st, Event::Link(Link::Online));
+        emit(&mut st, Event::LaunchEpoch { owner: 7, epoch: 9 });
+        emit(&mut st, Event::CloudSyncing { app_id: 11 });
+        let stale = Arc::new(());
+        // A held result without the actor-issued current launch scope is
+        // stale even while the same AppID has an open new manual read.
+        emit(&mut st, Event::CloudReport { report: CloudReport {
+            app_id: 11, finished: 120, review: Some(stale.clone()), ..Default::default()
+        }, held_launch: Some(crate::LaunchArgs::user(String::new())) });
+        assert!(st.cloud_pending_readout_stamp(11).is_some());
+        assert_eq!(view.snapshot().unwrap().active, [11].into_iter().collect());
+        assert!(view.snapshot().unwrap().last.is_none());
+        let current = Arc::new(());
+        let report = CloudReport { app_id: 22, finished: 121, review: Some(current.clone()), conflicts: vec![
+            CloudConflict { name: "fixture-slot".into(), local_time: 1, local_size: 20, cloud_time: 2, cloud_size: 30 }
+        ], ..Default::default() };
+        // Exact reviewed non-held origin remains an admitted alternative
+        // to a pending read; an unrelated Arc and app cannot substitute.
+        emit(&mut st, Event::CloudReviewOrigin { owner: 7, epoch: 9, app_id: 22, report: current.clone(), origin: None });
+        emit(&mut st, Event::CloudReport { report: CloudReport { review: Some(stale), ..report.clone() }, held_launch: None });
+        assert!(view.snapshot().unwrap().last.is_none());
+        emit(&mut st, Event::CloudReport { report, held_launch: None });
+        assert_eq!(view.snapshot().unwrap().last, Some((22, 121, CloudRunResult::Conflicts)));
+        assert!(Arc::ptr_eq(st.cloud[&22].review.as_ref().unwrap(), &current));
+        assert!(view.snapshot().unwrap().active.contains(&11));
     }
 
     #[test]
@@ -2117,6 +2238,17 @@ fn batch_ready(report: &CloudReport) -> bool {
     report.errors.is_empty() && report.conflicts.is_empty()
 }
 
+// Keep the full preview observation bound to the exact Review even when a
+// selected subset is priced separately. Only a current cloud-side selection
+// can be stopped by this preflight; a prior game's failed probe is not one.
+fn restore_preflight_requires_refresh(
+    review: &mut Review, observation: Option<space::Observation>,
+    actual: model::RestoreSpace, selected_cloud: bool,
+) -> bool {
+    let changed = review.record_restore_observation(observation);
+    selected_cloud && (changed || actual.insufficient())
+}
+
 const CANCELLED: &str = "Steam Cloud sync stopped because the session or settings changed.";
 
 fn still_allowed(valid: &(dyn Fn() -> bool + Sync)) -> Result<(), String> {
@@ -2994,8 +3126,7 @@ async fn sync_reviewed_inner_with_quota(
             report.errors.push((String::new(), e));
             return report;
         }
-        let capacity_changed = review.record_restore_observation(observation);
-        if selected.is_some() && (capacity_changed || actual.insufficient()) {
+        if restore_preflight_requires_refresh(review, observation, actual, selected.is_some()) {
             // Changed volume / material capacity requires another decision,
             // even if a new restore would fit. No transfer, journal mutation
             // or rollback copy has begun. Publish the full fresh comparison.
@@ -7019,5 +7150,60 @@ mod tests {
         assert_eq!(std::fs::read(&slot_a_path).unwrap(), cloud_a);
         assert_eq!(std::fs::read(&local_b_path).unwrap(), local_b);
 
+    }
+}
+
+#[cfg(test)]
+mod m55o_restore_choice_tests {
+    use super::*;
+
+    #[test]
+    fn m55o_cancelled_probe_and_cross_game_receipt_do_not_block_verified_subset() {
+        let target = |app| Target { app_id: app, steam_id: 7, install_dir: PathBuf::from("fixture/shared"),
+            steam_root: None, config: None, cell_id: 0, prefix_user: None };
+        let row = CloudConflict { name: "fixture-slot".into(), local_time: 1, local_size: 20, cloud_time: 2, cloud_size: 30 };
+        let remote = RemoteFile { raw: row.name.clone(), sha: "b".repeat(40), time: 2, size: 30, size_reported: true };
+        let other = CloudConflict { name: "unselected-slot".into(), local_time: 1, local_size: 1, cloud_time: 2, cloud_size: 1 };
+        let other_remote = RemoteFile { raw: other.name.clone(), sha: "d".repeat(40), time: 2, size: 1, size_reported: true };
+        let observe = |r: &mut Review| {
+            assert!(r.observe(&row, Path::new("fixture/shared/slot"), &"a".repeat(40), &remote, None, &[]));
+            assert!(r.observe(&other, Path::new("fixture/unavailable/slot"), &"c".repeat(40), &other_remote, None, &[]));
+        };
+        let mut a = Review::new(&target(11), None, None);
+        observe(&mut a);
+        assert!(!restore_preflight_requires_refresh(&mut a, None, model::RestoreSpace::Unknown, false));
+        let mut a_report = CloudReport { app_id: 11, conflicts: vec![row.clone(), other.clone()], ..Default::default() };
+        let a = a.publish(&mut a_report).expect("old review");
+        assert_eq!(a_report.restore_space(), Some(model::RestoreSpace::Unknown));
+        assert_eq!(a.resolve_choice(Mode::Sync, &ConflictChoice::Cancel), review::ResolutionPlan::Cancelled);
+
+        // An old A receipt is not a B answer even if names, paths, bytes
+        // and timestamps are identical. It cannot authorize or price B.
+        let mut wrong = Review::new(&target(22), Some(a), a_report.review.as_ref());
+        observe(&mut wrong);
+        assert_eq!(wrong.resolve_choice(Mode::Sync, &ConflictChoice::KeepCloud), review::ResolutionPlan::Refresh);
+        let mut b = Review::new(&target(22), None, None);
+        observe(&mut b);
+        // Full preview unavailable; an actual selected subset can still
+        // have sufficient measured capacity from its own current parents.
+        assert!(!restore_preflight_requires_refresh(&mut b, None, model::RestoreSpace::Unknown, false));
+        let mut b_report = CloudReport { app_id: 22, conflicts: vec![row.clone(), other.clone()], ..Default::default() };
+        let b = b.publish(&mut b_report).expect("fresh B review");
+        assert!(!std::sync::Arc::ptr_eq(a_report.review.as_ref().unwrap(), b_report.review.as_ref().unwrap()));
+        let mut accepted = Review::new(&target(22), Some(b), b_report.review.as_ref());
+        observe(&mut accepted);
+        let choice = ConflictChoice::PerFile { keep_local: vec![other.name.clone()], keep_cloud: vec![row.name.clone()] };
+        assert_eq!(accepted.resolve_choice(Mode::Sync, &choice),
+            review::ResolutionPlan::Apply { keep_local: vec![other.name.clone()], keep_cloud: vec![row.name.clone()] });
+        assert!(!restore_preflight_requires_refresh(&mut accepted, None,
+            model::RestoreSpace::Measured { required: 50, available: 50 }, true));
+        // The same current selection, one byte short, must still be held.
+        assert!(restore_preflight_requires_refresh(&mut accepted, None,
+            model::RestoreSpace::Measured { required: 50, available: 49 }, true));
+        // A restore-space warning does not prohibit choosing the local side.
+        assert_eq!(accepted.resolve_choice(Mode::Sync, &ConflictChoice::KeepLocal),
+            review::ResolutionPlan::Apply { keep_local: vec![row.name, other.name], keep_cloud: vec![] });
+        assert!(!restore_preflight_requires_refresh(&mut accepted, None,
+            model::RestoreSpace::Measured { required: 50, available: 49 }, false));
     }
 }

@@ -186,10 +186,45 @@ impl ActiveDownload {
     }
 }
 
+struct QueryState {
+    query: UgcQuery,
+    items: Vec<UgcItem>,
+    active_call: Option<u64>,
+}
+
+impl QueryState {
+    fn new(query: UgcQuery) -> Self {
+        Self { query, items: Vec::new(), active_call: None }
+    }
+
+    fn edit(&mut self, f: impl FnOnce(&mut UgcQuery)) {
+        f(&mut self.query);
+        self.items.clear();
+        self.active_call = None;
+    }
+
+    fn start(&mut self, call: u64) -> UgcQuery {
+        self.items.clear();
+        self.active_call = Some(call);
+        self.query.clone()
+    }
+
+    fn accept(&mut self, call: u64, eresult: i32, items: Vec<UgcItem>) -> bool {
+        if self.active_call != Some(call) {
+            return false;
+        }
+        self.active_call = None;
+        if eresult == OK {
+            self.items = items;
+        }
+        true
+    }
+}
+
 #[derive(Default)]
 struct Ugc {
     next: u64,
-    queries: HashMap<u64, (UgcQuery, Vec<UgcItem>)>,
+    queries: HashMap<u64, QueryState>,
     updates: HashMap<u64, UpdateState>,
     subscribed: Option<Vec<u64>>,
     /// In-flight item attempts; installation facts are stored separately.
@@ -219,15 +254,15 @@ fn new_query(q: UgcQuery) -> u64 {
     let h = u.next;
     u.next += 1;
     let language = lock().session.as_ref().map(|s| s.game_language.clone()).unwrap_or_default();
-    u.queries.insert(h, (UgcQuery { language, ..q }, Vec::new()));
+    u.queries.insert(h, QueryState::new(UgcQuery { language, ..q }));
     h
 }
 
-/// Change a query that hasn't been sent; false for a bad handle.
+/// Editing a query invalidates results and any older in-flight read.
 fn with_query(h: u64, f: impl FnOnce(&mut UgcQuery)) -> bool {
     match u().queries.get_mut(&h) {
-        Some((q, _)) => {
-            f(q);
+        Some(q) => {
+            q.edit(f);
             true
         }
         None => false,
@@ -265,17 +300,27 @@ fn query_completed(h: u64, eresult: i32, returned: u32, total: u32, cursor: &str
 }
 
 extern "C" fn send_query(_t: This, h: u64) -> u64 {
-    let Some(q) = u().queries.get(&h).map(|(q, _)| q.clone()) else { return 0 };
-    let call = lock().new_call();
+    let (call, q) = {
+        let mut g = u();
+        let Some(entry) = g.queries.get_mut(&h) else { return 0 };
+        let call = lock().new_call();
+        (call, entry.start(call))
+    };
     std::thread::spawn(move || {
         let (eresult, total, items, cursor) = match crate::ipc::request(Request::UgcQuery(Box::new(q))) {
             Some(Reply::UgcResults { eresult, total, items, cursor }) => (eresult, total, items, cursor),
             _ => (FAIL, 0, Vec::new(), String::new()),
         };
         let n = items.len() as u32;
-        if let Some(e) = u().queries.get_mut(&h) {
-            e.1 = items;
-        }
+        // Serialize publication and the callback with edits/re-submissions. A
+        // superseded call must not advertise successful, readable results.
+        let mut g = u();
+        let accepted = g.queries.get_mut(&h).is_some_and(|e| e.accept(call, eresult, items));
+        let (eresult, n, total, cursor) = if accepted && eresult == OK {
+            (eresult, n, total, cursor)
+        } else {
+            (if accepted { eresult } else { FAIL }, 0, 0, String::new())
+        };
         crate::log!("ugc: query {h}: result {eresult}, {n} of {total}");
         lock().complete(call, QUERY_COMPLETED, query_completed(h, eresult, n, total, &cursor), eresult != OK);
     });
@@ -284,7 +329,7 @@ extern "C" fn send_query(_t: This, h: u64) -> u64 {
 
 /// A result of a finished query.
 fn item_of(h: u64, i: u32) -> Option<UgcItem> {
-    u().queries.get(&h)?.1.get(i as usize).cloned()
+    u().queries.get(&h)?.items.get(i as usize).cloned()
 }
 
 /// SteamUGCDetails_t (Windows packing).
@@ -1194,13 +1239,36 @@ mod tests {
     }
 
     #[test]
+    fn m55o_query_generation_rejects_late_filters_and_retries() {
+        let mut q = QueryState::new(UgcQuery { consumer_app: 42, ..Default::default() });
+        let row = |id| UgcItem { id, consumer_app: 42, ..Default::default() };
+        let first = q.start(1);
+        q.edit(|q| q.search = "new".into());
+        assert!(!q.accept(1, OK, vec![row(10)]));
+        assert!(q.items.is_empty());
+        let second = q.start(2);
+        assert_eq!((first.search.as_str(), second.search.as_str(), second.consumer_app), ("", "new", 42));
+        q.start(3);
+        assert!(q.accept(3, OK, vec![row(30)]));
+        assert!(!q.accept(2, OK, vec![row(20)]));
+        assert_eq!(q.items[0].id, 30);
+        assert!(!q.accept(3, OK, vec![row(99)]));
+        q.start(4);
+        assert!(q.accept(4, FAIL, vec![row(40)]));
+        assert!(q.items.is_empty());
+        q.start(5);
+        assert!(q.accept(5, OK, vec![row(50)]));
+        assert_eq!(q.items[0].id, 50);
+    }
+
+    #[test]
     fn query_builder() {
         let h = create_all_page(std::ptr::null_mut(), 0, 0, 480, 480, 1);
         let tag = c"Maps";
         assert!(add_required_tag(std::ptr::null_mut(), h, tag.as_ptr()));
         assert!(only_ids(std::ptr::null_mut(), h, true));
         assert!(!only_ids(std::ptr::null_mut(), h + 1000, true));
-        let q = u().queries[&h].0.clone();
+        let q = u().queries[&h].query.clone();
         assert_eq!((q.kind, q.consumer_app, q.required_tags.as_slice(), q.only_ids), (1, 480, &["Maps".to_string()][..], true));
         assert!(release(std::ptr::null_mut(), h));
     }
