@@ -229,6 +229,81 @@ class ImpactTests(unittest.TestCase):
         docs = self.commit()
         self.assertEqual(impact.independent(self.root, global_head, docs), [])
 
+    def test_resume_real_client_and_probe_inputs_not_just_copied_spans(self):
+        # test_odin3_resume.py depends on real_client::{Event, State}, whose
+        # native ARM64 dependency closure includes download::lepton, the client
+        # Cargo graph and its build inputs. The probe directly imports root
+        # scale logic and test_textures rather than the rest of desktop UI.
+        required = (
+            "crates/client/src/download/lepton.rs",
+            "crates/client/src/lib.rs",
+            "crates/client/Cargo.toml",
+            "crates/auth/src/lib.rs",
+            "crates/depot/src/lib.rs",
+            "crates/local/src/lib.rs",
+            "crates/net/src/lib.rs",
+            "crates/proto/build.rs",
+            "crates/proto/protos/webui/service_familygroups.proto",
+            "crates/vdf/Cargo.toml",
+            "crates/voice/src/lib.rs",
+            "crates/model/src/lib.rs",
+            "crates/i18n/locales/zh-CN.toml",
+            "apps/desktop/src/bigpicture/mod.rs",
+            "apps/desktop/src/test_textures.rs",
+            "vendor/epaint/Cargo.toml",
+        )
+        prev = self.base
+        for path in required:
+            with self.subTest(path=path):
+                self.put(path, "fixture change\n")
+                head = self.commit()
+                self.assertIn("resume", impact.independent(self.root, prev, head))
+                prev = head
+        # Manifest/lock/config changes remain inputs of every independent suite.
+        for path in ("Cargo.toml", "Cargo.lock", ".cargo/config.toml"):
+            with self.subTest(path=path):
+                self.put(path, "manifest fixture\n")
+                head = self.commit()
+                self.assertEqual(impact.independent(self.root, prev, head),
+                                 ["decky", "resume", "headless"])
+                prev = head
+
+    def test_resume_dependency_deleted_or_renamed_both_directions(self):
+        dep = "crates/client/src/download/lepton.rs"
+        self.put(dep, "unchanged bytes\n")
+        occupied = self.commit()
+        self.git("rm", "--", dep)
+        removed = self.commit()
+        self.assertEqual(impact.independent(self.root, occupied, removed), ["resume", "headless"])
+        self.put(dep, "unchanged bytes\n")
+        restored = self.commit()
+        # Rename away from the dependency namespace; --no-renames includes
+        # the deleted source path even when destination bytes are identical.
+        (self.root / "docs").mkdir(exist_ok=True)
+        self.git("mv", "--", dep, "docs/lepton.rs")
+        moved_out = self.commit()
+        self.assertEqual(impact.independent(self.root, restored, moved_out), ["resume", "headless"])
+        self.git("mv", "--", "docs/lepton.rs", dep)
+        moved_in = self.commit()
+        self.assertEqual(impact.independent(self.root, moved_out, moved_in), ["resume", "headless"])
+
+    def test_resume_does_not_replay_unrelated_desktop_or_crates(self):
+        for path, expected in (
+            ("apps/desktop/src/bigpicture/steam_ui/content_transition.rs", ["headless"]),
+            ("crates/store/src/lib.rs", ["headless"]),
+            ("crates/plugins/src/lib.rs", ["decky"]),
+            ("crates/clientish/src/lib.rs", []),
+            ("vendor/epaintish/src/lib.rs", []),
+            ("packaging/odin3/experiments/sway-1.12-odin-sdr-tear.patch", []),
+            ("tools/test_odin3_game_capture.py", []),
+            ("docs/resume_notes.md", []),
+        ):
+            with self.subTest(path=path):
+                self.put(path, "unrelated change\n")
+                head = self.commit()
+                self.assertEqual(impact.independent(self.root, self.base, head), expected)
+                self.base = head
+
     def test_resume_names_not_selected_via_global_prefix(self):
         self.put("Cargo.toml", "# manifest change\n")
         head = self.commit()

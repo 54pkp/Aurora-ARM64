@@ -46,10 +46,19 @@ GLOBAL = ("Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml", "
 DECKY = ("tools/odin3-decky-host-check/", "tools/odin3-decky-", "apps/desktop/src/bigpicture/quick_access/decky",
          "apps/desktop/src/bigpicture/quick_access/framegen_status", "apps/desktop/src/bigpicture/system/process_guard",
          "crates/model/", "crates/i18n/", "crates/plugins/", ".github/workflows/odin3-decky-webkit.yml")
+# The isolated resume stub re-exports real_client::{Event, State}; on Linux
+# ARM64 the real client also compiles download::lepton. Track the full local
+# client Cargo dependency closure (including manifests, build inputs and
+# non-Rust assets), not merely the source spans copied into the stub.
+# test_odin3_resume.py also copies test_textures and extracts root-scale logic
+# from bigpicture/mod.rs. Keep unrelated desktop UI and crates out.
 RESUME = ("tools/test_odin3_resume.py", "tools/odin3-resume", "apps/desktop/src/odin_resume",
-          "apps/desktop/src/main.rs", "apps/desktop/src/odin_sway/output_mode/internal",
-          "apps/desktop/src/bigpicture/system", "crates/client/src/perf_profile", "crates/model/",
-          "crates/i18n/", "vendor/epaint")
+          "apps/desktop/src/main.rs", "apps/desktop/src/test_textures.rs",
+          "apps/desktop/src/odin_sway/output_mode/internal",
+          "apps/desktop/src/bigpicture/system", "apps/desktop/src/bigpicture/mod.rs",
+          "crates/client/", "crates/auth/", "crates/depot/", "crates/local/", "crates/net/",
+          "crates/proto/", "crates/vdf/", "crates/voice/", "crates/model/", "crates/i18n/",
+          "vendor/epaint")
 HEADLESS = ("tools/steam-ui-headless/", "apps/desktop/src/bigpicture", "apps/desktop/src/app",
             "apps/desktop/src/shell.rs", "apps/desktop/src/builtin/", "apps/desktop/src/overlay",
             "apps/desktop/Cargo.toml", "crates/client/", "crates/model/", "crates/i18n/",
