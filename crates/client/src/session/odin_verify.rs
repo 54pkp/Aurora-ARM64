@@ -434,7 +434,10 @@ mod tests {
             start_worker(42, fresh.clone(), Arc::new(|_| {}), None, tx, |worker| {
                 worker.total_bytes.store(8, Ordering::Release);
                 worker.done_bytes.store(8, Ordering::Release);
-                VerifyReport { files: 1, ok: 1, ..Default::default() }
+                let mut report = VerifyReport::default();
+                report.files = 1;
+                report.ok = 1;
+                report
             });
             let (app, owner, report, _) = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
             assert_eq!(app, 42);
@@ -462,7 +465,10 @@ mod tests {
                 entered.send(()).unwrap();
                 wait.recv().unwrap();
                 stopped.send(worker.cancel.load(Ordering::Acquire)).unwrap();
-                VerifyReport { files: 1, ok: 1, ..Default::default() }
+                let mut report = VerifyReport::default();
+                report.files = 1;
+                report.ok = 1;
+                report
             });
             tokio::time::timeout(Duration::from_secs(3), running).await.unwrap().unwrap();
             let first = tokio::time::timeout(Duration::from_secs(3), samples.recv()).await.unwrap().unwrap();

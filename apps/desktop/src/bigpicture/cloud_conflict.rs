@@ -8850,9 +8850,10 @@ mod tests {
         ] {
             crate::builtin::with_language(lang, || {
                 for choice in [UseCloudWithBackup, KeepLocalUpload] {
-                    for change in 0..4 {
+                    for change in 0..5 {
                         let mut old = w46_compare_fixture();
-                        old.bind_restore_space(Measured { required: 8_192, available: 65_536 });
+                        let original_space = Measured { required: 8_192, available: 65_536 };
+                        old.bind_restore_space(original_space);
                         let mut next = old.clone();
                         match change {
                             0 => next.conflicts[0].local_time += 1,
@@ -8861,15 +8862,29 @@ mod tests {
                                 next.files[0].time += 1;
                             }
                             2 => next.bind_restore_space(Measured { required: 12_288, available: 65_536 }),
-                            // The backend can renew the compared content without changing any
-                            // displayed metadata, path, or measured rectangle.
-                            _ => next.review = Some(Arc::new(())),
+                            3 => {
+                                // Equal measurements on separate reviews must come from separate
+                                // observations. An old receipt cannot follow an opaque renewal.
+                                next.review = Some(Arc::new(()));
+                                assert_eq!(next.restore_space(), None);
+                                next.bind_restore_space(original_space);
+                            }
+                            // Same review and required bytes, with a material available-space
+                            // change that leaves both versions eligible once reviewed afresh.
+                            4 => next.bind_restore_space(Measured { required: 8_192, available: 49_152 }),
+                            _ => unreachable!(),
                         }
                         assert!(report_ready(&old) && report_ready(&next));
-                        assert_eq!(same_live_report(&old, &next), change == 2);
-                        if change == 3 {
+                        assert_eq!(same_live_report(&old, &next), matches!(change, 2 | 4));
+                        if matches!(change, 3 | 4) {
                             assert!(same_review_rows(&old, &next));
+                        }
+                        if change == 3 {
                             assert_eq!(old.restore_space(), next.restore_space());
+                        }
+                        if change == 4 {
+                            assert_eq!(next.restore_space(),
+                                Some(Measured { required: 8_192, available: 49_152 }));
                         }
 
                         let mut modal = ReviewModal::default();
@@ -8995,6 +9010,8 @@ mod tests {
                         assert!(!modal.session.as_ref().unwrap().admits_dispatch(choice, 7, true, Some(&next)));
                         frame += 1;
                         modal.open_manual(7, 440, dir, next.clone(), DriveLocation::Internal, frame);
+                        assert_eq!(modal.session.as_ref().unwrap().report.restore_space(),
+                            next.restore_space());
                         let refreshed = pass(&mut modal, frame, vec![], &press(Press::A));
                         assert_eq!((refreshed.1, refreshed.2, refreshed.3), (None, cancel, None));
                         assert!(!refreshed.0.iter().any(|(control, _)| *control == Continue));

@@ -718,12 +718,12 @@ mod m50f_controller_host_tests {
     fn w53_overview_localized_rear_grid_owns_binding_and_gear_after_bank_change() {
         use super::controller::{
             ActionSetPill, ControllerInputPreference, ControllerOverviewAction as Action,
-            ControllerOverviewModel, ControllerQuickSummary, RearBindingOrigin,
+            ControllerOverviewModel, ControllerQuickSummary, PaddleSource, RearBindingOrigin,
             draw_controller_overview_mode, overview_action_set_id, overview_paddle_id,
         };
         use crate::bigpicture::focus::Focus;
         use crate::test_textures::last_pass_widget;
-        use egui::Id;
+        use egui::{Event, Id, Modifiers, PointerButton};
 
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1120.0, 1280.0));
         let bank_ids = [Id::new("synthetic-safe-bank-a"), Id::new("synthetic-safe-bank-b")];
@@ -740,6 +740,36 @@ mod m50f_controller_host_tests {
         let mut textures = FrameTextures::default();
         let mut focus = Focus::default();
         let mut rear_rows = Vec::new();
+        let mut time = 1.0;
+        let mut frame = |model: &ControllerOverviewModel<'_>, confirm: Option<Id>, events: Vec<Event>| {
+            time += 0.1;
+            let mut intents = Vec::new();
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, time: Some(time), events, ..Default::default()
+            }, |ui| {
+                if let Some(id) = confirm {
+                    focus.current = Some(id);
+                }
+                focus.begin(ui, None, confirm.is_some());
+                let (_, intent, _) = draw_controller_overview_mode(ui, &mut focus, screen, 0.0, 1.5, model, None);
+                intents.extend(intent);
+            });
+            textures.finish(&mut output);
+            (output, intents)
+        };
+        let pointer = |pos, pressed| vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+        ];
+        let center = |id| {
+            let widget = last_pass_widget(&ctx, id).expect("registered visible control");
+            assert!(widget.enabled);
+            assert_eq!(widget.interact_rect, widget.rect, "complete hit target");
+            assert!(screen.contains_rect(widget.interact_rect));
+            widget.interact_rect.center()
+        };
+        let mut selected_by_click = None;
+        let mut retired_bank_contact = None;
 
         for (active, select, labels) in [(0, 1, short), (1, 0, long), (0, 1, short)] {
             let model = ControllerOverviewModel {
@@ -763,17 +793,28 @@ mod m50f_controller_host_tests {
                     active_action_set: Some(active),
                 }),
             };
-            let mut actual_intent = None;
-            let mut output = ctx.run_ui(egui::RawInput {
-                screen_rect: Some(screen), focused: true, ..Default::default()
-            }, |ui| {
-                focus.current = Some(overview_action_set_id(model.app_id, Some(bank_ids[select])));
-                focus.begin(ui, None, true);
-                let (_, intent, _) = draw_controller_overview_mode(ui, &mut focus, screen, 0.0, 1.5, &model, None);
-                actual_intent = intent;
-            });
-            textures.finish(&mut output);
-            assert_eq!(actual_intent, Some(Action::SelectActionSet(Some(bank_ids[select]))));
+            if let Some(selected) = selected_by_click {
+                assert_eq!(bank_ids[active], selected, "paint the bank selected on the previous projection");
+            }
+            let select_id = overview_action_set_id(model.app_id, Some(bank_ids[select]));
+            let expected_select = Action::SelectActionSet(Some(bank_ids[select]));
+            // No previous witness for this projection, even if its focus ID
+            // was registered under the previous bank. Do not accept stale A.
+            assert!(frame(&model, Some(select_id), vec![]).1.is_empty(),
+                "bank {active}: A must not reuse an unpainted or previous-bank witness");
+            let retired = retired_bank_contact.take();
+            if let Some((_, old_center)) = retired {
+                // Release the outgoing-bank pointer without a fresh down in
+                // this bank. Held-input paint need not expose live widgets.
+                assert!(frame(&model, None, pointer(old_center, false)).1.is_empty(),
+                    "bank {active}: an old-bank pointer up must not select");
+            }
+            assert!(frame(&model, None, vec![]).1.is_empty());
+            if let Some((id, old_center)) = retired {
+                assert_eq!(center(id), old_center, "the rebank kept the same hit target");
+            }
+            let (output, actual_intents) = frame(&model, Some(select_id), vec![]);
+            assert_eq!(actual_intents, [expected_select]);
             let targets: Vec<_> = (0..4).flat_map(|slot| [false, true].map(|gear| {
                 let id = overview_paddle_id(model.app_id, slot, gear);
                 let widget = last_pass_widget(&ctx, id).expect("real binding and gear response");
@@ -800,6 +841,34 @@ mod m50f_controller_host_tests {
                 assert_eq!(output.shapes.iter().filter(|shape| matches!(&shape.shape,
                     egui::Shape::Mesh(m) if m.vertices.len() == 64 && m.indices.len() == 192
                         && m.vertices.iter().all(|v| gear.contains(v.pos)))).count(), 1);
+            }
+            let a_binding = center(overview_paddle_id(model.app_id, 0, false));
+            let a_gear = center(overview_paddle_id(model.app_id, 0, true));
+            assert!(frame(&model, None, pointer(a_binding, true)).1.is_empty());
+            assert!(frame(&model, None, pointer(a_gear, false)).1.is_empty(),
+                "a binding down cannot open the adjacent gear");
+
+            for slot in 0..4 {
+                for (gear, source) in [(false, PaddleSource::Binding), (true, PaddleSource::Gear)] {
+                    let target = center(overview_paddle_id(model.app_id, slot, gear));
+                    assert!(frame(&model, None, pointer(target, true)).1.is_empty());
+                    assert_eq!(frame(&model, None, pointer(target, false)).1,
+                        [Action::OpenPaddle(slot, source)], "bank {active}, rear slot {slot}, gear {gear}");
+                }
+            }
+            let bank_center = center(select_id);
+            assert!(frame(&model, None, pointer(bank_center, true)).1.is_empty());
+            let (_, physical_intents) = frame(&model, None, pointer(bank_center, false));
+            assert_eq!(physical_intents, [expected_select]);
+            let [Action::SelectActionSet(Some(selected))] = physical_intents.as_slice() else {
+                unreachable!("the physical click emitted the exact next bank");
+            };
+            selected_by_click = Some(*selected);
+            if rear_rows.len() == 1 {
+                // Cover both a clean rebank and another rebank with an old
+                // contact on a pill whose hit target keeps the same geometry.
+                assert!(frame(&model, None, pointer(bank_center, true)).1.is_empty());
+                retired_bank_contact = Some((select_id, bank_center));
             }
             rear_rows.push(targets);
         }

@@ -880,6 +880,8 @@ mod tests{
             let mut bp = BigPicture::default();
             bp.focus.current = Some(card);
             let key = Id::unique(("bp-steam-library-repacked-focus", bp.in_game()));
+            // Keep the alternate model alive through the final reused frame.
+            let mut away;
             let frame = |bp: &mut BigPicture, model, press| {
                 let mut observed = (None, None);
                 let mut out = ctx.run_ui(egui::RawInput {
@@ -912,7 +914,7 @@ mod tests{
             if case != "same-back" {
                 bp.focus.current = Some(tab);
                 bp.focus.by_pointer = false;
-                let mut away = empty.clone();
+                away = empty.clone();
                 if case == "other-group" {
                     away.drilled_collection = Some((CollectionKey::LocalGroup { owner: 7, id: 43 }, "synthetic".into()));
                 } else if case == "other-tab" {

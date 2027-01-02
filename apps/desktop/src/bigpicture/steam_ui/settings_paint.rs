@@ -171,8 +171,25 @@ mod w19_settings_scale_tests {
     #[test]
     fn m49g_text_preview_cancel_and_resized_return_repaint_the_category() {
         let ctx = egui::Context::default();
+        // The production/headless category uses the bundled UI face, not
+        // whatever proportional fallback this egui build happens to install.
+        // Make the fixture's fit/elision boundaries independent of that
+        // fallback; this does not change any product font or rail geometry.
+        let mut fonts = egui::FontDefinitions::empty();
+        fonts.font_data.insert(
+            "preview-category-inter".into(),
+            egui::FontData::from_static(include_bytes!(
+                "../../../../../crates/ui/assets/fonts/Inter-Regular.ttf"
+            )).into(),
+        );
+        fonts.families.insert(
+            egui::FontFamily::Proportional, vec!["preview-category-inter".into()],
+        );
+        ctx.set_fonts(fonts);
         let wide = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
-        let narrow = Rect::from_min_size(Pos2::ZERO, vec2(480.0, 360.0));
+        // At 560 points the real Inter category fits at T100 but not T150.
+        // Keep the compact rail, including its regular horizontal clip.
+        let narrow = Rect::from_min_size(Pos2::ZERO, vec2(560.0, 360.0));
         let label = "Accessibility";
         let paint = |ui: &mut egui::Ui| {
             let screen = ui.ctx().content_rect();
@@ -199,11 +216,19 @@ mod w19_settings_scale_tests {
                 bounds.width(),
                 content.ink_scale,
             );
+            // Check actual intrinsic width and rendered glyphs, not just
+            // the elision flag. Both measurements consume the real atlas.
+            let mut natural_job = galley.job.as_ref().clone();
+            natural_job.wrap.max_width = f32::INFINITY;
+            natural_job.wrap.max_rows = usize::MAX;
+            let natural = painter.layout_job(natural_job);
             let sample = (
                 galley.job.sections[0].format.font_id.size,
                 galley.elided,
                 bounds,
                 content.ink_scale,
+                galley.rows.iter().map(|r| r.glyphs.len()).sum::<usize>(),
+                natural.size().x,
             );
             painter.galley(bounds.min, galley, Color32::WHITE);
             sample
@@ -244,6 +269,10 @@ mod w19_settings_scale_tests {
         assert!((first.0 - 16.0 * 1.42 * 1.5).abs() < 0.001);
         assert!((cancelled.0 - 16.0 * 1.42).abs() < 0.001);
         assert!(!first.1 && !cancelled.1);
+        for sample in [first, cancelled] {
+            assert_eq!(sample.4, label.chars().count());
+            assert!(sample.5 <= sample.2.width(), "wide label must actually fit");
+        }
         assert_eq!(wide_clips, [first.2, cancelled.2]);
 
         let away_clips = draw(narrow, &mut |_| {});
@@ -271,6 +300,10 @@ mod w19_settings_scale_tests {
             !manual_min.1 && manual_max.1,
             "the narrow width must exercise elision"
         );
+        assert_eq!(manual_min.4, label.chars().count());
+        assert!(manual_min.5 <= manual_min.2.width());
+        assert!(manual_max.5 > manual_max.2.width());
+        assert!(manual_max.4 < label.chars().count(), "actual narrow glyphs must elide");
         assert!(
             first.2.right() > returned.2.right(),
             "the old rail clip is not reused"
