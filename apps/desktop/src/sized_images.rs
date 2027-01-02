@@ -111,6 +111,8 @@ pub(crate) struct CoverEntries<V> {
     by_source: HashMap<String, BTreeSet<String>>,
     #[cfg(test)]
     candidate_visits: std::cell::Cell<usize>,
+    #[cfg(test)]
+    retain_visits: usize,
 }
 
 impl<V> Default for CoverEntries<V> {
@@ -120,6 +122,8 @@ impl<V> Default for CoverEntries<V> {
             by_source: HashMap::new(),
             #[cfg(test)]
             candidate_visits: Default::default(),
+            #[cfg(test)]
+            retain_visits: 0,
         }
     }
 }
@@ -168,6 +172,8 @@ impl<V> CoverEntries<V> {
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&String, &mut V) -> bool) {
         let index = &mut self.by_source;
         self.entries.retain(|uri, entry| {
+            #[cfg(test)]
+            { self.retain_visits += 1; }
             let retained = keep(uri, entry);
             if !retained {
                 Self::unindex(index, uri);
@@ -1497,7 +1503,14 @@ impl ImageLoader for SizedLoader {
         // CoverEntries::retain also unindexes the dropped portrait keys.
         // Dropping a Pending or Probing entry revokes that exact generation;
         // a worker still holding the old request cannot republish it.
-        self.entries.lock().unwrap().retain(|candidate, _| !forgotten_image_matches(candidate, uri));
+        let mut entries = self.entries.lock().unwrap();
+        if plain_source_uri(uri) != uri {
+            // A valid sized key cannot be the raw parent of another sized key.
+            // Scroll uploads retire these exact raster owners one at a time.
+            entries.remove(uri);
+        } else {
+            entries.retain(|candidate, _| !forgotten_image_matches(candidate, uri));
+        }
     }
 
     fn forget_all(&self) {
@@ -2324,6 +2337,60 @@ mod admission_tests {
             Err(LoadError::Loading(error)) if error == "no decoder"));
         assert_eq!(disconnected.entries.lock().unwrap().take_candidate_visits(), 1);
         assert_eq!(disconnected.meter.lock().unwrap().jobs, 0);
+    }
+
+
+    #[test]
+    fn m55n_exact_upload_forget_skips_unrelated_rows_and_releases_only_old_request() {
+        let ctx = egui::Context::default();
+        let (loader, rx) = w52_suspended_queue();
+        let loader = Arc::new(loader);
+        ctx.add_image_loader(loader.clone());
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(256, 384).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        ctx.include_bytes(W52_SOURCE, png.into_inner());
+        let small = ui::widgets::sized_url(W52_SOURCE, egui::vec2(96.0, 160.0), true);
+        let larger = ui::widgets::sized_url(W52_SOURCE, egui::vec2(128.0, 192.0), true);
+        let retained = ui::widgets::sized_url(W52_SOURCE, egui::vec2(384.0, 512.0), true);
+        let pixels = Arc::new(ColorImage::filled([4, 8], egui::Color32::GREEN));
+        let current = ctx.load_texture(&retained, pixels.clone(), egui::TextureOptions::LINEAR);
+        {
+            let mut entries = loader.entries.lock().unwrap();
+            for i in 0..512 {
+                entries.insert(format!("https://fixture.invalid/library/{i}.png"),
+                    Entry::Failed("isolated".into(), Instant::now()));
+            }
+            entries.insert(retained.clone(), Entry::Ready(pixels, Instant::now()));
+        }
+        for uri in [&small, &larger, &small] {
+            assert!(matches!(ctx.try_load_image(uri, SizeHint::default()), Ok(ImagePoll::Pending { .. })));
+        }
+        let old = rx.try_recv().unwrap();
+        assert_eq!(old.uri, small);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(loader.meter.lock().unwrap().jobs, 1);
+
+        let before = loader.entries.lock().unwrap().retain_visits;
+        ctx.forget_image(&small);
+        let inspected = loader.entries.lock().unwrap().retain_visits - before;
+        assert!(old.request.upgrade().is_none());
+        assert_eq!(loader.meter.lock().unwrap().jobs, 0);
+        assert_eq!(loader.meter.lock().unwrap().bytes, 0);
+        assert!(matches!(ctx.try_load_image(&larger, SizeHint::default()), Ok(ImagePoll::Pending { .. })));
+        let new = rx.try_recv().unwrap();
+        let mut resizer = fast_image_resize::Resizer::new();
+        run_job(old, &mut resizer, &loader.entries, &loader.source_retry);
+        assert!(new.request.upgrade().is_some(), "stale completion cannot retire the new size");
+        run_job(new, &mut resizer, &loader.entries, &loader.source_retry);
+        assert!(loader.test_is_ready(&larger));
+        assert!(!loader.test_has_entry(&small));
+        assert!(loader.test_is_ready(&retained));
+        assert_eq!(loader.meter.lock().unwrap().jobs, 0);
+        assert_eq!(loader.meter.lock().unwrap().bytes, 0);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        textures.finish(&mut ctx.run_ui(Default::default(), |_| {}));
+        assert_eq!(textures.image(current.id()).unwrap().pixels[0], egui::Color32::GREEN);
+        assert_eq!(inspected, 0, "retiring one upload key must not walk unrelated library entries");
     }
 
     #[test]

@@ -170,3 +170,60 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod m55n_fitted_exit {
+    use super::*;
+    use egui::{Rect, pos2, vec2};
+    use crate::bigpicture::paint::MIN_HIT_TARGET_PX;
+
+    #[test]
+    fn m55n_caller_fit_keeps_exit_whole_or_declines_before_tiny_targets() {
+        // Exercise the real caller's fit, not a hand-selected unit. At a
+        // large UI scale, geometry (not the requested scale) limits the sheet.
+        let mut admitted = 0;
+        let mut declined = 0;
+        for (w, h) in [(531.0, 900.0), (532.0, 900.0), (900.0, 377.0),
+                       (900.0, 378.0), (1100.0, 780.0), (1353.5, 761.5),
+                       (1920.0, 920.0)] {
+            for scale in [0.75, 1.0, 1.42, 1.5, 2.0] {
+                let view = Rect::from_min_size(pos2(37.0, 82.0), vec2(w, h));
+                match super::super::super::fitted_sheet_unit(view, scale) {
+                    None => {
+                        declined += 1;
+                        assert!(scale * 0.6 * ROW < MIN_HIT_TARGET_PX ||
+                            w / 1100.0 * ROW < MIN_HIT_TARGET_PX ||
+                            h / 780.0 * ROW < MIN_HIT_TARGET_PX);
+                    }
+                    Some(unit) => {
+                        admitted += 1;
+                        let p = sheet(view.width(), view.height(), unit)
+                            .expect("caller accepted a complete command sheet");
+                        let row = |i| {
+                            let r = p.row(i, unit);
+                            Rect::from_min_size(view.min + vec2(r.x, r.y), vec2(r.w, r.h))
+                        };
+                        let exit = row(MENU.len() - 1);
+                        assert_eq!(MENU.last(), Some(&Command::Cancel));
+                        assert!(view.contains_rect(exit), "entire Cancel target must fit");
+                        assert!(p.row(7, unit).h >= MIN_HIT_TARGET_PX);
+                        assert!((view.bottom() - exit.bottom()) >= 15.9 * unit,
+                            "Cancel must leave a separate lower dismissal strip");
+                        let prev = row(6);
+                        assert!(exit.top() > prev.bottom());
+                        for (main_bound, has_override) in [(false,false),(true,false),
+                            (false,true),(true,true)] {
+                            assert!(Command::Cancel.enabled(main_bound, has_override));
+                            let at = exit.center();
+                            let hits: Vec<_> = MENU.iter().enumerate()
+                                .filter(|(i,c)| c.enabled(main_bound, has_override) &&
+                                    row(*i).contains(at)).map(|(_,c)| *c).collect();
+                            assert_eq!(hits, [Command::Cancel], "exit center cannot hit an edit");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(admitted > 0 && declined > 0);
+    }
+}

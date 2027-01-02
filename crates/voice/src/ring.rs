@@ -149,7 +149,7 @@ impl Ringer {
                             worker.retire();
                             return;
                         };
-                        if !worker.register_output(handle) {
+                        if !worker.register_output(handle.clone()) {
                             worker.retire();
                             return;
                         }
@@ -173,12 +173,17 @@ impl Ringer {
                             worker.retire();
                             return;
                         }
-                        while !worker.cancelled.load(Ordering::Acquire) {
+                        // The exact output can retire independently of the
+                        // route/failure readbacks. A cached matching route
+                        // cannot keep this cue active after that fence closes.
+                        while !worker.cancelled.load(Ordering::Acquire) && handle.is_live() {
                             if let Some(err) = stream.failure() {
                                 tracing::debug!("voice: call cue output ended: {err}");
                                 break;
                             }
-                            if stream.route().as_ref() != Some(&route) {
+                            if !handle.is_live() || stream.route().as_ref() != Some(&route)
+                                || !handle.is_live()
+                            {
                                 break;
                             }
                             match stopped.recv_timeout(std::time::Duration::from_millis(200)) {
@@ -516,6 +521,192 @@ mod tests {
         cue.fill(&mut tail, &mut cursor);
         assert_eq!(tail, [0.0; 17]);
         assert_eq!(cursor, before);
+    }
+
+
+    #[derive(Clone, Copy)]
+    enum StateOnlyChange { RetireHandle, RouteSerial, WaitForStop, Stable }
+
+    struct StateOnlyControl {
+        route: Mutex<crate::audio::DeviceRoute>,
+        live: AtomicBool,
+        admitted: AtomicBool,
+        failures: std::sync::atomic::AtomicUsize,
+        retire_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl StateOnlyControl {
+        fn new(id: &str, serial: u64) -> Arc<Self> {
+            Arc::new(Self {
+                route: Mutex::new(crate::audio::DeviceRoute { id:id.into(),serial,instance:1 }),
+                live: AtomicBool::new(true),
+                admitted: AtomicBool::new(true),
+                failures: std::sync::atomic::AtomicUsize::new(0),
+                retire_calls: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+    }
+
+    struct StateOnlyStream {
+        control: Arc<StateOnlyControl>,
+        change: StateOnlyChange,
+        dropped: mpsc::Sender<()>,
+        wait: Option<Arc<ConfirmGate>>,
+    }
+
+    impl Stream for StateOnlyStream {
+        fn route(&self) -> Option<crate::audio::DeviceRoute> {
+            // Deliberately independent observation: a backend can retire
+            // its write admission before the route snapshot catches up.
+            Some(self.control.route.lock().unwrap().clone())
+        }
+        fn confirm_output_route(&self, cancelled: &AtomicBool) -> Result<crate::audio::DeviceRoute,String> {
+            crate::audio::output_cancelled(cancelled)?;
+            Ok(self.route().unwrap())
+        }
+        fn output_retirement(&self) -> Option<OutputRetirement> {
+            let control=self.control.clone();
+            let live=control.clone();
+            Some(OutputRetirement::with_frame_control(move || {
+                control.retire_calls.fetch_add(1,Ordering::AcqRel);
+                control.admitted.store(false,Ordering::Release);
+            },move || live.live.load(Ordering::Acquire),||{}))
+        }
+        fn failure(&self) -> Option<String> {
+            let n=self.control.failures.fetch_add(1,Ordering::AcqRel);
+            match self.change {
+                StateOnlyChange::RetireHandle if n==0 => {
+                    self.control.live.store(false,Ordering::Release);
+                    self.control.admitted.store(false,Ordering::Release);
+                    None // no fresh route/failure observation yet
+                }
+                StateOnlyChange::RouteSerial if n==0 => {
+                    self.control.route.lock().unwrap().serial += 1;
+                    None
+                }
+                StateOnlyChange::WaitForStop if n==0 => {
+                    let gate=self.wait.as_ref().unwrap();
+                    gate.entered.send(()).unwrap();
+                    gate.resume.lock().unwrap().recv_timeout(Duration::from_secs(3)).unwrap();
+                    Some("synthetic old output ended".into())
+                }
+                StateOnlyChange::Stable => None,
+                // Deterministically let the old implementation unwind too.
+                _ => Some("unexpected probe of retired cue".into()),
+            }
+        }
+    }
+
+    impl Drop for StateOnlyStream {
+        fn drop(&mut self) { let _=self.dropped.send(()); }
+    }
+
+    struct StateOnlyBackend {
+        control:Arc<StateOnlyControl>,
+        change:StateOnlyChange,
+        opened:mpsc::Sender<Option<String>>,
+        dropped:mpsc::Sender<()>,
+        wait:Option<Arc<ConfirmGate>>,
+    }
+    impl Backend for StateOnlyBackend {
+        fn open_input(&self,_:Option<&str>,_:OnFrame)->Result<Box<dyn Stream>,String>{
+            panic!("no input")
+        }
+        fn open_output(&self,device:Option<&str>,_pull:Pull)->Result<Box<dyn Stream>,String>{
+            // State-only; never invoke Pull or render any cue samples.
+            self.opened.send(device.map(str::to_owned)).unwrap();
+            Ok(Box::new(StateOnlyStream {
+                control:self.control.clone(),change:self.change,dropped:self.dropped.clone(),
+                wait:self.wait.clone(),
+            }))
+        }
+    }
+
+    fn state_only_ring(device: Option<&str>, control: Arc<StateOnlyControl>,change: StateOnlyChange,
+        wait:Option<Arc<ConfirmGate>>)->(Ringer,mpsc::Receiver<()>) {
+        let (opened,seen)=mpsc::channel();
+        let (dropped,ended)=mpsc::channel();
+        let ring=Ringer::start_with(device.map(str::to_owned),Box::new(StateOnlyBackend{
+            control,change,opened,dropped,wait,
+        }));
+        assert_eq!(seen.recv_timeout(Duration::from_secs(3)).unwrap(),device.map(str::to_owned));
+        (ring,ended)
+    }
+
+    #[test]
+    fn m55n_exact_output_retirement_beats_still_matching_route_readback() {
+        for choice in [None,Some("same-output")] {
+            let control=StateOnlyControl::new("same-output",10);
+            let (ring,ended)=state_only_ring(choice,control.clone(),StateOnlyChange::RetireHandle,None);
+            ended.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(!ring.state.active.load(Ordering::Acquire));
+            assert!(ring.state.cancelled.load(Ordering::Acquire));
+            assert!(!control.admitted.load(Ordering::Acquire));
+            assert_eq!(control.retire_calls.load(Ordering::Acquire),1);
+            assert_eq!(control.failures.load(Ordering::Acquire),1,
+                "do not make another stream probe after exact write admission closed");
+        }
+    }
+
+    #[test]
+    fn m55n_route_serial_change_and_late_active_stop_do_not_retire_successor() {
+        let old=StateOnlyControl::new("first-output",10);
+        let (ring,ended)=state_only_ring(Some("first-output"),old.clone(),StateOnlyChange::RouteSerial,None);
+        ended.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(old.route.lock().unwrap().serial,11);
+        assert!(!old.admitted.load(Ordering::Acquire));
+        assert_eq!(old.retire_calls.load(Ordering::Acquire),1);
+        assert!(!ring.state.active.load(Ordering::Acquire));
+        drop(ring);
+
+        let old=StateOnlyControl::new("first-output",12);
+        let (entered,entered_rx)=mpsc::channel();
+        let (resume,resume_rx)=mpsc::channel();
+        let (ring,ended)=state_only_ring(Some("first-output"),old.clone(),StateOnlyChange::WaitForStop,
+            Some(Arc::new(ConfirmGate{entered,resume:Mutex::new(resume_rx)})));
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(ring.state.active.load(Ordering::Acquire));
+        // Decline the old call while its active route probe is still in flight.
+        drop(ring);
+        assert!(!old.admitted.load(Ordering::Acquire));
+        let next=StateOnlyControl::new("next-output",20);
+        let (successor,next_ended)=state_only_ring(Some("next-output"),next.clone(),StateOnlyChange::Stable,None);
+        let until=std::time::Instant::now()+Duration::from_secs(3);
+        while !successor.state.active.load(Ordering::Acquire) {
+            assert!(std::time::Instant::now()<until,"successor never activated");
+            std::thread::yield_now();
+        }
+        resume.send(()).unwrap();
+        ended.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(old.retire_calls.load(Ordering::Acquire),1);
+        assert!(next.admitted.load(Ordering::Acquire));
+        assert!(successor.state.active.load(Ordering::Acquire));
+        assert_eq!(next.retire_calls.load(Ordering::Acquire),0);
+        drop(successor);
+        assert!(!next.admitted.load(Ordering::Acquire));
+        next_ended.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(next.retire_calls.load(Ordering::Acquire),1);
+    }
+
+
+    #[test]
+    fn m55n_explicit_choice_and_invalid_route_never_authorize_cue() {
+        for (choice,id,serial,instance) in [
+            (Some("requested"),"different",10,1),
+            (None,"",10,1),
+            (None,"default-output",0,1),
+            (None,"default-output",10,0),
+        ] {
+            let control=StateOnlyControl::new(id,serial);
+            control.route.lock().unwrap().instance=instance;
+            let (ring,ended)=state_only_ring(choice,control.clone(),StateOnlyChange::Stable,None);
+            ended.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(!ring.state.active.load(Ordering::Acquire));
+            assert!(ring.state.cancelled.load(Ordering::Acquire));
+            assert_eq!(control.failures.load(Ordering::Acquire),0);
+            assert!(!control.admitted.load(Ordering::Acquire));
+            assert_eq!(control.retire_calls.load(Ordering::Acquire),1);
+        }
     }
 
 }

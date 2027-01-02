@@ -2249,4 +2249,162 @@ mod tests {
             assert!(rms(&out) > 0.0);
         }
     }
+
+    #[test]
+    fn m55n_exact_ssrc_and_sequence_reuse_after_live_or_retired_long_decoder() {
+        let old = fixture_opus_sequence([3 * FRAME, FRAME, FRAME]);
+        let new = fixture_opus_sequence([2 * FRAME, FRAME, FRAME, FRAME, FRAME, FRAME]);
+        let peer_packets = packets(12);
+        assert_ne!(old[0], new[0]);
+        let tick = Duration::from_millis(20);
+        let start = Instant::now();
+
+        // Leave with either an actively decoded two-frame tail, a prepared
+        // decoder after personal mute, or a prepared decoder after global
+        // loss. The next incarnation reuses *both* the SSRC and wire order.
+        for retired in 0..3 {
+            let mut room = Mixer::new(1.0);
+            let mut peer = Mixer::new(1.0);
+            let mut fresh = Mixer::new(1.0);
+            let mut out = [0.0; FRAME];
+            let mut b = [0.0; FRAME];
+            let mut a = [0.0; FRAME];
+
+            room.set_gain(7, 0.25);
+            for mix in [&mut room, &mut peer] {
+                mix.set_gain(8, 0.25);
+                for seq in 0..=1 {
+                    mix.push_or_discard(8, seq, &peer_packets[seq as usize], Some(start));
+                }
+            }
+            room.push_or_discard(7, 4, &old[0], Some(start));
+            room.push_or_discard(7, 5, &old[1], Some(start));
+            room.pull_at(&mut out, start);
+            peer.pull_at(&mut b, start);
+            let old_decoder = room.speakers[&7].decoder.as_ref().unwrap().allocation_identity();
+            let live_peer_decoder = room.speakers[&8].decoder.as_ref().unwrap().allocation_identity();
+            assert_eq!(room.speakers[&7].played_through, Some(4));
+            assert_eq!(room.speakers[&7].decoded.len(), 2 * FRAME);
+            assert_eq!(room.speakers[&7].queue.keys().copied().collect::<Vec<_>>(), [5]);
+
+            if retired != 0 {
+                if retired == 1 {
+                    room.set_muted(7, true);
+                } else {
+                    // Transport loss cuts audio before any boundary-batch
+                    // discard; keep the reference peer at the same boundary.
+                    room.clear_received_audio();
+                    peer.clear_received_audio();
+                }
+                room.discard_received_packet(7, 6, &old[2]);
+                let s = &room.speakers[&7];
+                assert_eq!(s.played_through, Some(6));
+                assert!(s.decoder.is_none() && s.decoded.is_empty() && s.queue.is_empty());
+                assert_eq!(s.prepared_decoder.as_ref().unwrap().allocation_identity(), old_decoder);
+            }
+            let retired_lease = room.bind_member_controls(7);
+            let peer_lease = room.bind_member_controls(8);
+            // ReceivePolicy retires the exact departed identity before
+            // installing its replacement, even for the same raw SSRC.
+            room.retain(&[8]);
+            assert!(!room.speakers.contains_key(&7) && !room.gains.contains_key(&7));
+            assert!(!room.muted.contains(&7) && retired_lease.upgrade().is_none());
+            assert_eq!(room.owns_member_controls(8, &peer_lease), Some(true));
+
+            for mix in [&mut room, &mut fresh] {
+                mix.set_gain(7, 0.5);
+                mix.set_muted(7, true);
+                assert_eq!(mix.member_controls(7), Some((0.5, true)));
+                // These are current-incarnation packets, dropped while
+                // muted; a pre-rejoin transport stamp must be rejected by
+                // the actual caller before reaching this API at all.
+                mix.push_or_discard(7, 4, &new[0], Some(start + tick));
+                assert_eq!(mix.speakers[&7].played_through, Some(4));
+                assert!(mix.speakers[&7].decoder.is_none() && mix.speakers[&7].prepared_decoder.is_none());
+                assert!(mix.speakers[&7].decoded.is_empty() && mix.speakers[&7].queue.is_empty());
+            }
+            let new_lease = room.bind_member_controls(7);
+            assert_ne!(new_lease.as_ptr(), retired_lease.as_ptr(), "same raw id, new control token");
+            for mix in [&mut room, &mut peer] {
+                mix.push_or_discard(8, 2, &peer_packets[2], Some(start + tick));
+            }
+            room.pull_at(&mut out, start + tick);
+            peer.pull_at(&mut b, start + tick);
+            assert_eq!(out, b, "new muted incarnation must contribute no old PCM");
+            assert!(!room.talking_at(start + tick).contains(&7));
+
+            let first = start + 2 * tick;
+            for mix in [&mut room, &mut fresh] {
+                mix.set_muted(7, false);
+                mix.push_or_discard(7, 4, &old[0], Some(first)); // replay of a retired sequence
+                assert!(mix.speakers[&7].queue.is_empty());
+                mix.push_or_discard(7, 5, &new[0], Some(first)); // exact reused sequence
+                assert_eq!(mix.speakers[&7].queue.keys().copied().collect::<Vec<_>>(), [5]);
+                assert_eq!(mix.member_controls(7), Some((0.5, false)));
+            }
+            assert_eq!(room.owns_member_controls(8, &peer_lease), Some(true));
+
+            for n in 0..4_u32 {
+                let now = first + n * tick;
+                for mix in [&mut room, &mut peer] {
+                    let seq = u64::from(n + 3);
+                    mix.push_or_discard(8, seq, &peer_packets[seq as usize], Some(now));
+                }
+                if n == 1 {
+                    // A real short packet is missing on the new stream.
+                    // After its first long packet drains, FEC/PLC owns seq6.
+                    for mix in [&mut room, &mut fresh] {
+                        mix.push_or_discard(7, 7, &new[2], Some(now));
+                    }
+                }
+                if n == 3 {
+                    // Late payload of the now concealed seq6 must not
+                    // replace its predictor or displace the queued seq7.
+                    room.push_or_discard(7, 6, &old[2], Some(now));
+                    room.push_or_discard(7, 5, &old[1], Some(now));
+                    assert_eq!(room.speakers[&7].queue.keys().copied().collect::<Vec<_>>(), [7]);
+                }
+                room.pull_at(&mut out, now);
+                peer.pull_at(&mut b, now);
+                fresh.pull_at(&mut a, now);
+                if n == 0 {
+                    assert!(rms(&a) > 0.0, "the first legitimate long packet plays without another arrival");
+                    assert_eq!(room.speakers[&7].decoded.len(), FRAME);
+                }
+                let expected_seq = [5, 5, 6, 7][n as usize];
+                assert_eq!(room.speakers[&7].played_through, Some(expected_seq));
+                assert_eq!(room.speakers[&7].concealed, u32::from(n == 2));
+                assert_eq!(room.speakers[&8].decoder.as_ref().unwrap().allocation_identity(), live_peer_decoder);
+                assert_eq!(room.speakers[&8].played_through, peer.speakers[&8].played_through);
+                for ((&sample, left), right) in out.iter().zip(a).zip(b) {
+                    assert!((left + right).abs() <= 0.8, "unclipped synthetic fixture");
+                    assert_eq!(sample, left + right, "rejoin differs from independent fresh + peer at tick {n}");
+                }
+            }
+            // A loss on the *new* incarnation retires its known boundary
+            // sequence, but its fresh controls and later sequence survive.
+            let cut = first + 4 * tick;
+            // The reference now starts with a genuinely new decoder, not
+            // the same reset code as the receiver under test.
+            fresh = Mixer::new(1.0);
+            fresh.set_gain(7, 0.5);
+            for mix in [&mut room, &mut fresh] {
+                mix.clear_received_audio();
+                mix.discard_received_packet(7, 8, &new[3]);
+                mix.push_or_discard(7, 8, &new[3], Some(cut));
+                mix.pull_at(&mut out, cut);
+                assert_eq!(out, [0.0; FRAME]);
+                assert_eq!(mix.speakers[&7].played_through, Some(8));
+                assert_eq!(mix.member_controls(7), Some((0.5, false)));
+                for seq in 9..=10 {
+                    mix.push_or_discard(7, seq, &new[(seq - 5) as usize], Some(cut + tick));
+                }
+            }
+            room.pull_at(&mut out, cut + tick);
+            fresh.pull_at(&mut a, cut + tick);
+            assert_eq!(out, a);
+            assert!(rms(&out) > 0.0);
+        }
+    }
+
 }

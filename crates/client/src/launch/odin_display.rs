@@ -868,6 +868,80 @@ mod tests {
     }
 
     #[test]
+    fn m55o_reopen_game_default_and_split_driver_choices_keep_neighbor_resolution() {
+        use super::super::runtime_config::{
+            AppRuntimeConfig, PerGameDisplayPreferences, ProtonWaylandPreference,
+            config_path_in, load_runtime_display_from, save_runtime_display_to, save_to,
+        };
+        use crate::perf_profile::ScalingMode;
+        use ProtonWaylandPreference::{GameDefault, PreferWayland, UseXwayland};
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let app = 401;
+        let neighbor = 402;
+        let neighbor_cfg = AppRuntimeConfig {
+            resolution_override: Some("1920x1080".into()), ..Default::default()
+        };
+        let neighbor_display = PerGameDisplayPreferences {
+            proton_driver: Some(PreferWayland), fex_driver: Some(GameDefault),
+            scaling: Some(ScalingMode::Fill), prefer_direct_scanout: Some(false),
+        };
+        save_runtime_display_to(base, neighbor, &neighbor_cfg, neighbor_display).unwrap();
+        let neighbor_path = config_path_in(base, neighbor);
+        let neighbor_bytes = std::fs::read(&neighbor_path).unwrap();
+
+        // Simulate old per-title preferences coexisting with the current file.
+        // An explicit GameDefault is a real value, not a missing preference.
+        let legacy = Choice::Xwayland;
+        let (_, empty) = load_runtime_display_from(base, app);
+        assert_eq!(driver_for(empty, true, legacy), Choice::Xwayland);
+
+        let mut cfg = AppRuntimeConfig {
+            resolution_override: Some("1280x720".into()), ..Default::default()
+        };
+        for (proton, fex, scaling, p_choice, f_choice) in [
+            (GameDefault, UseXwayland, ScalingMode::Auto, Choice::Unchanged, Choice::Xwayland),
+            (PreferWayland, GameDefault, ScalingMode::Fit, Choice::PreferWayland, Choice::Unchanged),
+            (UseXwayland, PreferWayland, ScalingMode::Integer, Choice::Xwayland, Choice::PreferWayland),
+            (GameDefault, GameDefault, ScalingMode::Auto, Choice::Unchanged, Choice::Unchanged),
+        ] {
+            let wanted = PerGameDisplayPreferences {
+                proton_driver: Some(proton), fex_driver: Some(fex), scaling: Some(scaling),
+                prefer_direct_scanout: Some(false),
+            };
+            save_runtime_display_to(base, app, &cfg, wanted).unwrap();
+
+            // A runtime-only resolution edit must retain independent driver choices.
+            cfg.resolution_override = if scaling == ScalingMode::Auto {
+                None
+            } else {
+                Some("1600x900".into())
+            };
+            save_to(base, app, &cfg).unwrap();
+
+            let (reopened_cfg, reopened_display) = load_runtime_display_from(base, app);
+            assert_eq!(reopened_cfg, cfg);
+            assert_eq!(reopened_display, wanted);
+            assert_eq!(driver_for(reopened_display, true, legacy), p_choice);
+            assert_eq!(driver_for(reopened_display, false, legacy), f_choice);
+            assert_eq!(load_runtime_display_from(base, neighbor),
+                (neighbor_cfg.clone(), neighbor_display));
+            assert_eq!(std::fs::read(&neighbor_path).unwrap(), neighbor_bytes);
+
+            // Build only child command metadata, never start or bind a driver.
+            let mut cmd = Command::new("not-run");
+            configure(&mut cmd, driver_for(reopened_display, true, legacy), Support::ProtonWayland, None, |_| false);
+            let flag = cmd.get_envs().find(|(k, _)| *k == "PROTON_ENABLE_WAYLAND").map(|(_, v)| v);
+            assert_eq!(flag, match p_choice {
+                Choice::Unchanged => None,
+                Choice::PreferWayland => Some(Some(OsStr::new("1"))),
+                Choice::Xwayland => Some(Some(OsStr::new("0"))),
+            });
+        }
+    }
+
+    #[test]
     fn future_or_obsolete_preferences_keep_the_game_defaults() {
         let map: BTreeMap<u32, Choice> =
             serde_json::from_str(r#"{"700":"xwayland","701":"future","702":"prefer_wayland","703":"unchanged"}"#).unwrap();

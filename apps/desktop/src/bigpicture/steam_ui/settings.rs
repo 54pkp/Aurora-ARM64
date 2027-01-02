@@ -137,4 +137,146 @@ mod tests {
             assert_eq!(finite_scroll(bad), 0.0);
         }
     }
+
+    fn draw_semantic_rows(
+        ctx: &egui::Context,
+        bp: &mut BigPicture,
+        labels: &[(&str, &str)],
+        width: f32,
+    ) -> Vec<Id> {
+        let mut keys = Vec::new();
+        let view = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 164.0));
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(view),
+                ..Default::default()
+            },
+            |ui| {
+                apply_transition_focus(bp);
+                keys.clear();
+                let rows = labels
+                    .iter()
+                    .map(|&(key, label)| super::super::Row::Button {
+                        key: key.into(),
+                        icon: "",
+                        label: label.into(),
+                        danger: false,
+                        checked: false,
+                        // A placeholder action; the fixture never dispatches it.
+                        act: super::super::Act::Themes(ThemeIntent::Back),
+                    })
+                    .collect();
+                let mut top = 10.0 - bp.scroller("rows").pos;
+                for row in project_real_rows(bp, rows) {
+                    let super::super::Row::Button { key, label, .. } = row else {
+                        panic!("unexpected row in navigation-only fixture");
+                    };
+                    let id = stable_row_id(&key);
+                    let height = if width < 400.0 && label.chars().count() > 18 {
+                        64.0
+                    } else {
+                        30.0
+                    };
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(12.0, top),
+                        egui::vec2(width - 24.0, height),
+                    );
+                    ui.interact(rect, id, egui::Sense::click());
+                    ui.painter().text(
+                        rect.left_center(),
+                        egui::Align2::LEFT_CENTER,
+                        label,
+                        egui::FontId::proportional(14.0),
+                        egui::Color32::WHITE,
+                    );
+                    keys.push(id);
+                    top += height;
+                }
+            },
+        );
+        crate::test_textures::finish_frame(ctx, &mut output);
+        keys
+    }
+
+    #[test]
+    fn themes_return_keeps_semantic_owner_after_labels_and_projection_change() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.settings.open_at(super::super::APPEARANCE);
+        let opener = stable_row_id(settings_pages::THEME_ENTRY);
+        let default = stable_row_id(settings_pages::DEFAULT_THEME);
+        let before = [
+            ("first", "Before"),
+            (settings_pages::DEFAULT_THEME, "Default"),
+            ("optional", "Visible"),
+            ("after", "After"),
+        ];
+        bp.focus.current = Some(opener);
+        bp.settings.last_row_index = Some(1);
+        bp.scroller("rows").pos = 23.0;
+        bp.scroller("rows").target = 23.0;
+        bp.scroller("nav").pos = 91.0;
+        let rows = draw_semantic_rows(&ctx, &mut bp, &before, 590.0);
+        assert_eq!(rows[1], opener);
+
+        ThemeIntent::Enter.apply(&mut bp);
+        let child = draw_semantic_rows(&ctx, &mut bp, &before, 590.0);
+        assert_eq!(child[1], default);
+        assert_eq!(bp.focus.current, Some(default));
+        assert_eq!(bp.scroller("rows").pos, 0.0);
+        bp.scroller("rows").pos = 108.0;
+        bp.scroller("rows").target = 114.0;
+
+        ThemeIntent::Back.apply(&mut bp);
+        let after = [
+            (settings_pages::DEFAULT_THEME, "Par d\u{e9}faut"),
+            ("first", "Avant avec libell\u{e9} plus long"),
+            ("after", "Apr\u{e8}s avec libell\u{e9} plus long"),
+        ];
+        let rows = draw_semantic_rows(&ctx, &mut bp, &after, 360.0);
+        assert_eq!(rows[0], opener);
+        assert_ne!(
+            rows[1], opener,
+            "the old position now belongs to a different row"
+        );
+        assert!(!rows.contains(&stable_row_id("optional")));
+        assert_eq!(
+            super::super::SettingsPageLayout::resolve_row_focus(
+                bp.focus.current,
+                &rows,
+                bp.settings.last_row_index,
+            ),
+            Some(opener),
+            "the currently projected stable ID wins over the old ordinal",
+        );
+        assert_eq!(bp.settings.last_focus, Some(opener));
+        assert_eq!(bp.settings.rows_paused, Some(opener));
+        assert_eq!(
+            (bp.scroller("rows").pos, bp.scroller("rows").target),
+            (23.0, 23.0)
+        );
+        assert_eq!(bp.scroller("nav").pos, 91.0);
+
+        // Transition focus is one-shot; a later genuine focus change is not overwritten.
+        bp.focus.current = Some(rows[1]);
+        let reopened = draw_semantic_rows(&ctx, &mut bp, &after, 360.0);
+        assert_eq!(bp.focus.current, Some(reopened[1]));
+        assert!(!close_themes(&mut bp));
+    }
+
+    #[test]
+    fn replacing_settings_scope_retires_unpainted_themes_return() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.settings.open_at(super::super::APPEARANCE);
+        ThemeIntent::Enter.apply(&mut bp);
+        assert!(close_themes(&mut bp));
+        bp.settings.open_at(super::super::STORAGE);
+        let sibling = Id::unique("separate-settings-sibling");
+        bp.focus.current = Some(sibling);
+        let _: Vec<_> = draw_semantic_rows(&ctx, &mut bp, &[("storage-first", "Storage")], 410.0);
+        assert_eq!(bp.focus.current, Some(sibling));
+        assert!(!bp.settings.steam_theme_nav.is_open());
+        assert!(!close_themes(&mut bp));
+    }
 }

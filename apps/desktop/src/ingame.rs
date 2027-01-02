@@ -273,6 +273,15 @@ impl WakeGate {
         true
     }
 
+    /// Seed a visible frame for a fresh renderer or after sending a clear.
+    /// Passive HUD/toasts can already be visible without an input or size edge.
+    fn prepare_visible_frame(&self, sent_empty: &mut bool, last_run: Option<Instant>) {
+        if *sent_empty || last_run.is_none() {
+            *sent_empty = false;
+            self.wake_now();
+        }
+    }
+
     fn wake_now(&self) -> bool {
         self.schedule(Instant::now())
     }
@@ -1384,10 +1393,8 @@ impl Session {
             self.input.events.clear();
             return;
         }
-        if self.sent_empty {
-            self.sent_empty = false;
-            self.wake_now();
-        }
+        self.wake_gate
+            .prepare_visible_frame(&mut self.sent_empty, self.last_run);
         if !self.due(main) {
             return;
         }
@@ -1978,6 +1985,34 @@ mod tests {
         asm.push_chunk(&[1, 2, 3]);
         asm.clear();
         assert!(asm.finish().is_none());
+    }
+
+    #[test]
+    fn visible_wake_bootstraps_fresh_renderer_without_waking_idle_or_retired() {
+        let t = Instant::now();
+        let gate = WakeGate::new();
+        let mut sent_empty = false;
+        assert_eq!(gate.check_due(None, t), WakeStatus::Idle);
+        gate.prepare_visible_frame(&mut sent_empty, None);
+        assert!(!sent_empty);
+        assert_eq!(gate.check_due(None, Instant::now()), WakeStatus::Due);
+
+        gate.clear();
+        gate.prepare_visible_frame(&mut sent_empty, Some(t));
+        assert_eq!(gate.check_due(Some(t), t), WakeStatus::Idle);
+
+        sent_empty = true;
+        gate.prepare_visible_frame(&mut sent_empty, Some(t));
+        assert!(!sent_empty);
+        assert_eq!(
+            gate.check_due(Some(t), Instant::now() + Duration::from_millis(15)),
+            WakeStatus::Due,
+        );
+
+        gate.deactivate();
+        sent_empty = true;
+        gate.prepare_visible_frame(&mut sent_empty, None);
+        assert_eq!(gate.check_due(None, Instant::now()), WakeStatus::Idle);
     }
 
     #[test]

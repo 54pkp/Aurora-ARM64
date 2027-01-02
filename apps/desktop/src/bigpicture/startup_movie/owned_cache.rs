@@ -2375,6 +2375,89 @@ mod tests {
     }
 
     #[test]
+    fn m55n_offline_transport_failure_and_short_read_only_retire_the_affected_clip() {
+        let scope = LoginScope::new(1001, 7).unwrap();
+        let good = spec(scope.owner, 7, 42, "items/42/keep.mp4");
+        let current = spec(scope.owner, 8, 42, "items/42/current.mp4");
+        let retired = spec(scope.owner, 8, 42, "items/42/retired.mp4");
+        let missing = spec(scope.owner, 9, 42, "items/42/missing.mp4");
+        let items: Vec<_> = [&good, &current, &missing]
+            .into_iter()
+            .map(|asset| model::ProfileItemChoice {
+                id: asset.item_id,
+                app_id: asset.app_id,
+                name: asset.name.clone(),
+                movie: asset.source_url.clone(),
+                ..Default::default()
+            })
+            .collect();
+
+        with_fixture_inventory(scope, &items, || {
+            // Use the same manager the UI reads, but only with isolated files.
+            let valid_bytes = synthetic_mp4(1);
+            let (good_copy, current_copy, retired_copy, ticket) = RUNTIME.with(|slot| {
+                let mut state = slot.borrow_mut();
+                let manager = state.manager.as_mut().unwrap();
+                (
+                    commit_verified_bytes(manager.root(), &good, &valid_bytes).unwrap(),
+                    commit_verified_bytes(manager.root(), &current, &synthetic_mp4(2)).unwrap(),
+                    commit_verified_bytes(manager.root(), &retired, &synthetic_mp4(3)).unwrap(),
+                    manager
+                        .begin_current_download(scope, missing.clone())
+                        .unwrap(),
+                )
+            });
+            let installed_status =
+                verified_readout(MediaFormat::Mp4, video::local_decode_available());
+            assert_eq!(offline_catalog(scope), vec![good_copy.clone(), current_copy.clone()]);
+            assert_eq!(offline_status(scope, good.item_id), installed_status.1);
+
+            // No new authoritative receipt arrives, and the outstanding miss
+            // fails without touching either installed copy.
+            let mut disconnected = client::State::default();
+            disconnected.link = client::Link::Reconnecting { attempt: 1, retry_in: 3 };
+            assert!(!disconnected.online());
+            observe_cm(scope, &disconnected);
+            RUNTIME.with(|slot| {
+                assert!(
+                    slot.borrow_mut()
+                        .manager
+                        .as_mut()
+                        .unwrap()
+                        .finish_download(ticket, Err("synthetic transport unavailable".into()))
+                );
+            });
+            assert_eq!(offline_catalog(scope), vec![good_copy.clone(), current_copy.clone()]);
+            assert_eq!(status_of(scope, &missing), Some(CacheStatus::Failed));
+
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&current_copy.path)
+                .unwrap()
+                .set_len(current_copy.len - 1)
+                .unwrap();
+            assert!(current_copy.open_verified_file().is_err());
+            assert_eq!(offline_status(scope, current.item_id), OfflineStatus::Missing);
+            assert_eq!(offline_catalog(scope), vec![good_copy.clone()]);
+            assert_eq!(offline_status(scope, good.item_id), installed_status.1);
+            assert_eq!(
+                offline_clip_matching(scope, good.item_id, good.app_id, &good.source_url),
+                Some(good_copy.clone())
+            );
+            assert!(
+                offline_clip_matching(scope, current.item_id, current.app_id, &current.source_url)
+                    .is_none()
+            );
+            assert!(
+                offline_clip_matching(scope, retired.item_id, retired.app_id, &retired.source_url)
+                    .is_none()
+            );
+            assert_eq!(std::fs::read(&good_copy.path).unwrap(), valid_bytes);
+            assert!(retired_copy.open_verified_file().is_ok(), "not admitted is not deletion");
+        });
+    }
+
+    #[test]
     fn w52_m27q_offline_scan_rejects_foreign_owner_corrupt_receipt_and_truncated_file() {
         let dir = tempfile::tempdir().unwrap();
         let alice = LoginScope::new(1001, 1).unwrap();

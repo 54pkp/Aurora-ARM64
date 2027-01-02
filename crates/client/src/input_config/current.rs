@@ -307,4 +307,68 @@ mod tests {
         assert_eq!(unique_root(r#""controller_mappings" {}"#), Ok(()));
         assert_eq!(unique_root(r#""controller_mappings" {} "Controller_Mappings" {}"#), Err(ConflictingBody));
     }
+
+    // The response's published ID and request instance, not its localized
+    // title or the previous action-set caption, tie it to the shown controller.
+    #[tokio::test]
+    async fn m55n_current_same_title_device_and_action_set_change() {
+        use std::cell::Cell;
+        fn document(kind: &str, id: u64, set: &str) -> LayoutDocument {
+            let raw = format!(
+                r#""controller_mappings" {{
+                    "title" "同名布局" "appid" "41" "published_file_id" "{id}"
+                    "controller_type" "{kind}"
+                    "actions" {{ "{set}" {{ "title" "同名动作集" }} }}
+                    "preset" {{ "name" "{set}" "id" "0" }}
+                    "misc_action_set_settings" {{ "cursor_visible_action_set_key" "{set}" }}
+                }}"#
+            );
+            unique_root(&raw).unwrap();
+            LayoutDocument::parse(&raw).unwrap()
+        }
+
+        let current = Cell::new(11);
+        let old = document("controller_xboxone", 9, "Drive");
+        let play = document("controller_ps5", 12, "Play");
+        let returned = document("controller_xboxone", 15, "Walk");
+        assert_eq!(old.title(), play.title());
+        assert_eq!(old.title(), returned.title());
+
+        let stopped = guarded(&|| access(current.get() == 11, true, 7, 7), || async {
+            current.set(12); // second device selected while the first body was pending
+            current.set(13); // back to the same device, with a fresh action-set choice
+            verify_body(&old, 9, 41)
+        })
+        .await;
+        assert_eq!(stopped, Err(Revoked));
+
+        assert_eq!(verify_body(&play, 12, 41), Ok(()));
+        assert_eq!(declared_controller_kind(&play), Ok(Some("controller_ps5")));
+        assert_eq!(play.cursor_action_sets().unwrap().visible.as_deref(), Some("Play"));
+        assert_eq!(verify_body(&old, 15, 41), Err(ConflictingBody));
+
+        let accepted = guarded(&|| access(current.get() == 13, true, 7, 7), || async {
+            verify_body(&returned, 15, 41)
+        })
+        .await;
+        assert_eq!(accepted, Ok(Ok(())));
+        assert_eq!(declared_controller_kind(&returned), Ok(Some("controller_xboxone")));
+        assert_eq!(returned.cursor_action_sets().unwrap().visible.as_deref(), Some("Walk"));
+    }
+
+    #[test]
+    fn m55n_current_missing_metadata_does_not_fill_device_or_action_choice() {
+        let text = r#""controller_mappings" {
+            "title" "controller_ps5" "appid" "41" "publishedfileid" "12"
+            "actions" { "Play" { "title" "Play" } }
+            "preset" { "name" "Play" "id" "0" }
+            "misc_action_set_settings" { "cursor_visible_action_set_key" "Missing" }
+        }"#;
+        unique_root(text).unwrap();
+        let doc = LayoutDocument::parse(text).unwrap();
+        assert_eq!(verify_body(&doc, 12, 41), Ok(())); // verified selection identity, not device proof
+        assert_eq!(declared_controller_kind(&doc), Ok(None));
+        assert_eq!(doc.editable_action_sets().unwrap()[0].0, "Play");
+        assert_eq!(doc.cursor_action_sets().unwrap().visible, None);
+    }
 }

@@ -984,22 +984,26 @@ fn swap_input(ctx: &egui::Context, edit: &mut SwapEdit, frame: u64, cells: [Rect
         save_enabled, nav, &i.raw.events, i.pointer.primary_down()))
 }
 
-fn draw_swap_editor(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,mut view:Visit,
-    mut draft:Draft,nav:osk::OskInput,draining:bool) {
-    let ctx=ui.ctx();
-    let screen=ctx.content_rect();
-    let mut edit=draft.swap.take().expect("local swap selection");
+fn swap_native_ime_draining(ctx: &egui::Context, ime: &mut DraftTextInput, draining: bool) -> bool {
     // Swap never owns native text, but a just-retired editor can still
     // deliver its terminal packet after Swap has admitted fresh input.
     // Drain it without letting a simultaneous confirmation or other local
     // input act on the reorder surface. Back has already been handled.
     let has_ime = ctx.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::Ime(_))));
-    let draining = if has_ime && ctx.current_pass_index() == 0 && !ctx.will_discard() {
-        let (_, ime_blocked) = draft.native_ime.take_native_ime(ctx, false);
+    if has_ime && ctx.current_pass_index() == 0 && !ctx.will_discard() {
+        let (_, ime_blocked) = ime.take_native_ime(ctx, false);
         draining || ime_blocked
     } else {
         draining
-    };
+    }
+}
+
+fn draw_swap_editor(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,mut view:Visit,
+    mut draft:Draft,nav:osk::OskInput,draining:bool) {
+    let ctx=ui.ctx();
+    let screen=ctx.content_rect();
+    let mut edit=draft.swap.take().expect("local swap selection");
+    let draining = swap_native_ime_draining(ctx, &mut draft.native_ime, draining);
     let (mut submit,mut cancel)=(false,false);
     if let Some((panel,cells))=swap_rects(screen,f.s) {
         let surface=draft_surface(ui,screen);
@@ -1347,10 +1351,10 @@ mod tests {
     use super::*;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum QuickChatCase { Native, Preview, HotSwitch, ScopeChange, PhysicalLiteral, RejectedInput }
+    enum QuickChatCase { Native, Preview, HotSwitch, ScopeChange, PhysicalLiteral, RejectedInput, TouchSwitch }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum QuickChatStep { Open, Paint, Back, ForceCancel, PreviewOpen, PreviewPaint, PreviewBack, Owner, Epoch, Visit }
+    enum QuickChatStep { Open, OpenSwap, OpenOther, Paint, Back, ForceCancel, PreviewOpen, PreviewPaint, PreviewBack, Owner, Epoch, Visit }
 
     fn quick_chat_login(owner: u64, epoch: u64) -> client::State {
         let mut state = client::State::default();
@@ -1873,8 +1877,13 @@ mod tests {
                     let snapshot = if live.owner == scope.owner { before.clone() }
                         else { prefs::synthetic_snapshot(live.owner, 41, "") };
                     write(ctx,refresh_visit(live,Pass::read(ctx),Some(snapshot),read(ctx)));
-                    if step==Step::Open {
-                        open(bp,&mut f,ctx,7,false);
+                    if matches!(step, Step::Open | Step::OpenSwap | Step::OpenOther) {
+                        let (ordinal, swap) = match step {
+                            Step::OpenSwap => (0, true),
+                            Step::OpenOther => (6, false),
+                            _ => (7, false),
+                        };
+                        open(bp,&mut f,ctx,ordinal,swap);
                         let Some(k)=read(ctx).and_then(|v|v.draft).map(|d|d.keyboard) else {
                             frame_error=Some("opened draft has no keyboard");return;
                         };
@@ -1915,13 +1924,17 @@ mod tests {
             steam_skin_switch::publish_active_skin(ctx,steam_skin_switch::ActiveSkin::SteamGameMode);
             bp.sync_skin_with_ctx(ctx);bp.open_settings_at(KEYBOARD,1.0);
             bp.settings.osk_prefs_loaded=true;
-            if matches!(case, QuickChatCase::HotSwitch | QuickChatCase::PhysicalLiteral) {
+            if matches!(case, QuickChatCase::HotSwitch | QuickChatCase::PhysicalLiteral | QuickChatCase::TouchSwitch) {
                 bp.settings.osk_prefs.enabled_languages = vec![EnUsQwerty, ZhCnPinyin];
                 bp.settings.osk_prefs.current_layout = Some(ZhCnPinyin);
             } else if case == QuickChatCase::RejectedInput {
                 // Exercise the literal character path regardless of UI language.
                 bp.settings.osk_prefs.enabled_languages = vec![EnUsQwerty];
                 bp.settings.osk_prefs.current_layout = Some(EnUsQwerty);
+            }
+            if case == QuickChatCase::TouchSwitch {
+                let scroll = bp.scroller("rows");
+                (scroll.pos, scroll.target) = (31.0, 47.0);
             }
             let scope=Scope{owner:17,epoch:3,visit:bp.page_focus_epoch,viewport:egui::ViewportId::ROOT};
             let before=prefs::synthetic_snapshot(scope.owner,41,"");
@@ -1939,8 +1952,68 @@ mod tests {
                 QuickChatCase::PhysicalLiteral => physical_literal(&mut frames, bp, attempts),
                 QuickChatCase::HotSwitch => hot_switch(&mut frames, bp, attempts),
                 QuickChatCase::ScopeChange => scope_change(&mut frames, bp, attempts),
+                QuickChatCase::TouchSwitch => touch_switch(&mut frames, bp, attempts),
                 QuickChatCase::Native | QuickChatCase::Preview => native_or_preview(&mut frames, bp, case),
             }
+        }
+
+        #[inline(never)]
+        fn touch_switch(frames: &mut NativeFrames<'_>, bp: &mut BigPicture, attempts: usize) {
+            use egui::{PointerButton, TouchDeviceId, TouchId, TouchPhase};
+
+            let ctx = frames.ctx;
+            let quiet = osk::OskInput::default();
+            frames.render(bp, vec![preedit("ni")], Step::Back, quiet);
+            let kept = read(ctx).unwrap().draft.expect("first B cancels spelling only");
+            assert_eq!(kept.slot, 7);
+            assert!(kept.text.is_empty() && !kept.native_ime.composing());
+            frames.render(bp, vec![], Step::Back, quiet);
+            assert!(read(ctx).unwrap().draft.is_none());
+            assert_eq!(bp.focus.current, Some(field_id(7)));
+            let rows = bp.scroller("rows");
+            assert_eq!((rows.pos, rows.target), (31.0, 47.0));
+
+            let cells = swap_rects(frames.screen, frames.scale).unwrap().1;
+            let tap = |id, ordinal: usize| {
+                let pos = cells[ordinal].center();
+                let mouse = |pressed| Event::PointerButton {
+                    pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+                };
+                let touch = |phase| Event::Touch {
+                    device_id: TouchDeviceId(49), id: TouchId(id), phase, pos, force: None,
+                };
+                vec![mouse(true), touch(TouchPhase::Start), mouse(false),
+                     touch(TouchPhase::End), Event::PointerGone]
+            };
+            frames.render(bp, vec![], Step::OpenSwap, quiet);
+            frames.render(bp, tap(1, 1), Step::Paint, quiet);
+            frames.render(bp, tap(2, 4), Step::Paint, quiet);
+            let retired = "\u{4f60}";
+            let mut conjoined = tap(3, 8);
+            conjoined.extend([Event::Ime(ImeEvent::Commit(retired.into())), Event::Text(retired.into())]);
+            let (_, actions) = frames.render(bp, conjoined, Step::Paint, quiet);
+            assert!(actions.is_empty());
+            assert_eq!(prefs::denied_save_attempts(), attempts);
+            assert_eq!(read(ctx).unwrap().draft.unwrap().swap.unwrap().pair(), Some((1, 4)));
+            frames.render(bp, tap(4, 8), Step::Paint, quiet);
+            assert_eq!(prefs::denied_save_attempts(), attempts + 1);
+
+            frames.render(bp, vec![], Step::Back, quiet);
+            assert_eq!(bp.focus.current, Some(swap_id()));
+            frames.render(bp, vec![], Step::OpenOther, quiet);
+            assert!(frames.render(bp, vec![], Step::Paint, quiet).0);
+            let next = read(ctx).unwrap().draft.unwrap();
+            assert_eq!(next.slot, 6);
+            assert!(next.text.is_empty() && !next.native_ime.composing());
+            frames.render(bp, vec![preedit("hao")], Step::Paint, quiet);
+            let fresh = "\u{597d}";
+            frames.render(bp, vec![Event::Ime(ImeEvent::Commit(fresh.into())),
+                Event::Text(fresh.into())], Step::Paint, quiet);
+            assert_eq!(read(ctx).unwrap().draft.unwrap().text, fresh);
+            frames.render(bp, vec![enter()], Step::Paint, quiet);
+            assert_eq!(prefs::denied_save_attempts(), attempts + 2);
+            assert_eq!(read(ctx).unwrap().current.as_ref().unwrap().slots[6], "");
+            retire(ctx);
         }
 
         #[inline(never)]
@@ -2265,6 +2338,11 @@ mod tests {
     #[test]
     fn m34p_quick_chat_rejected_osk_ime_and_physical_inputs_never_report_save_failure() {
         w53_private_native_quick_chat(QuickChatCase::RejectedInput);
+    }
+
+    #[test]
+    fn m55n_quick_chat_host_back_swap_touch_returns_to_numbered_fields() {
+        w53_private_native_quick_chat(QuickChatCase::TouchSwitch);
     }
 
     #[test]
@@ -3241,6 +3319,100 @@ mod tests {
         assert_eq!(edit.input(9,moved,language,true,false,quiet,&[edge(disabled,true)],true),None);
         assert_eq!(edit.input(10,moved,language,true,true,quiet,&[edge(disabled,false)],false),None);
         assert!(swap_rects(Rect::from_min_size(pos2(0.0,0.0),vec2(60.0,45.0)),2.0).is_none());
+    }
+
+    #[test]
+    fn m55n_quick_chat_pinyin_back_next_editor_and_fresh_touch() {
+        use egui::{Event, ImeEvent, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+
+        let preedit = |s: &str| Event::Ime(ImeEvent::Preedit {
+            text: s.into(), active_range_chars: None,
+        });
+        let commit = |s: &str| Event::Ime(ImeEvent::Commit(s.into()));
+        let mouse = |pos, pressed| Event::PointerButton {
+            pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+        };
+        let touch = |id, phase, pos| Event::Touch {
+            device_id: TouchDeviceId(37), id: TouchId(id), phase, pos, force: None,
+        };
+        for ime_first in [true, false] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 600.0));
+            let (_, cells) = swap_rects(screen, 1.5).unwrap();
+            let save = cells[8].center();
+            let mut frame_at = 0.0;
+            let mut frame = |events: Vec<Event>, run: &mut dyn FnMut(&egui::Context)| {
+                frame_at += 0.15;
+                let mut first = true;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    focused: true, screen_rect: Some(screen), time: Some(frame_at),
+                    events, ..Default::default()
+                }, |ui| {
+                    if std::mem::take(&mut first) { run(ui.ctx()); }
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+            };
+            let mut first_editor = DraftTextInput::default();
+            frame(vec![preedit("ni")], &mut |ctx| {
+                let now = ctx.cumulative_frame_nr();
+                assert!(first_editor.pending_preedit_before_back(ctx));
+                assert_eq!(back_disposition(now, None, true, false), BackDisposition::ClearPreedit);
+                let (text, blocked) = first_editor.take_native_ime(ctx, false);
+                assert!(blocked && text.is_empty() && !first_editor.composing());
+                assert_eq!(
+                    back_disposition(now, Some(now), false, false),
+                    BackDisposition::AlreadyConsumed,
+                );
+            });
+            frame(vec![], &mut |ctx| {
+                assert_eq!(
+                    back_disposition(ctx.cumulative_frame_nr(), None, false, false),
+                    BackDisposition::Close,
+                );
+                assert!(first_editor.take_native_ime(ctx, false).0.is_empty());
+            });
+
+            let mut swap_ime = DraftTextInput::default();
+            let mut edit = SwapEdit::default();
+            edit.choose(1);
+            edit.choose(4);
+            let quiet = osk::OskInput::default();
+            let mut select = |ctx: &egui::Context| {
+                let draining = swap_native_ime_draining(ctx, &mut swap_ime, false);
+                swap_input(ctx, &mut edit, ctx.cumulative_frame_nr(), cells, !draining, true, quiet)
+            };
+            frame(vec![], &mut |ctx| assert_eq!(select(ctx), None)); // paint owned geometry
+            let tap = |id| vec![
+                mouse(save, true), touch(id, TouchPhase::Start, save),
+                mouse(save, false), touch(id, TouchPhase::End, save), Event::PointerGone,
+            ];
+            let mut packet = tap(1);
+            let retired = "\u{4f60}";
+            let tail = if ime_first {
+                vec![commit(retired), Event::Text(retired.into())]
+            } else {
+                vec![Event::Text(retired.into()), commit(retired)]
+            };
+            if ime_first { packet.splice(0..0, tail); } else { packet.extend(tail); }
+            frame(packet, &mut |ctx| {
+                assert_eq!(select(ctx), None, "old composition must not confirm the next surface");
+                assert!(!ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Ime(_) | Event::Text(_)))));
+            });
+            frame(tap(2), &mut |ctx| assert_eq!(select(ctx), Some(8), "fresh touch confirms once"));
+            frame(vec![], &mut |ctx| assert_eq!(select(ctx), None, "no replay"));
+            assert_eq!(edit.pair(), Some((1, 4)));
+
+            let mut next_editor = DraftTextInput::default();
+            frame(vec![preedit("hao")], &mut |ctx| {
+                assert!(next_editor.take_native_ime(ctx, true).0.is_empty());
+                assert!(next_editor.composing());
+            });
+            let fresh = "\u{597d}";
+            frame(vec![commit(fresh), Event::Text(fresh.into())], &mut |ctx| {
+                assert_eq!(next_editor.take_native_ime(ctx, true), (fresh.to_owned(), true));
+                assert!(!next_editor.composing());
+            });
+        }
     }
 
     #[test]

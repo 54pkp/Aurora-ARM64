@@ -65,13 +65,17 @@ fn read_privacy(privacy: &Value) -> Option<ProfilePrivacy> {
 /// Read the edit page's data (`data-profile-edit`).
 pub fn parse(body: &str) -> Result<ProfileEdit, String> {
     let d = data_attr(body, "data-profile-edit").ok_or("Steam's edit page didn't have the profile's details")?;
+    Ok(parse_edit_details(&d))
+}
+
+fn parse_edit_details(d: &Value) -> ProfileEdit {
     let loc = d.get("LocationData").cloned().unwrap_or(Value::Null);
     let privacy = d.get("Privacy").and_then(read_privacy).unwrap_or_default();
-    Ok(ProfileEdit {
-        persona_name: text(&d, "strPersonaName"),
-        real_name: text(&d, "strRealName"),
-        custom_url: text(&d, "strCustomURL"),
-        summary: text(&d, "strSummary"),
+    ProfileEdit {
+        persona_name: text(d, "strPersonaName"),
+        real_name: text(d, "strRealName"),
+        custom_url: text(d, "strCustomURL"),
+        summary: text(d, "strSummary"),
         country: text(&loc, "locCountryCode"),
         state: text(&loc, "locStateCode"),
         city: num(&loc, "locCityCode").filter(|c| *c > 0).map(|c| c.to_string()).unwrap_or_default(),
@@ -92,7 +96,7 @@ pub fn parse(body: &str) -> Result<ProfileEdit, String> {
             .filter(|t| !t.0.is_empty())
             .collect(),
         ..Default::default()
-    })
+    }
 }
 
 // ProfileItem.communityitemid is the inventory instance, not item_type,
@@ -271,7 +275,7 @@ fn point_reward_inventory(
 /// Your profile's editable details, privacy, owned items, themes, and featured badge.
 pub async fn load(web: &Web, conn: &Connection, language: &str) -> Result<ProfileEdit, String> {
     let body = crate::market::page(web, &format!("{COMMUNITY}/profiles/{}/edit/info", web.me)).await?;
-    let mut e = parse(&body)?;
+    let mut e = parse_complete_general(&body)?;
     let startup_owner = web.me;
     let startup_owner_matches = || startup_owner != 0
         && conn.is_logged_on() && conn.steam_id() == startup_owner;
@@ -390,19 +394,42 @@ pub enum GeneralOutcome { Accepted, Rejected(String), Unconfirmed }
 /// name cached in the client. Do not accept a missing edit form as a read.
 pub async fn read_general(web: &Web) -> Result<GeneralValues, String> {
     let body = crate::market::page(web, &format!("{COMMUNITY}/profiles/{}/edit/info", web.me)).await?;
-    let d = data_attr(&body, "data-profile-edit").ok_or("Profile details unavailable")?;
-    if d.get("strPersonaName").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty())
-        || ["strRealName","strCustomURL","strSummary"].iter().any(|k| d.get(*k).and_then(Value::as_str).is_none())
-        || !d.get("LocationData").is_some_and(Value::is_object)
-        || !matches!(d.get("ProfilePreferences").and_then(|v| num(v, "hide_profile_awards")), Some(0 | 1)) {
-        return Err("Incomplete profile details".into());
-    }
-    Ok(GeneralValues::read(&parse(&body)?))
+    Ok(GeneralValues::read(&parse_complete_general(&body)?))
 }
 
-async fn post_general(web: &Web, e: &ProfileEdit) -> Result<(reqwest::StatusCode, Value), String> {
-    let form = [
-        ("sessionID", web.session_id.clone()),
+/// Both initial editor drafts and post-write readback need an authoritative
+/// full form. An absent location key isn't the user's explicit empty value.
+fn parse_complete_general(body: &str) -> Result<ProfileEdit, String> {
+    let d = data_attr(body, "data-profile-edit").ok_or("Profile details unavailable")?;
+    let loc = d.get("LocationData");
+    if d.get("strPersonaName")
+        .and_then(Value::as_str)
+        .is_none_or(|s| s.trim().is_empty())
+        || ["strRealName", "strCustomURL", "strSummary"]
+            .iter()
+            .any(|k| d.get(*k).and_then(Value::as_str).is_none())
+        || ["locCountryCode", "locStateCode"].iter().any(|k| {
+            loc.and_then(|v| v.get(*k))
+                .and_then(Value::as_str)
+                .is_none()
+        })
+        || !loc
+            .and_then(|v| num(v, "locCityCode"))
+            .is_some_and(|v| v >= 0)
+        || !matches!(
+            d.get("ProfilePreferences")
+                .and_then(|v| num(v, "hide_profile_awards")),
+            Some(0 | 1)
+        )
+    {
+        return Err("Incomplete profile details".into());
+    }
+    Ok(parse_edit_details(&d))
+}
+
+fn general_form(session_id: &str, e: &ProfileEdit) -> [(&'static str, String); 17] {
+    [
+        ("sessionID", session_id.into()),
         ("type", "profileSave".into()),
         ("weblink_1_title", String::new()),
         ("weblink_1_url", String::new()),
@@ -417,9 +444,16 @@ async fn post_general(web: &Web, e: &ProfileEdit) -> Result<(reqwest::StatusCode
         ("state", e.state.clone()),
         ("city", e.city.clone()),
         ("summary", e.summary.clone()),
-        ("hide_profile_awards", if e.hide_awards { "1" } else { "0" }.into()),
+        (
+            "hide_profile_awards",
+            if e.hide_awards { "1" } else { "0" }.into(),
+        ),
         ("json", "1".into()),
-    ];
+    ]
+}
+
+async fn post_general(web: &Web, e: &ProfileEdit) -> Result<(reqwest::StatusCode, Value), String> {
+    let form = general_form(&web.session_id, e);
     let r = web
         .http
         .post(format!("{COMMUNITY}/profiles/{}/edit/", web.me))
@@ -928,5 +962,118 @@ mod tests {
         assert!(super::avatar_mime(b"not an image").is_err());
         // Renamed non-image payload must not pass via extension fallback.
         assert!(super::avatar_mime(b"<html>not png</html>").is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod general_form_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn editor_html(details: &Value) -> String {
+        let attr = details
+            .to_string()
+            .replace('&', "&amp;")
+            .replace('"', "&quot;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        format!("<div data-profile-edit=\"{attr}\"></div>")
+    }
+
+    fn details() -> Value {
+        json!({
+            "strPersonaName": "玩家・Zoë",
+            "strRealName": "",
+            "strCustomURL": "player-test",
+            "strSummary": "日本語 & <示例> «été» 🧭",
+            "LocationData": {
+                "locCountryCode": "JP", "locStateCode": "13", "locCityCode": "810",
+                "locCountry": "日本", "locState": "東京都", "locCity": "合成"
+            },
+            "ProfilePreferences": {"hide_profile_awards": 1},
+            "ActiveTheme": {"theme_id": "sample"}
+        })
+    }
+
+    #[test]
+    fn initial_draft_waits_for_authoritative_form() {
+        let mut partial = details();
+        partial.as_object_mut().unwrap().remove("strSummary");
+        assert!(parse_complete_general(&editor_html(&partial)).is_err());
+        partial["strSummary"] = json!("");
+        let recovered = parse_complete_general(&editor_html(&partial)).unwrap();
+        assert_eq!(recovered.summary, "");
+        assert_eq!(recovered.persona_name, "玩家・Zoë");
+        assert_eq!(recovered.theme, "sample");
+    }
+
+    #[test]
+    fn partial_location_readback_does_not_become_an_empty_or_modified_draft() {
+        for key in ["locCountryCode", "locStateCode", "locCityCode"] {
+            let mut partial = details();
+            partial["LocationData"].as_object_mut().unwrap().remove(key);
+            assert!(
+                parse_complete_general(&editor_html(&partial)).is_err(),
+                "omitted {key}"
+            );
+        }
+        for city in [json!(null), json!(""), json!(-1), json!("x100")] {
+            let mut partial = details();
+            partial["LocationData"]["locCityCode"] = city;
+            assert!(parse_complete_general(&editor_html(&partial)).is_err());
+        }
+        let complete = parse_complete_general(&editor_html(&details())).unwrap();
+        assert_eq!(
+            GeneralValues::read(&complete).location,
+            (
+                "JP".into(),
+                "13".into(),
+                "810".into(),
+                "合成, 東京都, 日本".into()
+            )
+        );
+    }
+
+    #[test]
+    fn request_changes_one_field_but_keeps_multilingual_and_explicit_blank_values() {
+        let mut edit = parse_complete_general(&editor_html(&details())).unwrap();
+        edit.privacy.friends = 2;
+        let before = general_form("synthetic-session", &edit);
+        let mut draft = GeneralValues::read(&edit);
+        draft.summary = "Résumé 中文 & <演示> 🧭".into();
+        draft.apply(&mut edit);
+        let after = general_form("synthetic-session", &edit);
+        for ((key, old), (same, new)) in before.iter().zip(&after) {
+            assert_eq!(key, same);
+            if *key == "summary" {
+                assert_eq!(old, "日本語 & <示例> «été» 🧭");
+                assert_eq!(new, "Résumé 中文 & <演示> 🧭");
+            } else {
+                assert_eq!(old, new, "{key}");
+            }
+        }
+        assert!(after.iter().any(|(k, v)| *k == "real_name" && v.is_empty()));
+        assert!(after.iter().any(|(k, v)| *k == "city" && v == "810"));
+        assert_eq!((edit.privacy.friends, edit.theme.as_str()), (2, "sample"));
+    }
+
+    #[test]
+    fn explicit_location_clear_is_serializable_after_partial_response() {
+        let mut recovered = details();
+        recovered["LocationData"] = json!({});
+        assert!(parse_complete_general(&editor_html(&recovered)).is_err());
+        recovered["LocationData"] = json!({
+            "locCountryCode": "", "locStateCode": "", "locCityCode": 0
+        });
+        let edit = parse_complete_general(&editor_html(&recovered)).unwrap();
+        let form = general_form("synthetic-session", &edit);
+        for k in ["country", "state", "city"] {
+            assert!(form.iter().any(|(f, v)| *f == k && v.is_empty()), "{k}");
+        }
+        assert!(
+            form.iter()
+                .any(|(k, v)| *k == "customURL" && v == "player-test")
+        );
     }
 }
