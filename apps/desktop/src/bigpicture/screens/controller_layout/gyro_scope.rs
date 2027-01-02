@@ -1288,4 +1288,89 @@ mod tests {
         assert_eq!(serde_json::to_vec(&cfg.native_axes).unwrap(), saved_groups);
         assert_eq!(cfg.gyro_behavior, GyroBehaviorMode::AsRightStick);
     }
+
+    #[test]
+    fn m51a_inherited_same_name_layer_cancel_and_reopen_use_the_current_base() {
+        let doc=LayoutDocument::parse(r#""controller_mappings" {
+            "actions" {"Desktop" {"title" "Desktop"} "Game" {"title" "Game"}}
+            "action_layers" {"Aim" {"title" "Shared"}}
+            "preset" {"id" "0" "name" "Desktop"}
+            "preset" {"id" "1" "name" "Game"}
+            "preset" {"id" "2" "name" "Aim"}
+        }"#).unwrap();
+        let app=42;
+        let base=serde_json::json!({"scope_version":2,"game":app,
+            "owner":76561197960265735_u64,"account":7,"login_epoch":3,"choice":BindingChoice::Auto,
+            "layout_sha256":"a".repeat(64),"copy_sha256":"b".repeat(64),
+            "device":{"backend":"SDL3","id":"fixture","generation":7,"epoch":"fixture",
+                "vendor":1,"product":2,"gyro_source":"sdl3:7"}});
+        let identity=|name:&str,index:u64| {
+            let mut v=base.clone();v["device"].as_object_mut().unwrap().remove("gyro_source");
+            v["set"]=name.into();v["index"]=index.into();v
+        };
+        let desktop=identity("Desktop",0);
+        let game=identity("Game",1);
+        let mut cfg=GameControllerConfig{gyro_behavior:GyroBehaviorMode::Off,..Default::default()};
+        let select=|cfg:&mut GameControllerConfig,id:&serde_json::Value| {
+            cfg.action_set_history=vec![id.clone()];cfg.action_set_scope=Some(id.clone());
+        };
+        let mut parents=Vec::new();
+        let mut layers=Vec::new();
+        let empty=ScopedAxisTuning::default();
+        let original=ScopedAxisTuning{gyro_gate:Some(ScopedGyroGate{activation:GyroActivation::ButtonHold,
+            button_mask:activation_buttons()[0].1}),
+            gyro_mouse_response:ScopedGyroResponse{sensitivity_pct:Some(173),deadzone_deg_s:Some(4)},
+            gyro_stick_response:ScopedGyroResponse{sensitivity_pct:Some(92),deadzone_deg_s:Some(9)},..empty};
+        let caps=GyroEditorCapabilities{output:GyroOutputCapability::NativePad,activation:Default::default()};
+        for (id,mode) in [(&desktop,ScopedGyroMode::AsMouse),(&game,ScopedGyroMode::AsRightStick)]{
+            select(&mut cfg,id);
+            let parent=scope_for_document(base.clone(),&doc,&cfg).unwrap();
+            let targets=edit_targets(&parent,&doc,&cfg);
+            assert_eq!(targets.len(),2);
+            assert_eq!(targets[0],parent);
+            let target=targets[1].clone();
+            assert!(NativeAxisGroup::set(app,&mut cfg.native_axes,&parent,empty,ScopedAxisTuning{gyro_mode:mode,..empty}));
+            assert!(NativeAxisGroup::set(app,&mut cfg.native_axes,&target,empty,original));
+            parents.push(parent);layers.push(target);
+        }
+        assert_eq!(layers[0]["gyro_layer"],layers[1]["gyro_layer"]);
+        assert_eq!(layers[0]["gyro_layer_index"],layers[1]["gyro_layer_index"]);
+        assert_ne!(layers[0],layers[1]);
+        let old=cfg.native_axes.clone();
+        let mut review=ActivationReview::default();
+        let proposal=ScopedAxisTuning{gyro_gate:Some(ScopedGyroGate{activation:GyroActivation::ButtonNotHeld,
+            button_mask:activation_buttons()[1].1}),..original};
+        assert!(review.stage_candidate(&layers[0],original,proposal,caps,true,false,20));
+        assert_eq!(review.save_candidate_for(&layers[1],original,caps,true,false,21),None);
+        review.retarget(); // real chooser retarget discards pending proposal
+        for (i,id,mode) in [(1,&game,GyroBehaviorMode::AsRightStick),(0,&desktop,GyroBehaviorMode::AsMouse)]{
+            select(&mut cfg,id);
+            let parent=scope_for_document(base.clone(),&doc,&cfg).unwrap();
+            assert_eq!(parent,parents[i]);
+            let target=edit_targets(&parent,&doc,&cfg)[1].clone();
+            assert_eq!(target,layers[i]);
+            assert_eq!(inherited_mode(&cfg,app,&target),mode);
+            let tuning=NativeAxisGroup::desired(app,&cfg.native_axes,&target).unwrap();
+            assert_eq!(tuning,original);
+            assert_eq!(review.save_candidate_for(&target,tuning,caps,true,false,22),None);
+            assert_eq!(overview_saved_label(GyroBehaviorMode::Inherit,&target,&cfg,app),GyroBehaviorMode::Inherit.label());
+            let choices=choices_for_review(tuning,caps,true,mode,false);
+            assert!(choices[0].0.ends_with(mode.label()));
+            assert!(!choices.iter().any(|(label,_)|label.starts_with(t!("Gyro sensitivity"))));
+        }
+        assert_eq!(cfg.native_axes,old);
+        // Fresh explicit mode enables only its response lane; the other
+        // base's persisted dormant response and activation are byte-identical.
+        let target=&layers[0];
+        let selected=choices_for_review(original,caps,true,GyroBehaviorMode::AsMouse,false)
+            .into_iter().filter_map(|(_,n)|n).find(|n|n.gyro_mode==ScopedGyroMode::AsMouse).unwrap();
+        assert_eq!(selected,ScopedAxisTuning{gyro_mode:ScopedGyroMode::AsMouse,..original});
+        assert!(NativeAxisGroup::set(app,&mut cfg.native_axes,target,original,selected));
+        let next=choices_for_review(selected,caps,true,GyroBehaviorMode::AsMouse,false)
+            .into_iter().filter_map(|(_,n)|n).find(|n|n.gyro_mouse_response.sensitivity_pct==Some(174)).unwrap();
+        assert!(NativeAxisGroup::set(app,&mut cfg.native_axes,target,selected,next));
+        assert_eq!(NativeAxisGroup::desired(app,&cfg.native_axes,&layers[1]),Some(original));
+        assert_eq!(next.gyro_gate,original.gyro_gate);
+        assert_eq!(next.gyro_stick_response,original.gyro_stick_response);
+    }
 }

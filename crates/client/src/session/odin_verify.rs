@@ -495,4 +495,66 @@ mod tests {
             assert!(!check(row));
         }
     }
+
+    #[test]
+    fn verify_cancelled_app_late_failure_keeps_other_app_and_retry_receipts_separate() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async {
+            // Both worker error and an otherwise reviewable report can arrive
+            // after Stop. A second AppID is live while the first is retiring.
+            for failed in [true, false] {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let old = Arc::new(Progress::default());
+                let other = Arc::new(Progress::default());
+                let retry = Arc::new(Progress::default());
+                let (release, wait) = std::sync::mpsc::channel();
+                let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+                start_worker(42, old.clone(), Arc::new(move |event| {
+                    if let Event::Download(status) = event { let _ = event_tx.send(status); }
+                }), None, tx.clone(), move |_| {
+                    wait.recv().unwrap();
+                    if failed { panic!("synthetic cancelled worker failure"); }
+                    VerifyReport { files: 1, missing: vec!["content".into()], ..Default::default() }
+                });
+                let sample = tokio::time::timeout(Duration::from_secs(3), event_rx.recv()).await.unwrap().unwrap();
+                assert_eq!(sample.app_id, 42);
+                assert!(sample.verifying());
+                old.cancel.store(true, Ordering::Release);
+
+                start_worker(9, other.clone(), Arc::new(|_| {}), None, tx.clone(), |p| {
+                    p.total_bytes.store(4, Ordering::Release);
+                    p.done_bytes.store(4, Ordering::Release);
+                    VerifyReport { files: 1, ok: 1, ..Default::default() }
+                });
+                let (app, owner, report, _) = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+                assert_eq!(app, 9);
+                assert!(Arc::ptr_eq(&other, &owner));
+                assert!(!other.cancel.load(Ordering::Acquire));
+                assert_eq!(classify(&finish(&owner, report, false)), Outcome::Passed);
+
+                release.send(()).unwrap();
+                let (app, owner, report, _) = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+                assert_eq!(app, 42);
+                assert!(Arc::ptr_eq(&old, &owner) && !Arc::ptr_eq(&retry, &owner));
+                let cancelled = finish(&owner, report, false);
+                assert_eq!(classify(&cancelled), Outcome::Cancelled);
+                assert!(cancelled.missing.is_empty() && cancelled.ok == 0);
+                // The cancelled worker's event stream closes at its terminal.
+                assert!(tokio::time::timeout(Duration::from_secs(3), event_rx.recv()).await.unwrap().is_none());
+
+                // As in the actor, retry only after the old receipt retires.
+                start_worker(42, retry.clone(), Arc::new(|_| {}), None, tx, |p| {
+                    p.total_bytes.store(8, Ordering::Release);
+                    p.done_bytes.store(8, Ordering::Release);
+                    VerifyReport { files: 1, ok: 1, ..Default::default() }
+                });
+                let (app, owner, report, _) = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+                assert_eq!(app, 42);
+                assert!(Arc::ptr_eq(&retry, &owner) && !Arc::ptr_eq(&old, &owner));
+                assert!(!retry.cancel.load(Ordering::Acquire));
+                assert_eq!(classify(&finish(&owner, report, false)), Outcome::Passed);
+                assert!(tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().is_none());
+            }
+        });
+    }
 }

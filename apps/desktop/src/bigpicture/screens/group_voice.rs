@@ -210,8 +210,8 @@ impl CallMedia {
         // Unverified playback projection and paints the old roster's names
         // and sound-off flags alongside it. Keep safety controls and passive
         // route status available, but never pair those with unbound people.
-        if !matches!(scope.target, CallTarget::Room { .. })
-            || !party_roster_scope_current(self.scope, scope, state.voice_settings.readback.session)
+        let CallTarget::Room { group, room } = scope.target else { return Vec::new(); };
+        if !party_roster_scope_current(self.scope, scope, state.voice_settings.readback.session)
             || friends_voice::call_playback_readout(state, scope).is_none()
         {
             return Vec::new();
@@ -225,10 +225,14 @@ impl CallMedia {
             (id, name)
         }).collect();
         member_labels(&mut names);
-        people.into_iter().zip(names).map(|(person, (_, name))| PartyReadout {
-            name,
-            activity: friends_voice::participant_label(state, scope, call, person),
-            sound_off: friends_voice::participant_sound_status(state, call, person).is_some(),
+        // A room lease does not prove that every retained call participant
+        // still belongs to its roster. Match the full page's activity gate;
+        // an explicitly absent member cannot light Talking or Sound off.
+        let observed_room = current_room(state, group, room);
+        people.into_iter().zip(names).map(|(person, (_, name))| {
+            let (activity, sound) = friends_voice::visible_participant_status(
+                state, scope, call, person, observed_room);
+            PartyReadout { name, activity, sound_off: sound.is_some() }
         }).collect()
     }
 
@@ -897,6 +901,8 @@ mod tests {
         let (mut state, session) = w52_room_mic_status_fixture();
         state.account = "synthetic".into();
         let scope = state.voice_call_scope.unwrap();
+        state.chat_groups.get_mut(&22).unwrap().rooms[0].members_in_voice = vec![31, 32];
+        state.chat_groups.get_mut(&23).unwrap().rooms[0].members_in_voice = vec![32];
         for id in [31, 32] {
             state.personas.insert(id, Persona { steam_id: id, name: "Same name".into(), ..Default::default() });
         }
@@ -1144,6 +1150,7 @@ mod tests {
         call.target = next.target;
         call.phase = CallPhase::InCall;
         call.people = vec![Participant { steam_id: 11, stream_revision: 3, talking: true, ..Default::default() }];
+        state.chat_groups.get_mut(&23).unwrap().rooms[0].members_in_voice = vec![11];
         call.deaf = false;
         state.apply(&Event::Voice(VoiceEvent::State(voice.clone())));
         state.apply(&Event::VoiceScope(Some(next)));

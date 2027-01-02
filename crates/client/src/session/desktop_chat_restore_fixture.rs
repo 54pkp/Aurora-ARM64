@@ -238,6 +238,89 @@ pub fn replay_invite_cancel(
     observe("other-account", &state, &receipts, Some(&other));
 }
 
+
+/// Fixed mixed-room trace for the desktop restore consumer. The display names
+/// intentionally collide and a room ID is also the DM peer ID. No observer can
+/// supply an account, event or command, and no send endpoint is constructed.
+#[cfg(any(test, debug_assertions))]
+pub fn replay_mixed_restore(mut observe: impl FnMut(&'static str, &State, &Event)) {
+    use model::{ChatGroup, ChatRoleActions, ChatRoomChannel, GroupMessage, Persona};
+    const GROUP: u64 = 0x7f00_0000_0000_00a1;
+    const TWIN: u64 = GROUP + 1;
+    let mut state = State::default();
+    let mut book = FriendRequestBook::default();
+    let mut friends = HashMap::new();
+    let mut emit = |stage, event| {
+        state.apply(&event);
+        observe(stage, &state, &event);
+    };
+    let groups = |joined_twin| Event::ChatGroups([ (GROUP, 9), (TWIN, joined_twin) ]
+        .into_iter().map(|(id, time_joined)| ChatGroup {
+            id, name: "synthetic same title".into(), time_joined, my_rank: 20,
+            default_role_id: 7,
+            role_actions: vec![ChatRoleActions { role_id: 7, can_chat: true,
+                can_view_history: true, ..Default::default() }],
+            rooms: vec![ChatRoomChannel { id: PEER, name: "synthetic same title".into(),
+                ..Default::default() }], ..Default::default()
+        }).collect());
+    let page = |group, time, ordinal| Event::GroupHistory {
+        group_id: group, chat_id: PEER, prepend: false, more: true,
+        messages: vec![GroupMessage { group_id: group, chat_id: PEER, from: PEER,
+            text: format!("synthetic room {group}/{time}/{ordinal}"), time, ordinal,
+            invite: None, group_invite: None, deleted: false, server_msg: None,
+            reactions: vec![], mentioned_me: false, media: vec![] }],
+    };
+    let persona = || Event::Personas(vec![Persona { steam_id: PEER,
+        name: "synthetic same title".into(), ..Default::default() }]);
+    login(&mut emit, 7);
+    roster(&mut emit, &mut book, &mut friends, 7, packet(true, true), "first-raw", "first-typed");
+    emit("first-names", persona());
+    emit("first-groups", groups(9));
+    emit("first-dm", history(&[20, 30]));
+    emit("first-group", page(GROUP, 50, 2));
+    emit("first-twin", page(TWIN, 60, 3));
+    emit("offline", Event::Link(Link::Offline));
+    // No raw current roster may resurrect a group page while disconnected.
+    emit("offline-late-page", page(GROUP, 51, 4));
+    login(&mut emit, 8);
+    roster(&mut emit, &mut book, &mut friends, 8, packet(true, true),
+        "reconnect-raw", "reconnect-typed");
+    emit("reconnect-names", persona());
+    emit("reconnect-groups", groups(10)); // same GROUP, rejoined TWIN
+    emit("reconnect-dm", history(&[20, 30]));
+    emit("reconnect-group", page(GROUP, 50, 2));
+    emit("reconnect-group-duplicate", page(GROUP, 50, 2));
+    emit("reconnect-twin", page(TWIN, 80, 4));
+
+    // The next account shares BOTH numeric room keys and rendered names.
+    // No LoggedOut or link transition supplies an accidental cache reset.
+    let other = OWNER + 1;
+    emit("other-login", Event::LoggedIn { steam_id: other, account: "other-synthetic".into() });
+    emit("other-epoch", Event::LaunchEpoch { owner: other, epoch: 9 });
+    emit("other-online", Event::Link(Link::Online));
+    let fresh = packet(true, true);
+    let (touched, valid) = super::apply_friend_list_rows(&fresh, &mut friends, |_| {});
+    assert!(valid);
+    emit("other-raw", Event::Friends(friends.iter().map(|(&id, &rel)| (id, rel)).collect()));
+    let proof = book.observe(FriendRequestScope::live(other, 9, 0, true),
+        true, &touched, &friends, Instant::now()).unwrap();
+    emit("other-typed", Event::FriendRequestRoster(proof));
+    emit("other-names", persona());
+    emit("other-groups", groups(10));
+    // A negative old-epoch/owner receipt with the same group and room cannot
+    // publish. It deliberately supplies no current actor/read witness.
+    let retired = crate::GroupHistoryReadTicket {
+        owner: OWNER, epoch: 8, group: GROUP, room: PEER, before: None,
+        membership: 1, visit: 1, order: 1,
+    };
+    let Event::GroupHistory { messages, .. } = page(GROUP, 99, 5) else { unreachable!() };
+    emit("other-late-read", Event::GroupHistoryReadback { ticket: retired,
+        outcome: crate::GroupHistoryOutcome::Page { more: false, messages } });
+    emit("other-dm", history(&[100]));
+    emit("other-group", page(GROUP, 110, 6));
+    emit("other-twin", page(TWIN, 120, 7));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,5 +465,58 @@ mod tests {
         state.apply(&history(&[40]));
         let current_rows = state.chats.get(&PEER).unwrap();
         assert_eq!(current_rows.iter().map(|m| m.time).collect::<Vec<_>>(), [40]);
+    }
+
+    #[test]
+    fn m50q_mixed_restore_separates_same_named_rooms_and_different_owners() {
+        const GROUP:u64 = 0x7f00_0000_0000_00a1;
+        const TWIN:u64 = GROUP + 1;
+        let rows = |state: &State, group| state.group_messages.get(&(group, PEER))
+            .map(|rows| rows.iter().map(|m| (m.time,m.ordinal)).collect::<Vec<_>>());
+        let dm = |state: &State| state.chats.get(&PEER)
+            .map(|rows| rows.iter().map(|m| m.time).collect::<Vec<_>>());
+        let mut checked = 0;
+        replay_mixed_restore(|stage, state, _| {
+            match stage {
+                "first-twin" => {
+                    assert_eq!(state.personas[&PEER].name, state.chat_groups[&GROUP].name);
+                    assert_eq!(state.chat_groups[&GROUP].name,state.chat_groups[&TWIN].name);
+                    assert_eq!(dm(state),Some(vec![20,30]));
+                    assert_eq!(rows(state,GROUP),Some(vec![(50,2)]));
+                    assert_eq!(rows(state,TWIN),Some(vec![(60,3)]));
+                    assert_eq!(state.group_history_cursor(GROUP,PEER),Some((50,2)));
+                }
+                "offline" | "offline-late-page" | "other-login" | "other-epoch" |
+                "reconnect-groups" | "other-groups" | "other-late-read" => {
+                    assert_eq!(dm(state),None,"{stage}");
+                    assert_eq!(rows(state,GROUP),None,"{stage}");
+                    assert_eq!(rows(state,TWIN),None,"{stage}");
+                    assert_eq!(state.group_history_cursor(GROUP,PEER),None,"{stage}");
+                    assert!(!state.unread.contains_key(&PEER));
+                }
+                "reconnect-group-duplicate" => {
+                    assert_eq!(dm(state),Some(vec![20,30]));
+                    assert_eq!(rows(state,GROUP),Some(vec![(50,2)]));
+                    assert_eq!(rows(state,TWIN),None);
+                    assert_eq!(state.group_history_cursor(GROUP,PEER),Some((50,2)));
+                }
+                "reconnect-twin" => {
+                    assert_eq!(rows(state,GROUP),Some(vec![(50,2)]));
+                    assert_eq!(rows(state,TWIN),Some(vec![(80,4)]));
+                    assert_eq!(state.group_history_cursor(TWIN,PEER),Some((80,4)));
+                }
+                "other-twin" => {
+                    assert_eq!(state.steam_id, OWNER+1);
+                    assert_eq!(dm(state),Some(vec![100]));
+                    assert_eq!(rows(state,GROUP),Some(vec![(110,6)]));
+                    assert_eq!(rows(state,TWIN),Some(vec![(120,7)]));
+                    assert_eq!(state.group_history_cursor(GROUP,PEER),Some((110,6)));
+                    assert!(!state.unread.contains_key(&PEER));
+                }
+                _ => return,
+            }
+            checked += 1;
+        });
+        assert_eq!(checked, 11);
     }
 }

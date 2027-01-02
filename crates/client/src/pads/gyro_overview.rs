@@ -97,7 +97,7 @@ fn overview(
     let native_possible = snapshot.controllers.iter().any(|pad| pad.backend == "SDL3");
     let Some(roster) = roster.filter(|roster| {
         now.checked_duration_since(roster.0).is_some_and(|age| age <= ActionDeviceDuration::from_millis(250))
-            && roster.1.len() == roster.2.len()
+            && roster.1.len() == roster.2.len() && roster.1.len() == roster.3.len()
     }) else {
         // An explicit selection never silently falls back or switches. A
         // fallback inspection-only sensor has no native edit roster to await.
@@ -330,5 +330,40 @@ mod tests {
         assert_eq!(overview_from_lock(&s, Some(&a), Some(&r), || now), GyroOverview::Stale);
         drop(held);
         assert_eq!(overview_from_lock(&s, None, Some(&r), || now), GyroOverview::Ready(a));
+    }
+
+    #[test]
+    fn m51a_gyro_overview_rejects_unpaired_output_roster_before_mode_review() {
+        use crate::pads::gyro_editor_capabilities_in;
+        let now=ActionDeviceInstant::now();
+        let a=endpoint("one",1,"sdl3:1");
+        let b=endpoint("two",2,"sdl3:2");
+        let s=detection(vec![pad("one","SDL3",true),pad("two","SDL3",true)]);
+        let good=roster_with_outputs(now,vec![(a.clone(),GyroOutputCapability::RelativeOnly),
+            (b.clone(),GyroOutputCapability::NativePad)]);
+        assert_eq!(overview(&s,None,Some(&good),now),GyroOverview::SelectDevice);
+        for target in [&a,&b] {
+            assert_eq!(overview(&s,Some(target),Some(&good),now),GyroOverview::Ready(target.clone()));
+            assert!(gyro_editor_capabilities_in(&good,target).is_some());
+        }
+        // A malformed parallel vector cannot be recognized as a current
+        // output witness, even for the first endpoint whose index exists.
+        let mut short=good.clone();
+        short.3.pop();
+        assert!(gyro_editor_capabilities_in(&short,&b).is_none());
+        let mut long=good.clone();
+        long.3.push(GyroOutputCapability::Unavailable);
+        for bad in [&short,&long] {
+            assert_eq!(overview(&s,None,Some(bad),now),GyroOverview::Missing);
+            assert_eq!(overview(&s,Some(&a),Some(bad),now),GyroOverview::Stale);
+            assert_eq!(overview(&s,Some(&b),Some(bad),now),GyroOverview::Stale);
+        }
+        // A fully paired fresh roster supports the original exact mode
+        // choices; the guard did not disable its legitimate output facts.
+        let one=gyro_editor_capabilities_in(&good,&a).unwrap().output;
+        let two=gyro_editor_capabilities_in(&good,&b).unwrap().output;
+        assert!(one.allows(crate::pads::ScopedGyroMode::AsMouse));
+        assert!(!one.allows(crate::pads::ScopedGyroMode::AsRightStick));
+        assert!(two.allows(crate::pads::ScopedGyroMode::AsRightStick));
     }
 }

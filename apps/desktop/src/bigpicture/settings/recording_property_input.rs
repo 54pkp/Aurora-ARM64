@@ -613,11 +613,38 @@ pub(in crate::bigpicture) fn recording_property_feedback(
 /// A Settings re-entry terminal can outlive a capture authorization. Only the
 /// current lifecycle receipt may describe a newly observed live capture.
 /// Busy saves are real admitted jobs, including those with a retired notice.
+/// An eligible, stopped manual segment is current work, even when a
+/// previously completed Settings-only receipt survived reauthorization.
+pub(in crate::bigpicture) fn recording_property_closed_manual_tail(
+    current: bool, ctl: &RecordingControlSnapshot,
+    source: Option<RecordingCapabilityReadback>, saving: bool,
+) -> bool {
+    current && !saving && ctl.mode == RecordingMode::Manual
+        && ctl.manual_ticket.is_some_and(|ticket| ticket != 0)
+        && !ctl.reviewing && !ctl.awaiting_return && !ctl.review_elsewhere && !ctl.can_revoke
+        && source.is_none_or(|readback| matches!(readback.phase, RecordingReadbackPhase::Idle))
+        && !matches!(ctl.state.as_ref(), Some(RecordingState::Recording { .. } | RecordingState::Saving))
+}
+
+/// Keep a current manual tail or the master-Off ceiling as primary copy.
+/// A current terminal failure remains visible, rather than becoming a
+/// misleading current-session status or disappearing.
+pub(in crate::bigpicture) fn recording_property_card_status(
+    reason: &str, save_label: Option<&str>, retain_primary: bool,
+) -> String {
+    match save_label {
+        Some(label) if retain_primary && label != reason => format!("{reason}\n{label}"),
+        Some(label) => label.to_owned(),
+        None => reason.to_owned(),
+    }
+}
+
 pub(in crate::bigpicture) fn recording_property_receipt(
     state: Option<&RecordingState>,
     source: Option<RecordingCapabilityReadback>,
     recent: Option<RecentRecordingState>,
     reentry: Option<RecentRecordingState>,
+    manual_tail: bool,
 ) -> Option<RecentRecordingState> {
     if reentry == Some(RecentRecordingState::Saving) {
         return reentry;
@@ -626,7 +653,7 @@ pub(in crate::bigpicture) fn recording_property_receipt(
         Some(readback) => !matches!(readback.phase, RecordingReadbackPhase::Idle),
         None => matches!(state, Some(RecordingState::Recording { .. } | RecordingState::Saving)),
     };
-    recent.or(reentry.filter(|_| !current_capture))
+    recent.or(reentry.filter(|_| !current_capture && !manual_tail))
 }
 
 /// Shared status for Settings and Properties. A coarse Recording state does
@@ -2166,7 +2193,7 @@ mod tests {
             else { recording_live_label(source).unwrap_or_else(|| i18n::t!("No active recording")) };
         let mut replay = None;
             let receipt = recording_property_receipt(state, source, off_feedback.or(recent),
-                reentry.as_ref().map(|save| save.state));
+                reentry.as_ref().map(|save| save.state), false);
             let save_label = reentry.as_ref().filter(|save| Some(save.state) == receipt)
                 .map(|save| save.label.clone())
                 .or_else(|| receipt.map(|state| recording_save_status(state, None)));
@@ -2190,6 +2217,66 @@ mod tests {
             }
 
         (status_text, hint, replay)
+    }
+
+
+    #[test]
+    fn m51a_properties_reopened_manual_tail_does_not_report_prior_clip_as_saved() {
+        use super::{recording_property_card_status, recording_property_closed_manual_tail,
+            recording_property_receipt, recording_save_status, settings_save_receipt_for_view,
+            RecordingCapabilityReadback as Readback, RecordingReadbackPhase as Phase,
+            RecordingMode as Mode, RecordingState as State, RecentRecordingState as Recent};
+        use crate::app::client_lifecycle::{identity, RecordingSaveFailure as Failure, RecordingUiLifecycle};
+        use crate::bigpicture::{RecordingControlSnapshot, system::recording::RecordingScope};
+        let scope = RecordingScope { account: 7, app_id: 42, session: 9, output: "fixture".into() };
+        let launch = identity(&scope);
+        let now = std::time::Instant::now();
+        let mut ui = RecordingUiLifecycle::default();
+        ui.bind_session(Some(7), 3, Some(launch));
+        ui.observe(&scope);
+        ui.record_recent_admission(scope.clone(), 8, false);
+        assert!(ui.record_recent_terminal(&scope, 8, Ok(12_000), now));
+        // Reauthorization of the same output retains the Settings-only receipt,
+        // not its old capture grant or its old visible terminal.
+        ui.revoke();
+        ui.observe(&scope);
+        ui.remember_manual_seal(scope.clone(), 14, now);
+        assert_eq!(ui.sealed_manual(Some(launch), now), Some((&scope, 14)));
+        assert!(ui.recent_state_at(Some(launch), now).is_none());
+        let prior = settings_save_receipt_for_view(&ui, launch, Some(42), 3, now).unwrap().2;
+        assert_eq!(prior, Recent::Saved { duration_ms: 12_000 });
+        let mut ctl = RecordingControlSnapshot { mode: Mode::Manual, state: Some(State::Idle),
+            reviewing: false, awaiting_return: false, review_elsewhere: false, can_review: false,
+            can_save: false, sealed_ticket: None, manual_ticket: Some(14), savable_ms: None,
+            recent: None, can_revoke: false, elapsed: 0, app_id: Some(42) };
+        let idle = Some(Readback { phase: Phase::Idle, sealed_replay_ms: None });
+        let reason = i18n::t!("Manual recording stopped. Save or discard this recording.");
+        let tail = recording_property_closed_manual_tail(true, &ctl, idle, false);
+        assert!(tail);
+        let receipt = recording_property_receipt(ctl.state.as_ref(), idle, ctl.recent, Some(prior), tail);
+        let label = receipt.map(|state| recording_save_status(state, None));
+        assert_eq!(recording_property_card_status(reason, label.as_deref(), tail), reason);
+        // A new admitted job and its terminal still outrank the old save.
+        ui.record_recent_admission(scope.clone(), 9, false);
+        let busy = settings_save_receipt_for_view(&ui, launch, Some(42), 3, now).unwrap().2;
+        assert_eq!(busy, Recent::Saving);
+        assert!(!recording_property_closed_manual_tail(true, &ctl, idle, true));
+        assert_eq!(recording_property_receipt(ctl.state.as_ref(), idle, None, Some(busy), false), Some(Recent::Saving));
+        assert!(ui.record_recent_terminal(&scope, 9, Err(Failure::DestinationFull), now));
+        ctl.recent = ui.recent_state_at(Some(launch), now);
+        let fail = recording_property_receipt(ctl.state.as_ref(), idle, ctl.recent, None, tail);
+        let label = fail.map(|state| recording_save_status(state, None)).unwrap();
+        assert_eq!(label, Failure::DestinationFull.message());
+        assert_eq!(recording_property_card_status(reason, Some(&label), tail),
+            format!("{reason}\n{}", Failure::DestinationFull.message()));
+        for phase in [Phase::Starting, Phase::RebuildingGameAudio, Phase::Stopping, Phase::Healthy { started_unix_secs: 1 }] {
+            assert!(!recording_property_closed_manual_tail(true, &ctl, Some(Readback {phase, sealed_replay_ms: None}), false));
+        }
+        assert!(!recording_property_closed_manual_tail(false, &ctl, idle, false));
+        ctl.manual_ticket = None;
+        assert!(!recording_property_closed_manual_tail(true, &ctl, idle, false));
+        assert_eq!(recording_property_receipt(ctl.state.as_ref(), idle, None, Some(prior), false), Some(prior));
+        assert!(settings_save_receipt_for_view(&ui, launch, Some(43), 3, now).is_none());
     }
 
     #[test]

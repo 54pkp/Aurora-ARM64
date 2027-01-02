@@ -1068,7 +1068,7 @@ mod tests {
         s.launch_epoch = 3;
         s.chat_groups.insert(20, model::ChatGroup { id: 20, name: "Test party".into(),
             rooms: vec![model::ChatRoomChannel { id: 31, name: "Studio".into(), voice_allowed: true,
-                ..Default::default() }], ..Default::default() });
+                members_in_voice: vec![3], ..Default::default() }], ..Default::default() });
         s.voice_settings.output_volume = 1.0;
         s.voice_settings.readback.session = Some(session);
         s.voice_settings.readback.output_device.verified_route = Some((scope, "synthetic-out".into()));
@@ -1401,10 +1401,12 @@ mod tests {
         s.personas.insert(second, model::Persona { steam_id: second, name: "Second member".into(),
             ..Default::default() });
         s.voice.call.as_mut().unwrap().people[0].steam_id = second;
+        s.chat_groups.get_mut(&20).unwrap().rooms[0].members_in_voice = vec![4];
         assert_eq!(media(&s, scope).unwrap().1, Some(format!("{}: Second member", t!("Talking"))));
         s.voice.call.as_mut().unwrap().people.push(model::voice::Participant {steam_id: second, ..peer.clone()});
         assert_eq!(media(&s, scope).unwrap().1, None, "ambiguous duplicate is not a speaker");
         s.voice.call.as_mut().unwrap().people = vec![peer];
+        s.chat_groups.get_mut(&20).unwrap().rooms[0].members_in_voice = vec![3];
         s.voice.call.as_mut().unwrap().deaf = true;
         assert_eq!(media(&s, scope), Some((t!("Sound off").to_owned(), None, None)));
         s.voice.call.as_mut().unwrap().deaf = false;
@@ -1466,6 +1468,7 @@ mod tests {
         state.personas.insert(second, model::Persona {
             steam_id: second, name: "Synthetic muted member".into(), ..Default::default()
         });
+        state.chat_groups.get_mut(&20).unwrap().rooms[0].members_in_voice.push(4);
         state.voice.call.as_mut().unwrap().people.push(model::voice::Participant {
             steam_id: second, stream_revision: 18, talking: true, muted: true,
             ..Default::default()
@@ -1937,5 +1940,45 @@ mod tests {
             "new generation must not inherit old verified routes to light Talking");
         assert!(next_text.iter().any(|s| s.contains("STUDIO")));
         assert!(next_text.iter().any(|s| s.contains(t!("People in voice chat"))));
+    }
+
+    #[test]
+    fn m51a_qam_same_channel_late_participant_activity_requires_current_roster() {
+        use crate::bigpicture::screens::{current_call_media, qam_party_media};
+        let (mut state, scope) = party_fixture();
+        let peer = state.voice.call.as_ref().unwrap().people[0].steam_id;
+        let other = model::account_to_steam_id(4);
+        let call = state.voice.call.as_mut().unwrap();
+        call.people[0].deaf = true;
+        let project = |s: &State, scope| {
+            let media = current_call_media(s, scope, |_, _, _| true).unwrap();
+            let rows = media.party_roster(s, scope);
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0];
+            (row.activity, row.sound_off, qam_party_media(s, scope).unwrap().1)
+        };
+        assert_eq!(project(&state, scope).0, t!("Talking"));
+        assert!(project(&state, scope).1 && project(&state, scope).2.is_some());
+
+        // The channel's roster removes the remote peer, but the same call and
+        // verified output remain live. Late media continues to name that peer.
+        let room = state.chat_groups[&20].rooms[0].clone();
+        state.chat_groups.insert(21, model::ChatGroup { id: 21, rooms: vec![room],
+            ..Default::default() }); // same room id in another group is not a witness
+        state.chat_groups.get_mut(&20).unwrap().rooms[0].members_in_voice = vec![4];
+        assert_eq!(project(&state, scope), (t!("Not confirmed"), false, None));
+        // Same-count replacement and QAM redraw keep safety/identity, not the
+        // old member's activity or Sound off. New exact member can light up.
+        state.personas.insert(other, model::Persona { steam_id: other, name: "New member".into(),
+            ..Default::default() });
+        state.voice.call.as_mut().unwrap().people[0].steam_id = other;
+        assert_eq!(project(&state, scope).0, t!("Talking"));
+        assert!(project(&state, scope).1 && project(&state, scope).2.is_some());
+        state.voice.call.as_mut().unwrap().people[0].steam_id = peer;
+        assert_eq!(project(&state, scope), (t!("Not confirmed"), false, None));
+        state.chat_groups.get_mut(&20).unwrap().rooms[0].members_in_voice.clear();
+        assert_eq!(project(&state, scope), (t!("Not confirmed"), false, None));
+        assert!(matches!(Action::Leave(scope).resolve(&state), Some(Resolved::Leave(live)) if live == scope));
+        assert!(matches!(Action::Mute(scope).resolve(&state), Some(Resolved::Mute(live)) if live == scope));
     }
 }

@@ -532,4 +532,57 @@ mod tests {
             assert!(!gyro_edit_layer_scopes(&p,&d).iter().any(|s|s[LAYER].as_str()==Some("Aim")));
         }
     }
+
+    #[test]
+    fn m51a_shared_imported_layer_uses_its_exact_base_response_and_gate() {
+        use GyroBehaviorMode::{AsMouse,AsRightStick,Inherit,Off};
+        use crate::pads::gyro::GyroActivation::{ButtonHold,ButtonNotHeld};
+        let (doc,base,play,catalog)=fixture();
+        let (_,sets)=parse_vdf_summary(DOC);
+        let menu=gyro_scope_for_preset(&base,&doc,&sets,1,"Menu").unwrap();
+        let play_aim=catalog.scope(&play,"Aim").unwrap();
+        let menu_aim=catalog.scope(&menu,"Aim").unwrap();
+        assert_ne!(play_aim,menu_aim);
+        assert_eq!(play_aim[LAYER],menu_aim[LAYER]);
+        assert_eq!(play_aim[ORDINAL],menu_aim[ORDINAL]);
+        let p_gate=ScopedGyroGate{activation:ButtonHold,button_mask:0x0100};
+        let m_gate=ScopedGyroGate{activation:ButtonNotHeld,button_mask:0x0200};
+        let default=ScopedAxisTuning::default();
+        let mut groups=Vec::new();
+        let records=[
+            (base.clone(),ScopedAxisTuning{gyro_mode:AsMouse,..default}),
+            (play.clone(),ScopedAxisTuning{gyro_mode:Inherit,gyro_gate:Some(p_gate),
+                gyro_mouse_response:ScopedGyroResponse{sensitivity_pct:Some(191),deadzone_deg_s:Some(7)},..default}),
+            (menu.clone(),row(menu.clone(),AsRightStick,83,9).tuning),
+            (play_aim.clone(),ScopedAxisTuning{gyro_mode:AsMouse,
+                gyro_mouse_response:ScopedGyroResponse{sensitivity_pct:Some(123),deadzone_deg_s:None},..default}),
+            (menu_aim.clone(),ScopedAxisTuning{gyro_mode:AsRightStick,gyro_gate:Some(m_gate),
+                gyro_stick_response:ScopedGyroResponse{sensitivity_pct:None,deadzone_deg_s:Some(12)},..default}),
+            (catalog.scope(&play,"Zoom").unwrap(),ScopedAxisTuning{gyro_mode:Off,..default}),
+        ];
+        for (scope,tuning) in records {
+            assert!(NativeAxisGroup::set(42,&mut groups,&scope,default,tuning));
+        }
+        let wire=serde_json::to_vec(&groups).unwrap();
+        let loaded:Vec<NativeAxisGroup>=serde_json::from_slice(&wire).unwrap();
+        let eval=|parent:&Value,stack:&[&str]| resolve(&catalog,&base,parent,&loaded,
+            &stack.iter().map(|s|s.to_string()).collect::<Vec<_>>()).unwrap();
+        for _ in 0..2 {
+            let p=eval(&play,&[]);
+            assert_eq!((p.gyro_mode,p.gyro_gate,p.gyro_mouse_response),
+                (AsMouse,Some(p_gate),ScopedGyroResponse::default()));
+            let aim=eval(&play,&["Aim"]);
+            assert_eq!((aim.gyro_mode,aim.gyro_gate,aim.gyro_mouse_response),
+                (AsMouse,Some(p_gate),ScopedGyroResponse{sensitivity_pct:Some(123),deadzone_deg_s:None}));
+            assert_eq!(aim.gyro_stick_response,ScopedGyroResponse::default());
+            assert_eq!(eval(&play,&["Aim","Zoom"]).gyro_mode,Off);
+            let m=eval(&menu,&["Aim"]);
+            assert_eq!((m.gyro_mode,m.gyro_gate,m.gyro_stick_response),
+                (AsRightStick,Some(m_gate),ScopedGyroResponse{sensitivity_pct:Some(83),deadzone_deg_s:Some(12)}));
+            assert_eq!(m.gyro_mouse_response,ScopedGyroResponse::default());
+            assert_eq!(eval(&menu,&["Aim","Zoom"]),m,"unconfigured same-name layer is not Play's Off");
+            assert_eq!(eval(&menu,&[]).gyro_stick_response.deadzone_deg_s,Some(9));
+        }
+        assert_eq!(serde_json::to_vec(&loaded).unwrap(),wire,"projection must not write dormant settings");
+    }
 }

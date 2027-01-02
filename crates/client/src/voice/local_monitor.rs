@@ -727,4 +727,115 @@ mod tests {
         r.stop_scope(&old_scope);
         assert_eq!(read_locked(&mut r, &retry), Some(quiet));
     }
+
+    #[test]
+    fn m51a_failed_sidetone_cannot_resume_on_same_visit_after_decline() {
+        use model::voice::{VoiceInviteTicket, VoiceState};
+
+        let (mut r, old_scope) = presented_worker_fixture();
+        let session = old_scope.witness.session;
+        let old = FixtureWorker::new();
+        assert!(r.start_with(&old_scope, 81, true, |_, _| Ok(old.clone())));
+        old.sample(93, true);
+        assert!(read_locked(&mut r, &old_scope).unwrap().monitoring);
+        old.read.set(Readback { phase: Phase::Unavailable, ..stopped(false) });
+
+        // The audible/display cue can already be gone while the exact
+        // invitation is still actionable. It is not idle permission.
+        let mut voice = VoiceState {
+            incoming_tickets: vec![VoiceInviteTicket {
+                session, peer: 8, voice_chat: 17, generation: 2,
+            }],
+            ..VoiceState::default()
+        };
+        assert!(!voice_idle(&voice, None));
+        assert!(!r.handoff_ready(session), "output failure is not worker release");
+        assert!(!r.start_with(&old_scope, 82, true, |_, _| panic!("invite reopened capture")));
+
+        // Decline clears the ticket without changing account, login, visit,
+        // inventory or endpoint IDs. The still-draining worker is a fence.
+        voice.incoming_tickets.clear();
+        assert!(voice_idle(&voice, None));
+        r.publish(session, Some(old_scope.witness.clone()));
+        let scope = Scope { admission: r.admission, ..old_scope.clone() };
+        assert_ne!(scope.presentation_revision(), old_scope.presentation_revision());
+        r.retain(Some(&scope));
+        assert_eq!(read_locked(&mut r, &scope), Some(stopped(false)));
+        assert!(!r.start_with(&scope, 82, true, |_, _| panic!("capture overlapped failed sidetone")));
+
+        old.worker_released();
+        assert_eq!(read_locked(&mut r, &scope), None, "release does not resume capture");
+        assert!(!r.start_with(&scope, 81, true, |_, _| panic!("replayed pre-decline gesture")));
+        let fresh = FixtureWorker::new();
+        assert!(r.start_with(&scope, 82, true, |input, output| {
+            assert_eq!(input, "synthetic-mic");
+            assert_eq!(output.as_deref(), Some("synthetic-out"));
+            Ok(fresh.clone())
+        }));
+
+        // Late UI observation/stop refers to the old presentation, not to a
+        // newer worker reusing exactly the same endpoint names and IDs.
+        r.retain(Some(&old_scope));
+        r.stop_scope(&old_scope);
+        old.sample(99, true);
+        assert_eq!(read_locked(&mut r, &scope).unwrap().phase, Phase::Starting);
+        assert_eq!(read_locked(&mut r, &scope).unwrap().level, None);
+        fresh.sample(0, true);
+        let observed = read_locked(&mut r, &scope).unwrap();
+        assert_eq!((observed.phase, observed.level, observed.monitoring),
+            (Phase::Running, Some(0), true));
+        assert!(read_locked(&mut r, &old_scope).is_none());
+    }
+
+    #[test]
+    fn m51a_local_monitor_device_loss_never_follows_default_or_same_caption() {
+        use model::voice::AudioDevice;
+
+        let (mut r, old_scope) = presented_worker_fixture();
+        let session = old_scope.witness.session;
+        let mut settings = VoiceSettings::default();
+        settings.readback.session = Some(session);
+        settings.readback.inventory_revision = Some(3);
+        settings.input = Some(old_scope.witness.input.clone());
+        settings.output = old_scope.witness.output.clone();
+        let mic = AudioDevice { id: "synthetic-mic".into(), name: "Same caption".into() };
+        let output = AudioDevice { id: "synthetic-out".into(), name: "Same caption".into() };
+        let replacement = AudioDevice { id: "different-route".into(), name: "Same caption".into() };
+        let both = (vec![mic.clone()], vec![output.clone()]);
+        assert!(witness(session, &settings, &both).is_some_and(|w| w == old_scope.witness));
+
+        let old = FixtureWorker::new();
+        assert!(r.start_with(&old_scope, 110, true, |_, _| Ok(old.clone())));
+        old.sample(51, true);
+        settings.readback.inventory_revision = Some(4);
+        let missing_input = (vec![replacement.clone()], vec![output]);
+        let revoked = witness(session, &settings, &missing_input);
+        assert!(revoked.is_none(), "same-caption replacement must not authorize a missing mic");
+        r.publish(session, revoked);
+        assert!(read_locked(&mut r, &old_scope).is_none());
+        assert!(!r.start_with(&old_scope, 111, false, |_, _| panic!("unlisted mic opened")));
+
+        // The original mic returns, but not the pinned output; another
+        // available device, even with the same name, is not that route.
+        settings.readback.inventory_revision = Some(5);
+        let missing_output = (vec![mic], vec![replacement]);
+        let next = witness(session, &settings, &missing_output).unwrap();
+        assert!(next.output.is_none());
+        r.publish(session, Some(next.clone()));
+        let scope = Scope { witness: next, admission: r.admission, ..old_scope };
+        r.retain(Some(&scope));
+        assert!(!r.start_with(&scope, 111, false, |_, _| panic!("prior streams are not released")));
+        old.worker_released();
+        assert!(!r.start_with(&scope, 111, true, |_, _| panic!("unlisted sink opened")));
+
+        let fresh = FixtureWorker::new();
+        assert!(r.start_with(&scope, 111, false, |input, output| {
+            assert_eq!(input, "synthetic-mic");
+            assert!(output.is_none(), "level-only cannot open an output");
+            Ok(fresh.clone())
+        }));
+        fresh.sample(0, false);
+        let observed = read_locked(&mut r, &scope).unwrap();
+        assert_eq!((observed.level, observed.monitoring), (Some(0), false));
+    }
 }

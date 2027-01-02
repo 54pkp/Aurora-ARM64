@@ -51,6 +51,18 @@ impl Note {
             && (self.stage != "tail.mp4" || self.duration_ms <= 30_000)
             && legal_work && legal_name
     }
+
+    // Cold previews may recognize an interrupted prior writer's journal.
+    // A live save's terminal cleanup must not retire that earlier evidence
+    // if the process-local admission id happens to collide after restart.
+    fn retirement_allowed(&self, root: (u64, u64), owner: u64, job: u64,
+        current: Writer) -> std::io::Result<bool>
+    {
+        if !self.binds(root, owner, job) {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        Ok(self.writer == current)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,8 +230,11 @@ mod local {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let note: Note = serde_json::from_slice(&bytes).map_err(|_| io::ErrorKind::InvalidData)?;
-        if !note.binds(original.device_inode, owner, job) {
-            return Err(io::ErrorKind::InvalidData.into());
+        if !note.retirement_allowed(original.device_inode, owner, job, writer())? {
+            // A current publication can succeed despite a no-clobber failure
+            // writing its advisory note. Do not remove a previous writer's
+            // cold journal just because the root/owner/job name is the same.
+            return Ok(false);
         }
         let still_same = publication_root(root).ok().as_ref() == Some(&original)
             && fs::symlink_metadata(&dir).is_ok_and(|m| {
@@ -988,5 +1003,53 @@ mod tests {
         assert!(retire_note(root, 1, 9).is_err());
         assert!(std::fs::symlink_metadata(&symlink_note).unwrap().file_type().is_symlink());
         assert_eq!(std::fs::read(&stage).unwrap(), b"synthetic staged bytes");
+    }
+
+    #[test]
+    fn m51a_cold_previous_writer_is_reviewable_but_not_live_cleanup() {
+        let previous = note();
+        let current = Writer { pid: previous.writer.pid, started: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1) };
+        assert!(previous.binds((11,22),1,5), "cold journal retains valid structural evidence");
+        assert_eq!(previous.retirement_allowed((11,22),1,5,current).unwrap(), false,
+            "recycled same pid and owner/job cannot retire cold evidence");
+        let other = Writer { pid: current.pid+1, ..current };
+        assert_eq!(previous.retirement_allowed((11,22),1,5,other).unwrap(), false);
+        assert_eq!(previous.retirement_allowed((11,22),1,5,previous.writer).unwrap(), true);
+        assert_eq!(previous.retirement_allowed((11,22),1,6,previous.writer).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData);
+        assert_eq!(classify(FileEvidence::Exact,FileEvidence::Missing,IndexEvidence::Missing), Candidate::Review);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn m51a_new_writer_cleanup_leaves_conflicting_cold_note_and_stage_intact() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::set_permissions(root,std::fs::Permissions::from_mode(0o700)).unwrap();
+        let work = root.join(".replay-Ab127");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::set_permissions(&work,std::fs::Permissions::from_mode(0o700)).unwrap();
+        let stage = work.join("tail.mp4");
+        std::fs::write(&stage,b"synthetic interrupted fragment").unwrap();
+        std::fs::set_permissions(&stage,std::fs::Permissions::from_mode(0o600)).unwrap();
+        let stamp=TrimSourceStamp::read(&stage).unwrap();
+        let target=root.join("aurora_replay_17_10_0.mp4");
+        let owner=note().scope;
+        persist_note(root,&stage,stamp,&target,&owner,5,12_000).unwrap();
+        let journal=root.join(".assets-v1/recovery-1-5.json");
+        let mut cold: Note=serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
+        // Simulate process restart / repeated wall-clock ID, including pid reuse.
+        cold.writer.started=if cold.writer.started==SystemTime::UNIX_EPOCH {
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1)
+        } else {SystemTime::UNIX_EPOCH};
+        let bytes=serde_json::to_vec(&cold).unwrap();
+        std::fs::write(&journal,&bytes).unwrap();
+        assert!(persist_note(root,&stage,stamp,&target,&owner,5,12_000).is_err());
+        assert!(!retire_note(root,owner.account,5).unwrap());
+        assert_eq!(std::fs::read(&journal).unwrap(),bytes);
+        assert_eq!(TrimSourceStamp::read(&stage).unwrap(),stamp);
+        assert!(!target.exists());
+        assert_eq!(preview(root,1,||true).unwrap().review,1);
     }
 }

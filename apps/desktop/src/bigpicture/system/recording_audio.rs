@@ -2154,10 +2154,13 @@ mod graph {
                 .ok_or_else(|| invalid("missing PipeWire node generation"))?;
             let client_serial = serial(&props(client)["object.serial"])
                 .ok_or_else(|| invalid("missing PipeWire client generation"))?;
-            if layout == InputLayout::Mono && [node_serial, client_serial, port_serials[0]].into_iter()
+            // Both layouts rely on the same globally unique generation proof.
+            // The unused mono array slot is only padding, never an identity.
+            if [node_serial, client_serial].into_iter()
+                .chain(port_serials[..layout.channels()].iter().copied())
                 .any(|generation| self.0.iter().filter(|e|
                     serial(&props(e)["object.serial"]) == Some(generation)).count() != 1) {
-                return Err(denied("ambiguous mono endpoint generation"));
+                return Err(denied("ambiguous isolated audio endpoint generation"));
             }
             Ok(Ports {
                 node: n,
@@ -2290,10 +2293,12 @@ mod graph {
                     "private audio links incomplete",
                 ));
             }
-            if source.layout == InputLayout::Mono && required == 1
-                && self.0.iter().filter(|e| serial(&props(e)["object.serial"]) == Some(verified[0]))
-                    .count() != 1 {
-                return Err(denied("ambiguous mono link generation"));
+            // Check every proved link serial against the complete graph, during
+            // both incremental installation and live continuity verification.
+            if verified.into_iter().filter(|v| *v != 0).any(|generation|
+                self.0.iter().filter(|e| serial(&props(e)["object.serial"]) == Some(generation))
+                    .count() != 1) {
+                return Err(denied("ambiguous isolated audio link generation"));
             }
             Ok(CheckedLinks {
                 serials: verified,
@@ -5794,5 +5799,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn m51a_stereo_route_generation_cannot_alias_unrelated_objects_and_no_track_never_falls_back() {
+        let entries = fixture();
+        let g = graph_from(&entries);
+        let source = g.playback(42, 1000, 110).unwrap();
+        let dest = g.receiver(64, 1000, "isolated").unwrap();
+        let links = g.check_links(source, dest, 2).unwrap().serials;
+        let format = g.source_format(source).unwrap();
+        g.check_active_format(source, dest, format.as_ref(), links).unwrap();
+
+        // The graph must prove distinct endpoint/client/port and link generations
+        // even when no object IDs or endpoint labels changed.
+        for serial in [100, 110, 120, 130, 200, 210, 220, 230, 240, 250] {
+            let mut broken = entries.clone();
+            mono_entry(&mut broken, 32)["info"]["props"]["object.serial"] = json!(serial);
+            let g = graph_from(&broken);
+            let result = g.playback(42, 1000, 110).and_then(|s|
+                g.receiver(64, 1000, "isolated").and_then(|d|
+                    g.check_active_format(s, d, format.as_ref(), links)));
+            assert!(result.is_err(), "ambiguous serial {serial}");
+        }
+        // Loss of the current game's playback never substitutes a different
+        // game's output or the unrelated source (microphone/monitor).
+        let mut no_game = entries.clone();
+        no_game.retain(|e| e["id"] != json!(11));
+        assert!(graph_from(&no_game).playback(42, 1000, 110).is_err());
+        assert!(graph_from(&no_game).playback(77, 1000, 310).is_err());
+
+        // Known game switch revokes the old admission before buffered PCM and
+        // before a distinct game can acquire a fresh, explicit receipt.
+        let live = Arc::new(AtomicBool::new(true));
+        let seen = live.clone();
+        let old = RecordingAudioReceipt::confirm(
+            &Scope(1, 7, 8, "test-output"), 2, owner(), true,
+            Arc::new(move || seen.load(Ordering::Acquire)),
+        ).unwrap();
+        let old_scope = Scope(1, 7, 8, "test-output");
+        let next_scope = Scope(1, 9, 10, "test-output");
+        let stamp = 5_000_000_000;
+        evidence::publish(&old.0, evidence::sample_route(|| Ok(stamp), || Ok(()), || Ok(())).unwrap(), || Ok(stamp)).unwrap();
+        assert!(open(&next_scope, 2, &old).is_err());
+        assert!(!old.0.used.load(Ordering::Acquire));
+        live.store(false, Ordering::Release);
+        assert!(delivery::read_if_admitted(&old.0, || -> io::Result<()> { panic!("old game read"); }).is_err());
+        old.revoke();
+        assert!(old.0.route_evidence.is_retired());
+        assert!(open(&old_scope, 2, &old).is_err());
+        assert!(RecordingAudioReceipt::confirm(&next_scope, 3, owner(), false, Arc::new(|| true)).is_err());
+        let next = RecordingAudioReceipt::confirm(&next_scope, 3, owner(), true, Arc::new(|| true)).unwrap();
+        assert!(next.0.current(3));
+        assert!(!old.0.current(2));
+        assert!(open(&old_scope, 3, &next).is_err());
     }
 }

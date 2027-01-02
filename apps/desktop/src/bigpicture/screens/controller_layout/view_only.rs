@@ -178,7 +178,13 @@ fn binding_caption(value: &str) -> String {
 }
 
 fn binding_label(command: &str) -> String {
-    let Some(output) = Output::parse(command) else { return binding_caption(command); };
+    let Some(output) = Output::parse(command) else {
+        let raw = binding_caption(command);
+        if raw.is_empty() { return raw; }
+        // Never render unsupported syntax as a known binding merely because
+        // its authored text happens to match a typed output's display label.
+        return format!("{}: {raw}", t!("Unknown"));
+    };
     let machine = binding_caption(&output.display_label());
     if matches!(output, Output::Native(..))
         && let Some(caption) = command.split(',').nth(1).and_then(metadata_caption)
@@ -310,7 +316,20 @@ impl DocumentView {
                         (!outputs.is_empty()).then(|| {
                             let raw: Vec<_> = outputs.iter().map(|(raw, _)| *raw).collect();
                             let key = Id::new(("binding", id, source, input, kind, raw));
-                            let captions: Vec<_> = outputs.iter().map(|(_, label)| label.as_str()).collect();
+                            // Display each equivalent output once within this activator.
+                            // Keep the complete authored sequence in its focus identity;
+                            // repeated binding keys in the actual document are untouched.
+                            // Different timing/activator rows and native display captions
+                            // remain separate; unsupported raw text is never a typed key.
+                            let mut known = std::collections::BTreeSet::new();
+                            let mut unknown = std::collections::BTreeSet::new();
+                            let captions: Vec<_> = outputs.iter().filter_map(|(raw, label)| {
+                                let fresh = match Output::parse(raw) {
+                                    Some(output) => known.insert((output, label.as_str())),
+                                    None => unknown.insert(*raw),
+                                };
+                                fresh.then_some(label.as_str())
+                            }).collect();
                             (kind, captions.join(" + "), key)
                         })
                     }).collect();
@@ -5215,4 +5234,74 @@ Details"}else{"Ready"};
     }
 
 
+}
+
+#[cfg(test)]
+mod m50p_pad_inspection_tests {
+use super::*;
+fn document() -> LayoutDocument {
+    LayoutDocument::parse(r#"
+"controller_mappings" {
+ "controller_type" "controller_xboxone"
+ "actions" { "game" { "title" "Game" } }
+ "action_layers" { "layer" { "title" "Layer" "parent" "game" } }
+ "group" { "id" "1" "mode" "four_buttons" "inputs" {
+ "button_a" { "activators" {
+ "Full_Press" { "bindings" { "binding" "pad A" "binding" "pad A" "binding" "xinput_button A" "binding" "key_press K" } }
+ "Double_Press" { "bindings" { "binding" "Pad: A" } }
+ "Long_Press" { "bindings" { "binding" "game_action game Hold" } }
+ } }
+ "button_b" { "activators" { "Full_Press" { "bindings" { "binding" "unassigned" } } } }
+ } }
+ "group" { "id" "2" "mode" "four_buttons" "inputs" {
+ "button_x" { "activators" { "Full_Press" { "bindings" { "binding" "pad X" } } } }
+ } }
+ "preset" { "name" "game" "group_source_bindings" { "1" "button_diamond active" } }
+ "preset" { "name" "layer" "group_source_bindings" { "2" "button_diamond active" } }
+}
+"#).unwrap()
+}
+#[test] fn real_protocol_unknown_is_not_bound() {
+ assert_eq!(Output::parse("Pad: A"),None);
+ assert_eq!(Output::parse("pad A"),Some(Output::Pad(Control::A)));
+ assert_ne!(binding_label("Pad: A"),binding_label("pad A"),"unknown raw collides with typed output");
+ assert_eq!(binding_label("Pad: A"),format!("{}: Pad: A",t!("Unknown")));
+ assert_eq!(binding_label(""),"");
+}
+#[test] fn real_projection_keeps_timing_layer_unassigned_and_distinct_outputs() {
+ let doc=document();let before=doc.write();
+ let view=DocumentView::from_document(&doc);
+ assert_eq!(view.groups.len(),2);
+ let base=&view.groups[0]; let layer=&view.groups[1];
+ assert_eq!(base.is_layer,Some(false));assert_eq!(layer.is_layer,Some(true));
+ let labels:Vec<_>=base.bindings.iter().map(|row|row.label.as_str()).collect();
+ eprintln!("base={labels:?}; layer={:?}",layer.bindings);
+ assert!(labels.contains(&"Unassigned"));
+ assert!(labels.contains(&format!("{} · game · Hold",t!("Button Hold")).as_str()));
+ assert!(labels.contains(&format!("{} · {}: Pad: A",t!("Double press"),t!("Unknown")).as_str()));
+ assert_eq!(layer.bindings[0].label,"Pad: X");
+ assert_eq!(doc.write(),before);
+ assert_eq!(labels[0],format!("{} · Pad: A + Key: K",t!("Regular press")),"same typed output repeats within one activator");
+}
+
+#[test]
+fn m50p_chord_display_deduplicates_only_within_each_activator() {
+    let source = document().write()
+        .replace("\"Pad: A\"", "\"pad A\"")
+        .replace("\"game_action game Hold\"", "\"game_action game Hold, Native caption\"");
+    let doc = LayoutDocument::parse(&source).unwrap();
+    let before = doc.write();
+    let view = DocumentView::from_document(&doc);
+    let base = &view.groups[0];
+    assert_eq!(base.bindings.len(), 4);
+    assert_eq!(base.bindings[1].label, format!("{} · Pad: A", t!("Double press")));
+    assert_eq!(base.bindings[2].label, format!("{} · Native caption · game · Hold", t!("Button Hold")));
+    assert_ne!(base.bindings[0].focus_key, base.bindings[1].focus_key);
+    assert_eq!(doc.write(), before);
+    let changed = LayoutDocument::parse(&source.replace("\"xinput_button A\"", "\"gamepad_button A\"")).unwrap();
+    let other = DocumentView::from_document(&changed);
+    assert_eq!(other.groups[0].bindings[0].label, base.bindings[0].label);
+    assert_ne!(other.groups[0].bindings[0].focus_key, base.bindings[0].focus_key,
+        "same display must not erase distinct raw authored sequences");
+}
 }

@@ -3,7 +3,7 @@
                 RecordingPropertyInput, RecordingPropertyRow as Row, RecordingPropertyRows as Rows,
                 recording_property_presentation_scope, recording_property_presentation_is_current,
                 recording_property_policy_hold, recording_property_policy_offered, recording_property_feedback,
-                recording_property_receipt,
+                recording_property_receipt, recording_property_closed_manual_tail, recording_property_card_status,
                 recording_property_stack, recording_property_info_layout, recording_property_exit_focus,
                 recording_property_stale_focus_target, recording_property_policy_detail,
                 recording_policy_option_label, recording_property_hotkey_info,
@@ -306,6 +306,7 @@
             let (backend_unavailable, review_eligible) = recording_property_idle_backend(
                 runtime_current, saving, &ctl, readback.backend_unavailable);
             let source = readback.source.filter(|_| runtime_current && !f.app.recording_private_surface());
+            let manual_tail = recording_property_closed_manual_tail(runtime_current, &ctl, source, saving);
             let runtime_scope = identity.zip(launch).filter(|_| runtime_current).map(|(scope, launch)| {
                 scope.with((launch, state_app, idle, unavailable, saving, ctl.manual_ticket,
                     review_eligible, ctl.reviewing, ctl.awaiting_return, ctl.review_elsewhere, ctl.can_revoke))
@@ -510,7 +511,7 @@
                 else if ctl.app_id == Some(id) && ctl.mode != mode { t!("Recording state changed") }
                 else if !runtime_current { t!("No authorized game recording session") }
                 else if ctl.awaiting_return { t!("Return to the game to start recording") }
-                else if ctl.manual_ticket.is_some() { t!("Manual recording stopped. Save or discard this recording.") }
+                else if manual_tail { t!("Manual recording stopped. Save or discard this recording.") }
                 else if let Some(label) = recording_live_label(source) { label }
                 else if active { t!("Unknown") }
                 else if let Some(reason) = unavailable.and_then(|_| state.and_then(|state| recording_status_for_app(state, id))) {
@@ -536,15 +537,14 @@
             let off_feedback = recording_property_off_feedback(master_off,
                 launch.is_some() && ctl.app_id == Some(id) && reentry.is_none(), ctl.state.as_ref(), ctl.recent);
             let receipt = recording_property_receipt(state, source, off_feedback.or(recent),
-                reentry.as_ref().map(|save| save.state));
+                reentry.as_ref().map(|save| save.state), manual_tail);
             let save_label = reentry.as_ref().filter(|save| Some(save.state) == receipt)
                 .map(|save| save.label.clone())
                 .or_else(|| receipt.map(|state| recording_save_status(state, None)));
             // The user sees the exact in-flight or terminal result on the main
             // card without scrolling to a repeated diagnostic/status row.
-            let status_text = save_label.as_ref().map_or_else(|| reason.to_owned(), |label| {
-                if master_off { format!("{reason}\n{label}") } else { label.clone() }
-            });
+            let status_text = recording_property_card_status(
+                reason, save_label.as_deref(), master_off || manual_tail);
             let local_hint = t!("Existing recordings remain on this device.");
             let hint = if recording_storage_issue(receipt, Some(reason)) { t!("Manage recordings") }
                 else if master_off { t!("Enable recording in Settings first") }

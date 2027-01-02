@@ -624,4 +624,90 @@ mod tests {
         assert_eq!(frame(&mut aim, current, 14, 0, true, zero, Some((14, outside))), diagonal(-0.09, 0.12));
         assert_eq!(frame(&mut aim, current, 15, 0x2000, true, zero, Some((15, outside))), zero);
     }
+
+    #[test]
+    fn m51a_native_regrant_shared_release_and_clock_rollback_keep_both_axes_neutral() {
+        use crate::pads::gyro::{AimStream, FreshSdlRates, GyroActivation, GyroBehavior,
+            GyroBias, GyroConfig, GyroOrientation, GyroOutput, GyroTriggerState, MotionClock, TimedRate};
+        let origin = Instant::now();
+        let at = |ms| origin + Duration::from_millis(ms);
+        let held = GyroTriggerState { button_hold: true, ..Default::default() };
+        let release = GyroTriggerState::default();
+        let cfg = GyroConfig {
+            activation: GyroActivation::ButtonHold,
+            activation_button_mask: 0x1000,
+            behavior: GyroBehavior::AsRightStick,
+            orientation: GyroOrientation::HandheldLandscape,
+            sensitivity: 1.0, deadzone_deg_s: 5.0, stick_full_scale_deg_s: 100.0,
+            ..Default::default()
+        };
+        let mut aim = AimStream::default();
+        let mut samples = FreshSdlRates::default();
+        let (mut floor, mut released) = (None, true);
+        let rate = [20.0, -30.0, 0.0];
+        let center = [0, 0];
+        let mut step = |aim: &mut AimStream, samples: &mut FreshSdlRates, ms: u64, ns: Option<u64>,
+                        trigger, owned: bool, scope_same: bool, raw, mapped, revoke_at_write: bool| {
+            let now = at(ms);
+            let expired = samples.expire(now);
+            if !owned { samples.discard(); aim.retire_live(); }
+            let fresh = owned && ns.is_some_and(|n| samples.accept(TimedRate {
+                clock: MotionClock::SdlDevice, ns: n * 1_000_000,
+                degrees_per_second: rate,
+            }, now));
+            let interrupted = expired | samples.take_discontinuity() | samples.take_clock_change();
+            if interrupted { aim.retire_live(); }
+            let motion = owned.then(|| samples.current_report(now)).flatten();
+            let live = aim.admit_scoped_live(owned && motion.is_some(), scope_same && !interrupted, fresh, trigger);
+            let allow = allow_native_right(&mut floor, &mut released, raw, mapped,
+                motion.map(|(_, stamp)| stamp), now);
+            let projected = if live && allow {
+                match aim.gamepad(motion.map(|(m, _)| m.degrees_per_second), trigger) {
+                    Some(GyroOutput::RightStick { x, y }) => Some([(x * 32767.0).round() as i16, (y * 32767.0).round() as i16]),
+                    other => panic!("unexpected output {other:?}"),
+                }
+            } else { None };
+            // Final grant check is the same helper as the native same-report
+            // handoff; simulate loss during reduction, never issue an input.
+            let epoch = std::cell::Cell::new(owned.then_some(11));
+            let admitted = on_same_grant(|| epoch.get(), |_| {
+                if revoke_at_write { epoch.set(Some(12)); }
+                projected
+            });
+            finish_read(mapped, now, now, Duration::from_millis(20), admitted).unwrap()
+        };
+        assert!(aim.configure(41, Some(cfg), GyroBias::default()));
+        assert_eq!(step(&mut aim, &mut samples, 1, Some(1), held, true, false, center, center, false), center);
+        let a = step(&mut aim, &mut samples, 2, Some(2), held, true, true, center, center, false);
+        assert!(a[0] != 0 && a[1] != 0);
+        // Sub-TTL Guide/QAM cover and game change while both remapped stick
+        // and activation are still held. Manual mapped side remains exact.
+        assert_eq!(step(&mut aim, &mut samples, 3, None, held, false, false, [7,-2], [912,-413], false), [912,-413]);
+        let bias = GyroBias { calibrated: true, offset_deg_s: [20., -30., 0.] };
+        assert!(aim.configure(42, Some(cfg), bias));
+        // Same clock old packet after cover + release is never a new frame.
+        assert_eq!(step(&mut aim, &mut samples, 4, Some(2), release, true, false, center, center, false), center);
+        // New game bias deliberately makes this rate centered even after
+        // two fresh held reports. A previous game's vector must not leak.
+        for ms in [5,6] {
+            assert_eq!(step(&mut aim, &mut samples, ms, Some(ms), held, true, true, center, center, false), center);
+        }
+        assert!(aim.configure(42, Some(cfg), GyroBias { calibrated: true, offset_deg_s: [0.,0.,0.] }));
+        assert_eq!(step(&mut aim, &mut samples, 7, Some(7), held, true, false, center, center, false), center);
+        let b = step(&mut aim, &mut samples, 8, Some(8), held, true, true, center, center, false);
+        assert!(b[0] != 0 && b[1] != 0);
+        // A one-axis raw manual movement may be remapped to the other axis.
+        assert_eq!(step(&mut aim, &mut samples, 9, Some(9), held, true, true, [0,11], [513,0], false), [513,0]);
+        assert_eq!(step(&mut aim, &mut samples, 10, Some(10), held, true, true, center, center, false), center);
+        // Exact release report may be held by SDL but cannot escape the
+        // native manual release floor on the following unexpired frame.
+        assert_eq!(step(&mut aim, &mut samples, 11, Some(10), held, true, true, center, center, false), center);
+        assert_eq!(step(&mut aim, &mut samples, 12, Some(12), held, true, true, center, center, true), center);
+        assert_eq!(step(&mut aim, &mut samples, 13, Some(13), held, true, true, center, center, false), b);
+        // Physical activation release and a regressed clock arrive together.
+        assert_eq!(step(&mut aim, &mut samples, 14, Some(12), release, true, true, center, center, false), center);
+        assert_eq!(step(&mut aim, &mut samples, 15, Some(13), held, true, true, center, center, false), center);
+        assert_eq!(step(&mut aim, &mut samples, 16, Some(16), held, true, true, center, center, false), center);
+        assert_eq!(step(&mut aim, &mut samples, 17, Some(17), held, true, true, center, center, false), b);
+    }
 }

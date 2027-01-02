@@ -302,6 +302,19 @@ impl Observer {
     fn new() -> Self {
         Self { key: None, worker: None, next: Instant::now(), status: Availability::NoOwnedSession, owners: OwnerContinuity::default() }
     }
+    fn switch_key(&mut self, key: Key) {
+        if self.key != Some(key) {
+            if let Some(worker) = &self.worker { worker.lose_source(); }
+            self.revoke();
+            // A cover can keep its own native owner witness, but an explicit
+            // different game/launch/account cannot borrow it while the new
+            // worker is still checking. Keep any previous ROOT boundary latched.
+            if self.owners.current.as_ref().is_some_and(|w| w.key != key) {
+                self.owners.current = None;
+            }
+            self.key = Some(key);
+        }
+    }
     fn revoke(&mut self) {
         // Drop immediately cancels the worker's shared one-way lease, including
         // any consumer on another thread. Never hold a UI lock across I/O.
@@ -327,11 +340,7 @@ pub(crate) fn poll(owner: u64, app_id: u32, playing_revision: u64,
         state.revoke(); return None;
     }
     let key = Key { owner, app: app_id, launch: playing_revision };
-    if state.key != Some(key) {
-        if let Some(worker) = &state.worker { worker.lose_source(); }
-        state.revoke();
-        state.key = Some(key);
-    }
+    state.switch_key(key);
     if let Some(worker) = &state.worker {
         if !worker.live() {
             state.worker = None;
@@ -705,5 +714,33 @@ mod tests {
         state.revoke();
         assert!(state.key.is_none()); assert!(state.worker.is_none());
         assert_eq!(state.status,Availability::NoOwnedSession);
+    }
+
+    #[test]
+    fn m51a_game_switch_retires_old_owner_before_new_worker_observes() {
+        let key = Key { owner: 17, app: 7, launch: 9 };
+        let scope = RecordingScope { account: 17, app_id: 7, session: 9, output: "DSI-1".into() };
+        let old = OwnerWitness { key, scope: scope.clone(), owner: NativeOwner { pid: 20, born: 55 } };
+        let stamp = Some(ProcessStamp { pid: 20, parent: 10, born: 55 });
+        for next in [Key{app:8,..key}, Key{launch:10,..key}, Key{owner:18,..key}] {
+            let mut state = Observer::new();
+            state.key = Some(key);
+            assert!(state.owners.observe(old.clone()));
+            state.revoke(); // same-game cover retains metadata for sealed tail
+            assert!(state.owners.allows(&scope));
+            state.switch_key(key); // reentry of the same key
+            assert!(state.owners.validate_snapshot(&old, stamp));
+            state.switch_key(next);
+            assert_eq!(state.key, Some(next));
+            assert!(state.worker.is_none());
+            assert!(!state.owners.allows(&scope), "old game on new key {:?}", next);
+            assert!(!state.owners.validate_snapshot(&old, stamp), "late process reply");
+            let other = RecordingScope{account:next.owner, app_id:next.app, session:next.launch, output:"DSI-1".into()};
+            assert!(!state.owners.allows(&other)); // no new proof yet
+            let witness = OwnerWitness{key:next, scope:other.clone(), owner:NativeOwner{pid:21,born:56}};
+            assert!(state.owners.observe(witness));
+            assert!(state.owners.allows(&other));
+            assert!(!state.owners.allows(&scope));
+        }
     }
 }

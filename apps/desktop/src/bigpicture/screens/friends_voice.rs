@@ -3824,8 +3824,13 @@ pub(in crate::bigpicture) fn qam_party_media(state: &State, scope: VoiceCallScop
     for p in &call.people {
         if !unique.insert(p.steam_id) { ambiguous.insert(p.steam_id); }
     }
+    let observed_room = match scope.target {
+        CallTarget::Room { group, room } => super::group_voice::current_room(state, group, room),
+        CallTarget::Friend(_) => None,
+    };
     let mut speakers = call.people.iter().filter(|p| p.talking && p.steam_id != 0
         && !ambiguous.contains(&p.steam_id)
+        && room_participant_current(scope, p, observed_room)
         && participant_activity(state, scope, call, p) == ParticipantActivity::Talking);
     let speaking = speakers.next().map(|first| {
         let name = if first.steam_id == state.steam_id { t!("You").to_owned() }
@@ -3846,22 +3851,31 @@ pub(super) fn participant_sound_status(state: &State, call: &Call,
 }
 
 // The group roster and the call's media participants arrive separately.
+fn room_participant_current(scope: VoiceCallScope, person: &model::voice::Participant,
+    room: Option<&model::ChatRoomChannel>) -> bool
+{
+    if let CallTarget::Room { room: expected, .. } = scope.target
+        && person.steam_id != scope.session.account
+    {
+        let account = model::account_id(person.steam_id);
+        return account != 0 && room.is_some_and(|room| room.id == expected
+            && room.members_in_voice.contains(&account));
+    }
+    true
+}
+
+// The group roster and the call's media participants arrive separately.
 // Keep navigation identity but withhold activity from a removed or not-yet
 // corroborated remote member; a verified local capture and direct-call
 // participants don't depend on the group's membership publication.
-fn visible_participant_status(state: &State, scope: VoiceCallScope, call: &Call,
+pub(super) fn visible_participant_status(state: &State, scope: VoiceCallScope, call: &Call,
     person: &model::voice::Participant, room: Option<&model::ChatRoomChannel>)
     -> (&'static str, Option<&'static str>)
 {
     if call.phase != CallPhase::InCall {
         return (call_phase_label(call.phase), None);
     }
-    let remote = person.steam_id != scope.session.account;
-    if let CallTarget::Room { room: expected, .. } = scope.target
-        && remote
-        && !room.is_some_and(|room| room.id == expected
-            && room.members_in_voice.contains(&model::account_id(person.steam_id)))
-    {
+    if !room_participant_current(scope, person, room) {
         return (t!("Not confirmed"), None);
     }
     (participant_label(state, scope, call, person), participant_sound_status(state, call, person))
