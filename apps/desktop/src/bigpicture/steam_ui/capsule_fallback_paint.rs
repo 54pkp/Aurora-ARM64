@@ -97,7 +97,7 @@ pub(super) fn has_capsule_matte(
         if !top || !bottom || !near_rect(opaque_bounds, card.shrink(aa)) {
             return false;
         }
-        let cross = |a: Vec2, b: Vec2| a.x * b.y - a.y * b.x;
+        let cross = |a: egui::Vec2, b: egui::Vec2| a.x * b.y - a.y * b.x;
         let triangles: Vec<_> = mesh.indices.chunks_exact(3).filter_map(|idx| {
             let [a,b,c] = [idx[0],idx[1],idx[2]].map(|i| mesh.vertices[i as usize]);
             (a.color.a() == 255 && b.color.a() == 255 && c.color.a() == 255)
