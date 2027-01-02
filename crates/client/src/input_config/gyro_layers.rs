@@ -585,4 +585,97 @@ mod tests {
         }
         assert_eq!(serde_json::to_vec(&loaded).unwrap(),wire,"projection must not write dormant settings");
     }
+
+    #[test]
+    fn m53l_shared_layer_reparent_preserves_exact_edit_rows_and_inheritance() {
+        use GyroBehaviorMode::{AsMouse, AsRightStick, Inherit};
+        use crate::pads::gyro::GyroActivation::{ButtonHold, ButtonNotHeld};
+        let shared = DOC.replace("\"Aim\"", "\"AuroraLayer_1\"");
+        let doc = LayoutDocument::parse(&shared).unwrap();
+        let (_, sets) = parse_vdf_summary(&doc.write());
+        let device = json!({"id":"fixture","backend":"SDL3","vendor":1,"product":2,
+            "generation":7,"epoch":"trial","gyro_source":"sdl3:7"});
+        let base = scoped_native_base(76561197960265729,1,42,&BindingChoice::Auto,
+            &layout_sha256(&doc),Path::new("fixture-only"),&device).unwrap();
+        let play = gyro_scope_for_preset(&base,&doc,&sets,0,"Play").unwrap();
+        let menu = gyro_scope_for_preset(&base,&doc,&sets,1,"Menu").unwrap();
+        let layer = "AuroraLayer_1";
+        let target = |parent:&Value, doc:&LayoutDocument|
+            gyro_edit_layer_scopes(parent,doc).into_iter().find(|s|s[LAYER].as_str()==Some(layer));
+        let play_layer = target(&play,&doc).unwrap();
+        let menu_layer = target(&menu,&doc).unwrap();
+        assert_ne!(play_layer,menu_layer);
+        assert_eq!(play_layer[ORDINAL],menu_layer[ORDINAL]);
+        assert_eq!(gyro_parent_scope(&play_layer),Some(play.clone()));
+        assert_eq!(gyro_parent_scope(&menu_layer),Some(menu.clone()));
+        let gate_a=ScopedGyroGate{activation:ButtonHold,button_mask:0x0100};
+        let gate_b=ScopedGyroGate{activation:ButtonNotHeld,button_mask:0x0200};
+        let default=ScopedAxisTuning::default();
+        let mut groups=Vec::new();
+        let mut p = row(play.clone(),AsMouse,145,4).tuning; p.gyro_gate=Some(gate_a);
+        let mut m = row(menu.clone(),AsRightStick,87,9).tuning; m.gyro_gate=Some(gate_b);
+        let mut local = row(play_layer.clone(),AsMouse,175,6).tuning;
+        local.gyro_gate=Some(gate_b);
+        local.gyro_stick_response=ScopedGyroResponse{sensitivity_pct:Some(119),deadzone_deg_s:Some(8)};
+        for (scope,tuning) in [(&play,p),(&menu,m),(&play_layer,local),(&menu_layer,
+            ScopedAxisTuning{gyro_mode:Inherit,..default})] {
+            assert!(NativeAxisGroup::set(42,&mut groups,scope,default,tuning));
+        }
+        let catalog=Catalog::new(&doc,&sets);
+        let stack=vec![layer.to_owned()];
+        let eval=|parent:&Value, rows:&[NativeAxisGroup]|resolve(&catalog,&base,parent,rows,&stack).unwrap();
+        assert_eq!((eval(&play,&groups).gyro_mouse_response.sensitivity_pct,eval(&play,&groups).gyro_gate),
+            (Some(175),Some(gate_b)));
+        let menu_before=eval(&menu,&groups);
+        assert_eq!((menu_before.gyro_mode,menu_before.gyro_stick_response.sensitivity_pct,menu_before.gyro_gate),
+            (AsRightStick,Some(87),Some(gate_b)));
+        let edited=ScopedAxisTuning{gyro_mouse_response:ScopedGyroResponse{sensitivity_pct:Some(176),
+            ..local.gyro_mouse_response},..local};
+        assert!(NativeAxisGroup::set(42,&mut groups,&play_layer,local,edited));
+        let inherit=ScopedAxisTuning{gyro_mode:Inherit,..edited};
+        assert!(NativeAxisGroup::set(42,&mut groups,&play_layer,edited,inherit));
+        let inherit_gate=ScopedAxisTuning{gyro_gate:None,..inherit};
+        assert!(NativeAxisGroup::set(42,&mut groups,&play_layer,inherit,inherit_gate));
+        assert_eq!(eval(&play,&groups),p,"restored mode and gate inherit the exact base");
+        assert_eq!(eval(&menu,&groups),menu_before);
+        assert_eq!(NativeAxisGroup::desired(42,&groups,&play_layer),Some(inherit_gate));
+        assert_eq!(inherit_gate.gyro_mouse_response.sensitivity_pct,Some(176));
+        assert_eq!(inherit_gate.gyro_stick_response,local.gyro_stick_response);
+        assert!(!NativeAxisGroup::set(42,&mut groups,&play_layer,local,edited),
+            "stale edit must not overwrite the restored row");
+        let saved=serde_json::to_vec(&groups).unwrap();
+        // Reparent the same imported key/ordinal as a validated private layer
+        // owned by Menu. Both the old and new documents are real parser input.
+        let remounted=shared.replace("\"AuroraLayer_1\" {\"title\" \"Mode\"}",
+            "\"AuroraLayer_1\" {\"title\" \"Mode\" \"aurora_parent_set_key\" \"Menu\" \"aurora_layer_author_version\" \"1\"}")
+            .replace("\"action_layers\"", "\"aurora_layer_serial\" \"1\" \"action_layers\"");
+        let next_doc=LayoutDocument::parse(&remounted).unwrap();
+        assert_eq!(next_doc.editable_action_layers().unwrap(),
+            vec![(layer.into(),"Mode".into(),"Menu".into())]);
+        let (_, next_sets)=parse_vdf_summary(&next_doc.write());
+        let mut next_base=base.clone();
+        next_base["layout_sha256"]=layout_sha256(&next_doc).into();
+        assert_ne!(next_base["layout_sha256"],base["layout_sha256"]);
+        let next_play=gyro_scope_for_preset(&next_base,&next_doc,&next_sets,0,"Play").unwrap();
+        let next_menu=gyro_scope_for_preset(&next_base,&next_doc,&next_sets,1,"Menu").unwrap();
+        assert!(target(&next_play,&next_doc).is_none());
+        let fresh=target(&next_menu,&next_doc).unwrap();
+        assert_eq!(fresh[ORDINAL],menu_layer[ORDINAL]);
+        assert_eq!(fresh[LAYER],menu_layer[LAYER]);
+        assert_ne!(fresh,menu_layer);
+        assert_ne!(fresh,play_layer);
+        assert!(!gyro_edit_layer_scopes(&next_menu,&next_doc).contains(&menu_layer));
+        assert_eq!(gyro_parent_scope(&fresh),Some(next_menu.clone()));
+        let next_catalog=Catalog::new(&next_doc,&next_sets);
+        assert!(resolve(&next_catalog,&next_base,&next_play,&groups,&stack).is_none());
+        assert_eq!(resolve(&next_catalog,&next_base,&next_menu,&groups,&stack).unwrap(),default);
+        assert_eq!(NativeAxisGroup::desired(42,&groups,&fresh),Some(default));
+        assert_eq!(serde_json::to_vec(&groups).unwrap(),saved,"opening/reparenting is read-only");
+        assert!(NativeAxisGroup::set(42,&mut groups,&next_menu,default,m));
+        assert_eq!(resolve(&next_catalog,&next_base,&next_menu,&groups,&stack).unwrap(),m);
+        // Old saved values remain intact, not migrated or deleted.
+        let original:Vec<NativeAxisGroup>=serde_json::from_slice(&saved).unwrap();
+        assert_eq!(&groups[..original.len()],&original);
+    }
+
 }

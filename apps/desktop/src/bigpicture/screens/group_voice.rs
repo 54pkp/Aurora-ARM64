@@ -199,10 +199,38 @@ impl CallMedia {
     /// QAM consume the same call/route/capture/key-epoch projection.
     pub(in crate::bigpicture) fn local_talking(&self) -> bool { self.talking }
 
-    /// The QAM caller first validates the live room lease via current_call_media.
-    /// Recheck the call scope/phase before deriving any private roster readout.
+    /// QAM must corroborate the actual roster independently of the room
+    /// lease. The witness is display-only, never a microphone or join grant.
+    pub(in crate::bigpicture) fn party_roster_confirmed(
+        &self, state: &State, scope: model::voice::VoiceCallScope,
+        confirmed: Option<(model::voice::VoiceRoomTicket, u64)>,
+    ) -> Vec<PartyReadout> {
+        let observed = confirmed.and_then(|(ticket, version)| {
+            if !ticket.identifies(scope.session) || ticket.target() != scope.target || version == 0 {
+                return None;
+            }
+            current_room(state, ticket.group, ticket.room)
+                .filter(|room| room.voice_roster_version == version)
+        });
+        self.party_roster_with_observation(state, scope, observed)
+    }
+
+    // Existing state-only projection fixtures exercise the same member and
+    // activity reducer; production passes the actor-corroborated observation.
+    #[cfg(test)]
     pub(in crate::bigpicture) fn party_roster(
         &self, state: &State, scope: model::voice::VoiceCallScope,
+    ) -> Vec<PartyReadout> {
+        let room = match scope.target {
+            model::voice::CallTarget::Room { group, room } => current_room(state, group, room),
+            _ => None,
+        };
+        self.party_roster_with_observation(state, scope, room)
+    }
+
+    fn party_roster_with_observation(
+        &self, state: &State, scope: model::voice::VoiceCallScope,
+        observed_room: Option<&model::ChatRoomChannel>,
     ) -> Vec<PartyReadout> {
         use model::voice::CallTarget;
         // The full group page already withholds participants when Settings
@@ -210,7 +238,7 @@ impl CallMedia {
         // Unverified playback projection and paints the old roster's names
         // and sound-off flags alongside it. Keep safety controls and passive
         // route status available, but never pair those with unbound people.
-        let CallTarget::Room { group, room } = scope.target else { return Vec::new(); };
+        let CallTarget::Room { .. } = scope.target else { return Vec::new(); };
         if !party_roster_scope_current(self.scope, scope, state.voice_settings.readback.session)
             || friends_voice::call_playback_readout(state, scope).is_none()
         {
@@ -228,7 +256,6 @@ impl CallMedia {
         // A room lease does not prove that every retained call participant
         // still belongs to its roster. Match the full page's activity gate;
         // an explicitly absent member cannot light Talking or Sound off.
-        let observed_room = current_room(state, group, room);
         people.into_iter().zip(names).map(|(person, (_, name))| {
             let (activity, sound) = friends_voice::visible_participant_status(
                 state, scope, call, person, observed_room);

@@ -4969,6 +4969,146 @@ mod wave8_pair_tests {
         assert_eq!(scan.status_at(Instant::now()),DiscoveryStatus::Terminal(DiscoveryOutcome::Ended));
     }
 
+
+    #[tokio::test]
+    async fn m53l_cancelled_pin_twin_reselect_and_scan_restart_keep_exact_ownership() {
+        use BtNativeFailure::{Cancelled, TargetChanged, TimedOut};
+        use std::{future::ready, sync::atomic::AtomicUsize};
+        let a = unpaired_witness(":1.82", "02:00:00:00:00:02",
+            "/org/bluez/hci0/dev_02_00_00_00_00_02", "public");
+        let b = unpaired_witness(":1.82", "02:00:00:00:00:03",
+            "/org/bluez/hci0/dev_02_00_00_00_00_03", "public");
+        let bind_a = PairBinding { owner: a.owner.clone(), device: a.path.clone() };
+        let bind_b = PairBinding { owner: b.owner.clone(), device: b.path.clone() };
+        let row = |w: &BtDeviceWitness, rssi| BluetoothDeviceInfo {
+            mac: w.mac.clone(), name: "Synthetic twin".into(), kind: BluetoothDeviceKind::Controller,
+            paired: w.paired, connected: w.connected, rssi, battery_pct: None,
+        };
+        let mut before = vec![row(&b, Some(-25)), row(&a, Some(-80))];
+        before.sort_by(cmp_devices_for_settings);
+        assert_eq!(before.iter().map(|device| device.mac.as_str()).collect::<Vec<_>>(),
+            [a.mac.as_str(), b.mac.as_str()]);
+
+        let old_scan = BluetoothScanSession::new_default();
+        let old_worker = old_scan.worker();
+        let old_binding = DiscoveryBinding { generation: old_worker.generation,
+            adapter: "/org/bluez/hci0".into(), adapter_address: a.adapter_address.clone(),
+            owner: a.owner.clone(), connection: ":1.91".into() };
+        let mut radios = super::tests::sample_rfkill();
+        radios[0].soft_blocked = false;
+        let controller = offline_scan_controller(&a.owner, &a.adapter_address).unwrap();
+        let origin = ScanOrigin::from_inventory(Some(&controller), &radios).unwrap();
+        assert_eq!(origin.bind_worker(&radios, &old_worker, old_binding.clone()), Ok(()));
+        let (old_entered, old_entering) = tokio::sync::oneshot::channel();
+        let (old_ack, old_reply) = tokio::sync::oneshot::channel();
+        let old_stops = AtomicUsize::new(0);
+        let old_drive = drive_scoped_discovery(&old_worker, &old_binding, std::future::pending(),
+            async { old_entered.send(()).unwrap(); old_reply.await.unwrap() },
+            async {
+                assert_eq!(old_stops.fetch_add(1, AtomicOrdering::Relaxed), 0);
+                assert_eq!(old_binding.connection, ":1.91");
+                true
+            }, || {});
+        let user = async {
+            old_entering.await.unwrap();
+            assert_eq!(old_scan.status_at(Instant::now()), DiscoveryStatus::Starting);
+            old_scan.stop();
+            assert_eq!(old_scan.status_at(Instant::now()), DiscoveryStatus::Stopping);
+
+            let first = BtPairSession::new(a.mac.clone(), "Synthetic twin".into());
+            let mut first_receiver = bind_a.request(Some(&a.owner), &a.path, &first,
+                BtPairPromptKind::RequestPasskey).unwrap();
+            let first_prompt = first.visible_prompt().unwrap();
+            let mut draft = first.take_entry(first_prompt.id).unwrap();
+            draft.text.push('0'); // dummy offline draft, never a real credential
+            draft.editing = true;
+            let mut old_dispatch = PairDispatch::default();
+            old_dispatch.begin();
+            assert!(first.answer_cancelled(first_prompt.id));
+            assert_eq!(first_receiver.try_recv(), Ok(BtPairDecision::Reject));
+            assert_eq!(first.failure(), Some(Cancelled));
+            assert!(!first.target_retired());
+            assert!(!first.return_entry(first_prompt.id, draft));
+            assert!(first.visible_prompt().is_none());
+
+            // The same alias and same daemon sender are insufficient: only the
+            // exact Device1 path and a fresh explicit request may own this row.
+            let second = BtPairSession::new(b.mac.clone(), "Synthetic twin".into());
+            let mut second_receiver = bind_b.request(Some(&b.owner), &b.path, &second,
+                BtPairPromptKind::AuthorizeJustWorks).unwrap();
+            let second_prompt = second.visible_prompt().unwrap();
+            assert_eq!(first_prompt.device_name, second_prompt.device_name);
+            assert_ne!(first_prompt.mac, second_prompt.mac);
+            assert_ne!(first_prompt.id, second_prompt.id);
+            assert!(!bind_a.cancel(Some(&a.owner), &second));
+            assert!(!bind_a.release(Some(&a.owner), false, &second));
+            assert!(bind_a.request(Some(&a.owner), &a.path, &second, BtPairPromptKind::AuthorizeJustWorks).is_none());
+            assert!(!bind_b.cancel(Some(":1.83"), &second));
+            assert!(!second.answer(first_prompt.id, BtPairDecision::Confirm));
+            assert!(second_receiver.try_recv().is_err());
+            assert!(!second.finish_pair());
+
+            // A late read of the sibling cannot grant CancelPairing for A.
+            assert!(!claim_pair_cancel(&mut old_dispatch, &a, &first, ready(Ok(b.clone()))).await);
+            assert!(!old_dispatch.claim_cancel(&a, Some(&a)));
+            assert_eq!(first.record_native_error(TimedOut), Cancelled);
+            let mut a_late = a.clone(); a_late.paired = true; a_late.connected = true;
+            assert_eq!(first.accept_live_sample(Some(true), Instant::now()), Err(Cancelled));
+            assert_eq!(while_live_pair(Some(&first), ready(Ok(a_late.clone()))).await, Err(Cancelled));
+            assert_eq!(confirm_bound_device_state(&b, BtDeviceReadback::Pair, || ready(Ok(a_late.clone()))).await,
+                Err(TargetChanged));
+            assert_eq!(second.failure(), None);
+            assert_eq!(second.visible_prompt().unwrap().id, second_prompt.id);
+
+            // Scan resume uses a fresh worker, click proof and sender. Its
+            // outstanding Start must be unaffected by the retired Scan reply.
+            let scan = BluetoothScanSession::new_default();
+            let worker = scan.worker();
+            let binding = DiscoveryBinding { generation: worker.generation,
+                connection: ":1.92".into(), ..old_binding.clone() };
+            assert_ne!(binding.generation, old_binding.generation);
+            assert_eq!(origin.bind_worker(&radios, &worker, binding.clone()), Ok(()));
+            let at = Instant::now();
+            let deadline = worker.accept_started(&binding, at).unwrap();
+            assert_eq!(scan.status_at(Instant::now()), DiscoveryStatus::Started { at, deadline });
+            assert!(!worker.claim_stop(&old_binding));
+            assert!(!old_worker.claim_stop(&binding));
+            assert!(old_worker.accept_started(&binding, at).is_none());
+            old_ack.send(true).unwrap();
+            // A valid fresh comparison still must be explicitly accepted, and
+            // only the selected B's own Paired and Connected readback succeeds.
+            assert!(second.answer(second_prompt.id, BtPairDecision::Confirm));
+            assert_eq!(second_receiver.try_recv(), Ok(BtPairDecision::Confirm));
+            assert!(second.finish_pair());
+            let mut paired = b.clone(); paired.paired = true;
+            assert_eq!(second.confirm_paired(&b, || ready(Ok(paired.clone()))).await, Ok(paired.clone()));
+            let mut connected = paired.clone(); connected.connected = true;
+            let selected = paired.select_current(vec![a_late, connected.clone()], false).unwrap();
+            assert_eq!(confirm_bound_device_state(&paired, BtDeviceReadback::Connection(true), || ready(Ok(selected.clone()))).await,
+                Ok(connected.clone()));
+            assert_eq!(second.accept_live_sample(Some(true), Instant::now()), Ok(()));
+            let mut after = vec![row(&a, Some(-15)), row(&connected, Some(-95))];
+            after.sort_by(cmp_devices_for_settings);
+            assert_eq!(after[0].mac, b.mac);
+            assert!(after[0].paired && after[0].connected && !after[1].connected);
+            (scan, worker, binding, at, deadline, second)
+        };
+        let (retired, (scan, worker, binding, at, deadline, current)) =
+            tokio::join!(old_drive, user);
+        assert_eq!(retired, DiscoveryOutcome::Cancelled);
+        old_worker.finish(retired);
+        assert_eq!(old_stops.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(old_scan.status_at(Instant::now()), DiscoveryStatus::Terminal(DiscoveryOutcome::Cancelled));
+        assert_eq!(scan.status_at(Instant::now()), DiscoveryStatus::Started { at, deadline });
+        assert!(!old_worker.claim_stop(&old_binding));
+        assert!(current.active() && current.failure().is_none() && !current.target_retired());
+        scan.stop();
+        assert!(worker.claim_stop(&binding));
+        assert!(!worker.claim_stop(&binding));
+        worker.finish(DiscoveryOutcome::Ended);
+        assert_eq!(scan.status_at(Instant::now()), DiscoveryStatus::Terminal(DiscoveryOutcome::Ended));
+    }
+
     #[test]
     fn m27v_native_error_retirement_retry_and_case_path_witness_conflict() {
         use BtNativeFailure::*;

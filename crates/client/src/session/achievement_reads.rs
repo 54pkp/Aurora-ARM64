@@ -739,4 +739,109 @@ mod tests {
         new_state.apply(&rx.try_recv().unwrap());
         assert!(matches!(new_state.achievement_list.get(&8), Some(Ok(rows)) if rows.is_empty()));
     }
+
+    #[test]
+    fn m53l_interleaved_friend_switch_and_self_locale_retry_preserve_exact_unlock_times() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let output: Sink = Arc::new(move |event| tx.send(event).unwrap());
+        let login = super::super::login_events::LoginEvents::new(&output);
+        let mut reads = Reads::default();
+        let mut state = crate::State::default();
+        let row = |unlock_time| model::Achievement {
+            name: "same synthetic achievement".into(),
+            unlocked: true, unlock_time, ..Default::default()
+        };
+        let mine = |language: &str, result| Event::Achievements {
+            app_id: 7, language: language.into(), result,
+        };
+        let friend = |steam_id, app_id, language: &str, result| Event::Hub(
+            crate::hub::Response::Achievements {
+                steam_id, app_id, language: language.into(), result,
+            });
+        let drain = |state: &mut crate::State, count| {
+            for _ in 0..count { state.apply(&rx.try_recv().expect("exact admitted receipt")); }
+            assert!(rx.try_recv().is_err(), "an extra stale receipt escaped its ticket");
+        };
+        let friend_time = |state: &crate::State, steam_id, app, language: &str, online| {
+            state.hub.achievements.get(&(steam_id, app))
+                .and_then(|entry| entry.read(language, online))
+                .map(|answer| answer.map(|rows| rows[0].unlock_time).map_err(str::to_owned))
+        };
+        let self_time = |state: &crate::State| {
+            state.achievement_list.get(&7).unwrap().as_ref().unwrap()[0].unlock_time
+        };
+
+        // Same display/name, three independent owners and two game keys.
+        reads.begin(7, "english", false, &login.events)(mine("english", Ok(vec![row(11)])));
+        reads.begin_friend(17, 7, "english", &login.events)(friend(17, 7, "english", Ok(vec![row(101)])));
+        reads.begin_friend(18, 7, "english", &login.events)(friend(18, 7, "english", Ok(vec![row(201)])));
+        drain(&mut state, 3);
+        let stale_mine = reads.begin(7, "english", false, &login.events);
+        let late_a = reads.begin_friend(17, 7, "english", &login.events);
+        let other_app = reads.begin_friend(18, 8, "english", &login.events);
+
+        // While A is pending, view B and switch both comparison and own list.
+        let new_mine = reads.begin(7, "french", false, &login.events);
+        let first_b = reads.begin_friend(18, 7, "french", &login.events);
+        first_b(friend(17, 7, "french", Ok(vec![row(999)])));
+        first_b(friend(18, 8, "french", Ok(vec![row(998)])));
+        first_b(friend(18, 7, "english", Ok(vec![row(997)])));
+        new_mine(mine("english", Ok(vec![row(996)])));
+        stale_mine(mine("english", Ok(vec![row(995)])));
+        assert!(rx.try_recv().is_err(), "wrong identity, game or locale may not consume a pending read");
+
+        // A's late old-language success remains attributable only to A.
+        // B's new language failure and own page failure must keep verified rows.
+        late_a(friend(17, 7, "english", Ok(vec![row(102)])));
+        first_b(friend(18, 7, "french", Err("timeout".into())));
+        new_mine(mine("french", Err("offline timeout".into())));
+        other_app(friend(18, 8, "english", Ok(vec![row(801)])));
+        drain(&mut state, 4);
+        assert_eq!(friend_time(&state, 17, 7, "english", false), Some(Ok(102)));
+        assert_eq!(friend_time(&state, 18, 7, "english", false), Some(Ok(201)));
+        assert_eq!(friend_time(&state, 18, 7, "english", true), None);
+        assert_eq!(friend_time(&state, 18, 7, "french", true), Some(Err("timeout".into())));
+        assert_eq!(friend_time(&state, 18, 7, "french", false), None);
+        assert_eq!(friend_time(&state, 18, 8, "english", true), Some(Ok(801)));
+        assert_eq!(self_time(&state), 11);
+        assert_eq!(state.achievements.get(&7), Some(&(1, 1)));
+        assert!(state.achievement_refresh_failed.contains(&7));
+        assert_eq!(reads.language(7).as_deref(), Some("french"));
+
+        // Both retries are live on the same game/language; a later A refresh,
+        // silent watch failure and prior B failure cannot poison either.
+        let retry_self = reads.begin(7, "french", false, &login.events);
+        let retry_b = reads.begin_friend(18, 7, "french", &login.events);
+        let fresh_a = reads.begin_friend(17, 7, "french", &login.events);
+        let still_late_a = reads.begin_friend(17, 7, "english", &login.events);
+        fresh_a(friend(17, 7, "french", Ok(vec![row(994)])));
+        late_a(friend(17, 7, "english", Err("obsolete duplicate".into())));
+        first_b(friend(18, 7, "french", Err("obsolete timeout".into())));
+        new_mine(mine("french", Err("obsolete self timeout".into())));
+        reads.begin(7, "french", true, &login.events)(mine("french", Err("incomplete watch".into())));
+        assert!(rx.try_recv().is_err());
+        retry_b(friend(18, 7, "french", Ok(vec![row(202)])));
+        retry_self(mine("french", Ok(vec![row(12)])));
+        still_late_a(friend(17, 7, "english", Ok(vec![row(103)])));
+        drain(&mut state, 3);
+        assert_eq!(self_time(&state), 12);
+        assert!(!state.achievement_refresh_failed.contains(&7));
+        assert_eq!(friend_time(&state, 18, 7, "french", true), Some(Ok(202)));
+        assert_eq!(friend_time(&state, 18, 7, "french", false), Some(Ok(202)));
+        assert_eq!(friend_time(&state, 17, 7, "french", true), None);
+        assert_eq!(friend_time(&state, 17, 7, "english", false), Some(Ok(103)));
+        assert_eq!(friend_time(&state, 18, 8, "english", false), Some(Ok(801)));
+
+        // A confirmed privacy denial is separate from a transient failure.
+        // It must clear exactly B's own tuple, never A/self/other game's rows.
+        let denial = reads.begin_friend(18, 7, "french", &login.events);
+        denial(friend(18, 7, "french", Err("private".into())));
+        retry_b(friend(18, 7, "french", Ok(vec![row(993)])));
+        drain(&mut state, 1);
+        assert_eq!(friend_time(&state, 18, 7, "french", true), Some(Err("private".into())));
+        assert_eq!(friend_time(&state, 18, 7, "french", false), None);
+        assert_eq!(friend_time(&state, 17, 7, "english", false), Some(Ok(103)));
+        assert_eq!(friend_time(&state, 18, 8, "english", false), Some(Ok(801)));
+        assert_eq!(self_time(&state), 12);
+    }
 }

@@ -33,6 +33,115 @@ pub struct Entry {
 /// Collections by Steam id ("favorite", "hidden", "uc-…").
 pub type Collections = BTreeMap<String, Entry>;
 
+/// Queue provenance belongs to a transport, not to the response arrival time.
+pub(crate) fn queue_stamp() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .unwrap_or(u64::MAX)
+}
+
+pub(crate) fn admits_queued(since: u64, issued: u64) -> bool {
+    since < issued && issued != u64::MAX
+}
+
+/// Held only through admission or enqueue, never across an RPC. A write
+/// retires reads already issued; a later read waits for that write's receipt
+/// before taking its snapshot. Replacing the transport retires the whole book.
+#[derive(Default)]
+pub(crate) struct ReceiptOrder {
+    next: u64,
+    read: Option<u64>,
+    write: Option<(u64, tokio::sync::watch::Sender<()>)>,
+    floor: Option<u64>,
+    seen_read_version: Option<u64>,
+    retired: bool,
+}
+
+impl ReceiptOrder {
+    fn next_id(&mut self) -> Option<u64> {
+        if self.retired { return None; }
+        self.next = self.next.checked_add(1)?;
+        Some(self.next)
+    }
+
+    pub(crate) fn begin_read(&mut self) -> Option<(u64, Option<tokio::sync::watch::Receiver<()>>)> {
+        let id = self.next_id()?;
+        self.read = Some(id);
+        Some((id, self.write.as_ref().map(|(_, done)| done.subscribe())))
+    }
+
+    pub(crate) fn may_read(&self, id: u64) -> bool {
+        !self.retired && self.read == Some(id) && self.write.is_none()
+    }
+
+    /// 'None' is a fresh RPC error, not an unversioned successful snapshot.
+    /// Without a version, preserve initial legacy reads but never replace
+    /// already versioned evidence. A repeated accepted revision is not a
+    /// new snapshot; an upload's revision can first be viewed by a new load.
+    pub(crate) fn finish_read(&mut self, id: u64, mark: Option<Option<u64>>) -> bool {
+        if !self.may_read(id) { return false; }
+        self.read = None;
+        if let Some(version) = mark {
+            let version = version.filter(|n| *n != 0);
+            if self.floor.is_some_and(|floor| version.is_none_or(|n| n < floor))
+                || version.is_some_and(|n| self.seen_read_version == Some(n))
+            {
+                return false;
+            }
+            if let Some(n) = version {
+                self.floor = Some(n);
+                self.seen_read_version = Some(n);
+            }
+        }
+        true
+    }
+
+    pub(crate) fn begin_write(&mut self) -> Option<u64> {
+        if self.write.is_some() { return None; }
+        let id = self.next_id()?;
+        self.read = None;
+        self.write = Some((id, tokio::sync::watch::channel(()).0));
+        Some(id)
+    }
+
+    pub(crate) fn finish_write(&mut self, id: u64, version: Option<u64>, publish: impl FnOnce()) {
+        if self.retired || self.write.as_ref().map(|(pending, _)| *pending) != Some(id) { return; }
+        if let Some(n) = version.filter(|n| *n != 0) {
+            self.floor = Some(self.floor.map_or(n, |floor| floor.max(n)));
+        }
+        // The UI must see its exact save result before a waiting reload can
+        // publish. Dropping the sender releases just this write's waiters.
+        publish();
+        self.write = None;
+    }
+
+    pub(crate) fn retire(&mut self) {
+        self.retired = true;
+        self.read = None;
+        self.write = None;
+    }
+}
+
+/// An empty legacy response has no namespace version. A foreign or ambiguous
+/// namespace is not a snapshot of these collections.
+pub(crate) fn snapshot_namespace(response: &proto::webui::CCloudConfigStoreDownloadResponse)
+    -> Result<Option<&proto::webui::CCloudConfigStoreNamespaceData>, String>
+{
+    let mut rows = response.data.iter().filter(|row| row.enamespace == Some(NAMESPACE));
+    let row = rows.next();
+    if rows.next().is_some() { return Err("Ambiguous collection namespace".into()); }
+    if row.is_none() && !response.data.is_empty() { return Err("Missing collection namespace".into()); }
+    Ok(row)
+}
+
+fn upload_version(response: &proto::webui::CCloudConfigStoreUploadResponse) -> Option<u64> {
+    let mut rows = response.versions.iter().filter(|row| row.enamespace == Some(NAMESPACE));
+    let row = rows.next()?;
+    if rows.next().is_some() { return None; }
+    row.version.filter(|n| *n != 0)
+}
+
 /// A new id for a collection made here, in Steam's own form.
 pub fn new_id() -> String {
     const ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -175,9 +284,15 @@ fn dynamic_value(value: &str) -> bool {
 
 /// Upload allowed system rows only. Verify every key before the first RPC.
 pub async fn save(conn: &Connection, save: &[(String, Entry)], delete: &[String]) -> Result<(), String> {
+    save_receipt(conn, save, delete).await.map(|_| ())
+}
+
+pub(crate) async fn save_receipt(conn: &Connection, save: &[(String, Entry)], delete: &[String])
+    -> Result<Option<u64>, String>
+{
     use proto::webui::*;
     guard_cloud_upload(save, delete)?;
-    if save.is_empty() && delete.is_empty() { return Ok(()); }
+    if save.is_empty() && delete.is_empty() { return Ok(None); }
     let current: CCloudConfigStoreDownloadResponse = conn
         .call("CloudConfigStore.Download#1", &CCloudConfigStoreDownloadRequest { versions: vec![CCloudConfigStoreNamespaceVersion { enamespace: Some(NAMESPACE), version: Some(0) }] })
         .await
@@ -203,9 +318,10 @@ pub async fn save(conn: &Connection, save: &[(String, Entry)], delete: &[String]
     }
     let uploaded = entries.len();
     let req = CCloudConfigStoreUploadRequest { data: vec![CCloudConfigStoreNamespaceData { enamespace: Some(NAMESPACE), version: data.and_then(|d| d.version), entries, horizon: None }] };
-    conn.call::<_, CCloudConfigStoreUploadResponse>("CloudConfigStore.Upload#1", &req).await.map_err(|e| e.to_string())?;
+    let receipt: CCloudConfigStoreUploadResponse =
+        conn.call("CloudConfigStore.Upload#1", &req).await.map_err(|e| e.to_string())?;
     tracing::debug!(uploaded, "collections: uploaded Steam system collections");
-    Ok(())
+    Ok(upload_version(&receipt))
 }
 
 /// Invisible BiDi / zero-width / BOM format characters that must never forge
@@ -1171,6 +1287,43 @@ mod tests {
         let remote = map(&[("uc-1", e("Remote Name", &[2]))]);
         assert_eq!(merge(&Collections::new(), &local, &remote)["uc-1"], e("Remote Name", &[1, 2]));
     }
+    #[test]
+    fn m53a_same_base_late_unchanged_cloud_preserves_renames_and_deltas_by_id() {
+        let base=map(&[("uc-a",e("Old", &[1,2])),("uc-b",e("Same", &[70]))]);
+        let local=map(&[("uc-a",e("Same", &[2,3])),("uc-b",e("Same", &[70]))]);
+        let late_snapshot=base.clone();
+        let first=merge(&base,&local,&late_snapshot);
+        assert_eq!(first,local);
+        assert_eq!(merge(&base,&first,&late_snapshot),local);
+        let fresh=map(&[("uc-a",e("Old", &[1,2,4])),("uc-b",e("Same", &[70,71]))]);
+        let next=merge(&base,&first,&fresh);
+        assert_eq!(next["uc-a"],e("Same",&[2,3,4]));
+        assert_eq!(next["uc-b"],e("Same",&[70,71]));
+        let (writes,deletes,held)=safe_cloud_diff(&fresh,&next);
+        assert!(held && writes.is_empty() && deletes.is_empty());
+    }
+
+    #[test]
+    fn m53a_same_display_name_dynamic_static_local_are_separate_ids_not_write_targets() {
+        let groups=vec![
+            CategoryGroup::from_steam("uc-static",&e("Same",&[10,20]),false),
+            CategoryGroup::from_steam("uc-dyn",&e("Same",&[20,30]),true),
+            CategoryGroup::from_local_shelf(64,&e("Same",&[30,40])),
+        ];
+        let filt=|id:&str|filter_category_apps(None,&groups,&CategoryFilter{
+            hidden:HiddenPolicy::IncludeHidden,predicates:vec![CategoryPredicate::GroupId(id.into())]});
+        assert_eq!(filt("uc-static"),[10,20].into());
+        assert_eq!(filt("uc-dyn"),[20,30].into());
+        assert_eq!(filt("local:64"),[30,40].into());
+        let summary=summarize_categories(None,&groups);
+        assert_eq!(summary.per_group.len(),3);
+        assert_eq!(summary.by_canonical_name["same"].total_count,4,"name aggregate only, not identity");
+        assert_eq!(summary.by_canonical_name["same"].duplicate_overlap_count,2);
+        for id in ["uc-static","uc-dyn","local:64"] {
+            assert!(guard_cloud_upload(&[(id.into(),e("Same",&[99]))],&[]).is_err());
+        }
+    }
+
 }
 
 
@@ -1493,6 +1646,15 @@ pub mod local {
         name.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>().join(" ")
     }
 
+    // New local edits must use the same display-independent collision key
+    // as heterogeneous category summaries. Legacy stored labels can contain
+    // invisible formatting: keep decoding their original identities so a
+    // user can rename the exact shelf and repair the ambiguity, rather than
+    // dropping or coalescing any older row. Title matching is unchanged.
+    fn shelf_edit_name_key(name: &str) -> String {
+        super::canonical_category_name(name)
+    }
+
     fn has_invisible_format_char(name: &str) -> bool {
         name.chars().any(super::is_invisible_format_char)
     }
@@ -1685,7 +1847,7 @@ pub mod local {
             if members.len() > MAX_CREATE_MEMBERS || self.groups.len() >= MAX_SHELVES { return Err(Error::Limit); }
             let name = raw.trim();
             if !valid_edit_name(name) { return Err(Error::Name); }
-            if self.groups.iter().any(|g| canonical_name(&g.name) == canonical_name(name)) {
+            if self.groups.iter().any(|g| shelf_edit_name_key(&g.name) == shelf_edit_name_key(name)) {
                 return Err(Error::Duplicate);
             }
             let mut next = self.clone();
@@ -1800,8 +1962,8 @@ pub mod local {
                 Edit::Create(raw, id) => {
                     let name = raw.trim();
                     if !valid_edit_name(name) { return Err(Error::Name); }
-                    let key_name = canonical_name(name);
-                    if next.groups.iter().any(|g| canonical_name(&g.name) == key_name) {
+                    let key_name = shelf_edit_name_key(name);
+                    if next.groups.iter().any(|g| shelf_edit_name_key(&g.name) == key_name) {
                         return Err(Error::Duplicate);
                     }
                     if next.groups.len() >= MAX_SHELVES { return Err(Error::Limit); }
@@ -1814,8 +1976,8 @@ pub mod local {
                     if ids.is_empty() || ids.contains(&0) { return Err(Error::Stale); }
                     let name = raw.trim();
                     if !valid_edit_name(name) { return Err(Error::Name); }
-                    let key_name = canonical_name(name);
-                    if next.groups.iter().any(|g| canonical_name(&g.name) == key_name) {
+                    let key_name = shelf_edit_name_key(name);
+                    if next.groups.iter().any(|g| shelf_edit_name_key(&g.name) == key_name) {
                         return Err(Error::Duplicate);
                     }
                     if next.groups.len() >= MAX_SHELVES { return Err(Error::Limit); }
@@ -1830,8 +1992,8 @@ pub mod local {
                     let index = self.index(key)?;
                     let name = raw.trim();
                     if !valid_edit_name(name) { return Err(Error::Name); }
-                    let key_name = canonical_name(name);
-                    if self.groups.iter().enumerate().any(|(i,g)| i != index && canonical_name(&g.name) == key_name) {
+                    let key_name = shelf_edit_name_key(name);
+                    if self.groups.iter().enumerate().any(|(i,g)| i != index && shelf_edit_name_key(&g.name) == key_name) {
                         return Err(Error::Duplicate);
                     }
                     next.groups[index].name = name.into();
@@ -2882,5 +3044,47 @@ pub mod local {
             // Unique shelf apps = {10, 20, 30, 40}; hidden overlap = {20} (1); visible = {10, 30, 40} (3).
             assert_eq!(shelf.count_visible_members(&hidden), (3, 1));
         }
+        #[test]
+        fn m53a_legacy_visually_same_shelf_blocks_new_collision_without_touching_existing_ids() {
+            let raw="{\"owner\":41,\"groups\":[{\"name\":\"Steam\u{200b} Deck\",\"games\":[10]},{\"name\":\"Other\",\"games\":[20,21]}]}";
+            let shelf=Shelf::decode(41,Ok(raw.as_bytes().to_vec())).unwrap();
+            let first=shelf.id(0);let second=shelf.id(1);
+            assert_eq!(shelf.groups()[0].name,"Steam\u{200b} Deck");
+            assert_eq!(shelf.edited(41,Edit::Rename(second,"Steam Deck")),Err(Error::Duplicate));
+            assert_eq!(shelf.edited(41,Edit::Create("Steam Deck",30)),Err(Error::Duplicate));
+            assert_eq!(shelf.edited(41,Edit::CreateMany("Steam Deck",vec![30,40])),Err(Error::Duplicate));
+            let m=BTreeSet::from([Member::Steam(30)]);
+            assert_eq!(shelf.create_members_snapshot(41,shelf.generation(),"Steam Deck",&m),Err(Error::Duplicate));
+            let rule=FacetRule::new([2].into(),Default::default(),Default::default()).unwrap();
+            assert_eq!(shelf.validate_facet_create(41,shelf.generation(),"Steam Deck",&rule),Err(Error::Duplicate));
+            let old_target=shelf.rename_target(41,second).unwrap();
+            let renamed=shelf.edited(41,Edit::Rename(first,"Recovered")).unwrap();
+            let added=renamed.edited(41,Edit::Set(second,30,true)).unwrap();
+            let removed=added.edited(41,Edit::Set(second,20,false)).unwrap();
+            assert_ne!(removed.rename_target(41,second).unwrap(),old_target);
+            let final_shelf=removed.edited(41,Edit::Rename(second,"Steam Deck")).unwrap();
+            assert_eq!(final_shelf.id(0),first);assert_eq!(final_shelf.id(1),second);
+            assert_eq!(final_shelf.groups()[0].games,[10].into());
+            assert_eq!(final_shelf.groups()[1].games,[21,30].into());
+            assert_eq!(final_shelf.generation(),shelf.generation()+4);
+            assert_eq!(Shelf::decode(41,Ok(serde_json::to_vec(&final_shelf).unwrap())).unwrap(),final_shelf);
+        }
+
+        #[test]
+        fn m53a_historical_invisible_collision_is_readable_and_repair_by_exact_id_is_safe() {
+            // Existing old snapshots are not rewritten, merged or deleted merely
+            // because their display-equivalent labels collide.
+            let raw="{\"owner\":41,\"groups\":[{\"name\":\"Steam\u{200b} Deck\",\"games\":[10]},{\"name\":\"Steam Deck\",\"games\":[20]}]}";
+            let shelf=Shelf::decode(41,Ok(raw.as_bytes().to_vec())).unwrap();
+            let a=shelf.id(0);let b=shelf.id(1);
+            assert_eq!(shelf.edited(41,Edit::Rename(a,"Steam Deck")),Err(Error::Duplicate));
+            let next=shelf.edited(41,Edit::Rename(a,"Recovered")).unwrap();
+            let next=next.edited(41,Edit::Set(a,11,true)).unwrap();
+            assert_eq!(next.id(0),a);assert_eq!(next.id(1),b);
+            assert_eq!(next.groups()[0].games,[10,11].into());
+            assert_eq!(next.groups()[1].games,[20].into());
+            assert_eq!(next.groups()[1].name,"Steam Deck");
+        }
+
     }
 }

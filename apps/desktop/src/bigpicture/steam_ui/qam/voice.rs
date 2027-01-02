@@ -8,7 +8,7 @@ use ui::icons;
 use model::{
     Relationship,
     voice::{
-        Call, CallPhase, CallTarget, VoiceCallScope, VoiceInviteTicket, VoiceOp,
+        Call, CallPhase, CallTarget, VoiceCallScope, VoiceInviteTicket, VoiceOp, VoiceRoomTicket, VoiceSessionScope,
         VoiceSettingsChange, VoiceSettingsOutcome,
     },
 };
@@ -65,11 +65,79 @@ impl View {
     }
 }
 
+// A lease identifies live admission, not the membership publication. Keep
+// those independent so a stale roster cannot retire valid local media,
+// Mute or Leave on the current call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct PartyStamp {
+    ticket: VoiceRoomTicket,
+    version: u64,
+}
+
+fn observed_room(state: &State, session: VoiceSessionScope, group: u64, room: u64)
+    -> Option<&model::ChatRoomChannel>
+{
+    if steam_ui::voice_session(state) != Some(session) { return None; }
+    let roster = state.chat_groups.get(&group).filter(|g| g.id == group)?;
+    steam_ui::unique_group_voice_channels(roster).find(|channel| channel.id == room)
+}
+
+impl PartyStamp {
+    fn state_current(self, state: &State, scope: VoiceCallScope) -> bool {
+        self.version != 0 && self.ticket.identifies(scope.session)
+            && self.ticket.target() == scope.target
+            && observed_room(state, scope.session, self.ticket.group, self.ticket.room)
+                .is_some_and(|room| room.voice_roster_version == self.version)
+    }
+
+    fn observation(self) -> (VoiceRoomTicket, u64) { (self.ticket, self.version) }
+}
+
+#[derive(Clone, Copy)]
+struct RoomReadback {
+    ticket: VoiceRoomTicket,
+    roster: Option<PartyStamp>,
+}
+
+fn room_readback_with(
+    state: &State, session: VoiceSessionScope, group: u64, room: u64,
+    mut live_ticket: impl FnMut() -> Option<VoiceRoomTicket>,
+    confirmed_count: impl FnOnce(VoiceRoomTicket, &model::ChatRoomChannel) -> Option<usize>,
+) -> Option<RoomReadback> {
+    if steam_ui::voice_session(state) != Some(session) { return None; }
+    let ticket = live_ticket().filter(|t| t.identifies(session)
+        && t.group == group && t.room == room)?;
+    let roster = observed_room(state, session, group, room).and_then(|observed| {
+        (observed.voice_roster_version != 0)
+            .then(|| confirmed_count(ticket, observed)).flatten()
+            .map(|_| PartyStamp { ticket, version: observed.voice_roster_version })
+    });
+    // The actor can replace the room while the two independent readouts are
+    // sampled. Do not retain even a local live witness across that boundary.
+    (live_ticket() == Some(ticket)).then_some(RoomReadback { ticket, roster })
+}
+
+fn room_readback(client: &Client, state: &State, session: VoiceSessionScope, group: u64, room: u64)
+    -> Option<RoomReadback>
+{
+    room_readback_with(state, session, group, room,
+        || client.voice_room_ticket(session, group, room),
+        |ticket, observed| client.voice_room_member_count(ticket, observed))
+}
+
+fn reviewed_party_current(client: &Client, state: &State, scope: VoiceCallScope, painted: PartyStamp) -> bool {
+    let CallTarget::Room { group, room } = scope.target else { return false; };
+    room_readback(client, state, scope.session, group, room)
+        .and_then(|readback| readback.roster) == Some(painted)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Action {
     Mute(VoiceCallScope),
     Leave(VoiceCallScope),
+    // Stable row/focus identity only; never dispatch this unreviewed value.
     OpenParty(VoiceCallScope),
+    OpenPartyReviewed(VoiceCallScope, PartyStamp),
     Review(VoiceInviteTicket),
 }
 
@@ -81,7 +149,13 @@ enum Resolved {
 }
 
 impl Action {
-    fn id(self) -> Id { Id::new(("qam-current-voice-action", self)) }
+    fn id(self) -> Id {
+        let focus = match self {
+            Self::OpenPartyReviewed(scope, _) => Self::OpenParty(scope),
+            other => other,
+        };
+        Id::new(("qam-current-voice-action", focus))
+    }
 
     fn resolve(self, state: &State) -> Option<Resolved> {
         match (self, View::current(state)?) {
@@ -94,10 +168,13 @@ impl Action {
                 // Unlike the general voice route (which deliberately preserves
                 // Leave/Mute), People must still name this exact visible channel.
                 // The independently published actor lease is rechecked at dispatch.
-                let roster = state.chat_groups.get(&group).filter(|g| g.id == group)?;
-                steam_ui::unique_group_voice_channels(roster)
-                    .any(|channel| channel.id == room)
-                    .then_some(Resolved::Review(VoiceRoute::Group(group)))
+                observed_room(state, scope.session, group, room)
+                    .map(|_| Resolved::Review(VoiceRoute::Group(group)))
+            }
+            (Self::OpenPartyReviewed(expected, stamp), View::Call(scope))
+                if expected == scope && stamp.state_current(state, scope) =>
+            {
+                Self::OpenParty(scope).resolve(state)
             }
             (Self::Review(expected), View::Incoming(tickets)) if tickets.contains(&expected) => {
                 let route = VoiceRoute::Friends(Some(expected.peer));
@@ -109,15 +186,14 @@ impl Action {
 
     pub(super) fn dispatch(self, client: &Client, state: &State, ui: &Ui, now: f64) -> Option<Effect> {
         let resolved = self.resolve(state)?;
-        if let Self::OpenParty(scope) = self {
-            let CallTarget::Room { group, room } = scope.target else { return None; };
+        if matches!(self, Self::OpenParty(_)) { return None; }
+        if let Self::OpenPartyReviewed(scope, painted) = self {
             if leave_feedback(ui, scope, now).is_some_and(|status| status.pending) {
                 return None;
             }
-            // The actor's live ticket can retire between painting and dispatch.
-            if !crate::bigpicture::screens::live_voice_room(client, scope.session, group, room) {
-                return None;
-            }
+            // A roster change can keep a lease live. Recheck both the exact
+            // ticket and the version that actually owned the presented row.
+            if !reviewed_party_current(client, state, scope, painted) { return None; }
         }
         match resolved {
             Resolved::Mute(scope) => {
@@ -506,10 +582,10 @@ fn paint_playback_caption(rows: &mut DrawerRows<'_>, fallback: &str,
     }
 }
 
-fn paint_call(
+fn paint_call_with_rooms(
     rows: &mut DrawerRows<'_>, gestures: &mut Gestures, owner: Id,
     scope: VoiceCallScope, state: &State,
-    mut live_room: impl FnMut(model::voice::VoiceSessionScope, u64, u64) -> bool,
+    mut read_room: impl FnMut(VoiceSessionScope, u64, u64) -> Option<RoomReadback>,
     feedback: Option<LeaveFeedback>, presented: bool, can_act: bool, can_open_page: bool,
 ) -> Option<Action> {
     let (current, current_scope) = call(state)?;
@@ -520,11 +596,15 @@ fn paint_call(
     // A pending or locally processed Leave for this exact scope supersedes
     // stale or late InCall media, roster and room navigation, while keeping
     // one-way mute and honest leave feedback without claiming remote exit.
-    let live_target = !leave_pending && match scope.target {
-        CallTarget::Room { group, room } =>
-            live_room(scope.session, group, room),
-        CallTarget::Friend(_) => true,
-    };
+    let room = if !leave_pending {
+        match scope.target {
+            CallTarget::Room { group, room } => read_room(scope.session, group, room),
+            CallTarget::Friend(_) => None,
+        }
+    } else { None };
+    let live_target = !leave_pending && (room.is_some() || matches!(scope.target, CallTarget::Friend(_)));
+    let confirmed = room.and_then(|readback| readback.roster)
+        .filter(|stamp| stamp.state_current(state, scope));
     let friend = match scope.target {
         CallTarget::Friend(peer) if live_target => friend_identity(state, peer),
         _ => None,
@@ -532,7 +612,7 @@ fn paint_call(
     // Visibility of the exact friend witness is part of the presentation
     // identity. Losing it doesn't disable the current call's safety actions.
     let owner = call_action_owner(owner, current.phase, live_target)
-        .with((leave_pending, friend.is_some()));
+        .with((leave_pending, friend.is_some(), room.map(|r| r.ticket)));
     let party_call = matches!(scope.target, CallTarget::Room { .. });
     let media = (!leave_pending).then(||
         crate::bigpicture::screens::current_call_media(state, scope, |_, _, _| live_target)
@@ -545,7 +625,7 @@ fn paint_call(
     });
     if let Some((name, code)) = friend {
         identity_readout_row(rows, &name, &code, false);
-    } else if live_target
+    } else if confirmed.is_some()
         && let CallTarget::Room { group, room } = scope.target
         && let Some(name) = crate::bigpicture::screens::qam_party_name(state, group, room)
     {
@@ -569,14 +649,18 @@ fn paint_call(
     // room retirement. Navigation uses the existing QAM return owner;
     // opening the page never accepts, joins or unmutes a call.
     let party = if party_call {
-        let action = Action::OpenParty(scope);
-        let open = if !leave_pending && live_target && can_open_page && action.resolve(state).is_some() {
-            action_row(rows, gestures, owner, action,
-                t!("People in voice chat"), "", true, presented, can_act)
+        let open = if !leave_pending && can_open_page && let Some(stamp) = confirmed {
+            let action = Action::OpenPartyReviewed(scope, stamp);
+            if action.resolve(state).is_some() {
+                // Mute/Leave retain their call scope. A People press must
+                // not survive a replaced ticket or same-lease roster version.
+                action_row(rows, gestures, owner.with(("qam-party-roster", stamp)), action,
+                    t!("People in voice chat"), "", true, presented, can_act)
+            } else { None }
         } else { None };
         if let Some(media) = media.as_ref() {
             paint_playback_caption(rows, &media.playback_label(), playback.as_ref());
-            for person in media.party_roster(state, scope) {
+            for person in media.party_roster_confirmed(state, scope, confirmed.map(PartyStamp::observation)) {
                 identity_readout_row(rows, &person.name, person.activity, person.sound_off);
             }
         }
@@ -590,9 +674,10 @@ fn paint_call(
     mute.or(leave).or(party)
 }
 
-pub(super) fn paint(
+fn paint_with_rooms(
     rows: &mut DrawerRows<'_>, gestures: &mut Gestures, owner: Id,
-    view: &View, state: &State, mut live_room: impl FnMut(model::voice::VoiceSessionScope, u64, u64) -> bool, now: f64, presented: bool, can_act: bool, can_open_page: bool,
+    view: &View, state: &State, read_room: impl FnMut(VoiceSessionScope, u64, u64) -> Option<RoomReadback>,
+    now: f64, presented: bool, can_act: bool, can_open_page: bool,
 ) -> Option<Action> {
     // The drawer can retain a previously painted invitation while the actor
     // publishes its replacement/call. Check the exact snapshot before drawing
@@ -604,7 +689,7 @@ pub(super) fn paint(
     match view {
         View::Call(scope) => {
             let feedback = leave_feedback(rows.ui, *scope, now);
-            paint_call(rows, gestures, owner, *scope, state, live_room, feedback,
+            paint_call_with_rooms(rows, gestures, owner, *scope, state, read_room, feedback,
                 presented, can_act, can_open_page)
         }
         View::Incoming(tickets) => {
@@ -627,12 +712,54 @@ pub(super) fn paint(
     }
 }
 
+// The real drawer supplies the actual independent actor membership readout,
+// not a boolean asserting that a room lease alone verifies the occupants.
+pub(super) fn paint_live(
+    rows: &mut DrawerRows<'_>, gestures: &mut Gestures, owner: Id,
+    view: &View, state: &State, client: &Client, now: f64,
+    presented: bool, can_act: bool, can_open_page: bool,
+) -> Option<Action> {
+    paint_with_rooms(rows, gestures, owner, view, state,
+        |session, group, room| room_readback(client, state, session, group, room),
+        now, presented, can_act, can_open_page)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_textures::FrameTextures;
     use egui::{Event, Modifiers, PointerButton, RawInput, pos2, vec2};
     use model::voice::VoiceSessionScope;
+
+    fn fixture_room(state: &State, session: VoiceSessionScope, group: u64, room: u64,
+        live: bool) -> Option<RoomReadback> {
+        if !live { return None; }
+        let ticket = VoiceRoomTicket { session, group, room, lease: 1 };
+        let roster = observed_room(state, session, group, room)
+            .filter(|observed| observed.voice_roster_version != 0)
+            .map(|observed| PartyStamp { ticket, version: observed.voice_roster_version });
+        Some(RoomReadback { ticket, roster })
+    }
+
+    fn paint(
+        rows: &mut DrawerRows<'_>, gestures: &mut Gestures, owner: Id, view: &View,
+        state: &State, mut live: impl FnMut(VoiceSessionScope, u64, u64) -> bool,
+        now: f64, presented: bool, can_act: bool, can_open_page: bool,
+    ) -> Option<Action> {
+        paint_with_rooms(rows, gestures, owner, view, state,
+            |session, group, room| fixture_room(state, session, group, room, live(session, group, room)),
+            now, presented, can_act, can_open_page)
+    }
+
+    fn paint_call(
+        rows: &mut DrawerRows<'_>, gestures: &mut Gestures, owner: Id, scope: VoiceCallScope,
+        state: &State, mut live: impl FnMut(VoiceSessionScope, u64, u64) -> bool,
+        feedback: Option<LeaveFeedback>, presented: bool, can_act: bool, can_open_page: bool,
+    ) -> Option<Action> {
+        paint_call_with_rooms(rows, gestures, owner, scope, state,
+            |session, group, room| fixture_room(state, session, group, room, live(session, group, room)),
+            feedback, presented, can_act, can_open_page)
+    }
 
     fn session() -> (State, VoiceSessionScope) {
         let mut s = State::default();
@@ -1068,7 +1195,7 @@ mod tests {
         s.launch_epoch = 3;
         s.chat_groups.insert(20, model::ChatGroup { id: 20, name: "Test party".into(),
             rooms: vec![model::ChatRoomChannel { id: 31, name: "Studio".into(), voice_allowed: true,
-                members_in_voice: vec![3], ..Default::default() }], ..Default::default() });
+                members_in_voice: vec![3], voice_roster_version: 1, ..Default::default() }], ..Default::default() });
         s.voice_settings.output_volume = 1.0;
         s.voice_settings.readback.session = Some(session);
         s.voice_settings.readback.output_device.verified_route = Some((scope, "synthetic-out".into()));
@@ -1574,8 +1701,9 @@ mod tests {
                     let picked = paint(&mut rows, &mut gestures, Id::new("test-party-view"),
                         &View::Call(scope), &s, |session, group, room| session == scope.session && scope.target == (CallTarget::Room { group, room }), 0., true, true, true);
                     if !activate { assert!(picked.is_none()); return; }
-                    assert_eq!(picked, Some(action));
-                    let Some(Resolved::Review(route)) = action.resolve(&s) else {panic!("missing group navigation")};
+                    let expected = fixture_room(&s, scope.session, 20, 31, true).unwrap().roster.unwrap();
+                    assert_eq!(picked, Some(Action::OpenPartyReviewed(scope, expected)));
+                    let Some(Resolved::Review(route)) = picked.unwrap().resolve(&s) else {panic!("missing group navigation")};
                     let origin = bp.begin_qam_voice(&s, rows.ui.ctx(), route, 1.).expect("QAM to current group");
                     assert_eq!(bp.page(), Page::Voice(scope.session, VoiceRoute::Group(20)));
                     let mut drawer = QuickAccess::new(0., Section::Friends);
@@ -1771,7 +1899,9 @@ mod tests {
             assert!(matches!(Action::Leave(scope).dispatch(&client, &state, ui, 1.0), Some(Effect::Requested)));
             assert!(Action::Leave(scope).dispatch(&client, &state, ui, 1.0).is_none(),
                 "duplicate Leave must be rejected while pending");
-            assert!(Action::OpenParty(scope).dispatch(&client, &state, ui, 1.0).is_none(),
+            let reviewed = Action::OpenPartyReviewed(scope,
+                fixture_room(&state, scope.session, 20, 31, true).unwrap().roster.unwrap());
+            assert!(reviewed.dispatch(&client, &state, ui, 1.0).is_none(),
                 "OpenParty dispatch must be blocked while Leave is pending");
             // Late InCall arrives before local cancellation settles.
             state.voice.call.as_mut().unwrap().phase = CallPhase::InCall;
@@ -1820,7 +1950,9 @@ mod tests {
                 (scope, Some(shared_receipt.clone()), 1.0_f64)));
             assert!(Action::Leave(scope).dispatch(&client, &state, ui, 1.2).is_none(),
                 "QAM must not submit a duplicate Leave after cross-page submission");
-            assert!(Action::OpenParty(scope).dispatch(&client, &state, ui, 1.2).is_none());
+            let reviewed = Action::OpenPartyReviewed(scope,
+                fixture_room(&state, scope.session, 20, 31, true).unwrap().roster.unwrap());
+            assert!(reviewed.dispatch(&client, &state, ui, 1.2).is_none());
             cross_focus.current = Some(Action::Leave(scope).id());
             cross_focus.begin(ui, None, true);
             let mut rows = DrawerRows { ui, focus: &mut cross_focus, theme: &theme, clip: bounds,
@@ -1981,4 +2113,370 @@ mod tests {
         assert!(matches!(Action::Leave(scope).resolve(&state), Some(Resolved::Leave(live)) if live == scope));
         assert!(matches!(Action::Mute(scope).resolve(&state), Some(Resolved::Mute(live)) if live == scope));
     }
+
+    // Only the synthetic actor registry and an unconnected command channel are
+    // involved. No call, capture, device, network or playback is started.
+    #[test]
+    fn w53h_qam_actor_roster_replacement_same_lease_retires_people_review() {
+        let (mut state, scope) = party_fixture();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = Client::from_sender(tx);
+        let group = state.chat_groups[&20].clone();
+        let first = client.test_publish_voice_roster(scope.session, vec![group.clone()]).unwrap();
+        state.apply(&first);
+        let initial = room_readback(&client, &state, scope.session, 20, 31).unwrap();
+        let stamp = initial.roster.expect("actor corroborated initial State");
+        let projection = |s: &State, proof: RoomReadback| {
+            let media = crate::bigpicture::screens::current_call_media(s, scope, |_, _, _| true).unwrap();
+            media.party_roster_confirmed(s, scope, proof.roster.map(PartyStamp::observation))
+        };
+        assert_eq!(projection(&state, initial)[0].activity, t!("Talking"));
+        state.voice.call.as_mut().unwrap().people[0].deaf = true;
+        assert!(projection(&state, initial)[0].sound_off);
+        let old_action = Action::OpenPartyReviewed(scope, stamp);
+        assert!(old_action.resolve(&state).is_some());
+        let mut successor = group.clone();
+        successor.rooms[0].members_in_voice = vec![4];
+        let next = client.test_publish_voice_roster(scope.session, vec![successor]).unwrap();
+        let lag = room_readback(&client, &state, scope.session, 20, 31).unwrap();
+        assert_eq!(lag.ticket, initial.ticket, "same lease, same headcount, different occupants");
+        assert!(lag.roster.is_none());
+        let rows = projection(&state, lag);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].activity, t!("Not confirmed"));
+        assert!(!rows[0].sound_off);
+        assert!(Action::Mute(scope).resolve(&state).is_some());
+        assert!(Action::Leave(scope).resolve(&state).is_some());
+        assert!(mic_readout(&state, scope, true).is_some());
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let mut out = ctx.run_ui(RawInput::default(), |ui| {
+            assert!(old_action.dispatch(&client, &state, ui, 1.).is_none(),
+                "State-only resolve is insufficient for a carried People press");
+        });
+        textures.finish(&mut out);
+        state.apply(&next);
+        let fresh = room_readback(&client, &state, scope.session, 20, 31).unwrap();
+        assert_eq!(fresh.ticket, initial.ticket);
+        let fresh_stamp = fresh.roster.expect("merged State is current");
+        assert_ne!(fresh_stamp, stamp);
+        assert!(old_action.resolve(&state).is_none());
+        // The departed call person remains passive, not a confirmed member.
+        assert_eq!(projection(&state, fresh)[0].activity, t!("Not confirmed"));
+        let mut out = ctx.run_ui(RawInput::default(), |ui| {
+            assert!(matches!(Action::OpenPartyReviewed(scope, fresh_stamp)
+                .dispatch(&client, &state, ui, 2.), Some(Effect::Review(_))));
+        });
+        textures.finish(&mut out);
+        // Identical name/IDs after a leave and rejoin must not revive old State.
+        let _ = client.test_publish_voice_roster(scope.session, Vec::new()).unwrap();
+        let rejoin = client.test_publish_voice_roster(scope.session,
+            vec![state.chat_groups[&20].clone()]).unwrap();
+        let renewed_lag = room_readback(&client, &state, scope.session, 20, 31).unwrap();
+        assert_ne!(renewed_lag.ticket, initial.ticket);
+        assert!(renewed_lag.roster.is_none());
+        state.apply(&rejoin);
+        let renewed = room_readback(&client, &state, scope.session, 20, 31).unwrap();
+        assert_ne!(renewed.roster.unwrap(), fresh_stamp);
+        let other = VoiceSessionScope { epoch: scope.session.epoch + 1, ..scope.session };
+        let _ = client.test_publish_voice_roster(other, vec![group]).unwrap();
+        assert!(room_readback(&client, &state, scope.session, 20, 31).is_none());
+        assert!(rx.try_recv().is_err(), "roster readout/Review must send no commands");
+    }
+
+    #[test]
+    fn w53h_qam_room_readback_rejects_lease_replacement_during_sample() {
+        let (mut state, scope) = party_fixture();
+        let ticket = VoiceRoomTicket { session: scope.session, group: 20, room: 31, lease: 1 };
+        let replacement = VoiceRoomTicket { lease: 2, ..ticket };
+        let mut reads = [Some(ticket), Some(replacement)].into_iter();
+        assert!(room_readback_with(&state, scope.session, 20, 31,
+            || reads.next().flatten(), |_, _| Some(1)).is_none());
+        let lag = room_readback_with(&state, scope.session, 20, 31,
+            || Some(ticket), |_, _| None).unwrap();
+        assert_eq!(lag.ticket, ticket);
+        assert!(lag.roster.is_none());
+        state.chat_groups.get_mut(&20).unwrap().rooms[0].voice_roster_version = 0;
+        let zero = room_readback_with(&state, scope.session, 20, 31,
+            || Some(ticket), |_, _| panic!("zero version is not a receipt")).unwrap();
+        assert!(zero.roster.is_none());
+        state.voice_session_scope = None;
+        assert!(room_readback_with(&state, scope.session, 20, 31,
+            || Some(ticket), |_, _| panic!("old session is not a receipt")).is_none());
+    }
+
+    #[test]
+    fn w53h_qam_actual_paint_uses_actor_roster_but_keeps_local_safety() {
+        let (mut state, scope) = party_fixture();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = Client::from_sender(tx);
+        let group = state.chat_groups[&20].clone();
+        state.apply(&client.test_publish_voice_roster(scope.session, vec![group.clone()]).unwrap());
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = FrameTextures::default();
+        let mut focus = crate::bigpicture::focus::Focus::default();
+        let mut gestures = Gestures::default();
+        let theme = super::super::Theme::default();
+        let bounds = Rect::from_min_size(pos2(0., 0.), vec2(500., 880.));
+        let mut frame = |s: &State, scale| {
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(bounds), focused: true,
+                ..Default::default() }, |ui| {
+                focus.begin(ui, None, false);
+                let mut rows = DrawerRows { ui, focus: &mut focus, theme: &theme, clip: bounds,
+                    span: egui::Rangef::new(24., 470.), y: 20., s: scale, active: true,
+                    place: crate::bigpicture::focus::Place::Page, open_style: true };
+                assert!(paint_live(&mut rows, &mut gestures, Id::new("w53h-party-roster"),
+                    &View::Call(scope), s, &client, 1., true, true, true).is_none());
+            });
+            textures.finish(&mut out);
+            let mut labels = Vec::new();
+            fn collect(shape: &egui::Shape, labels: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(t) => labels.push(t.galley.job.text.clone()),
+                    egui::Shape::Vec(shapes) => for shape in shapes { collect(shape, labels); },
+                    _ => {}
+                }
+            }
+            for shape in &out.shapes { collect(&shape.shape, &mut labels); }
+            labels
+        };
+        let contains = |labels: &[String], needle: &str| labels.iter().any(|s|
+            s.to_uppercase().contains(&needle.to_uppercase()));
+        for scale in [1.0, 1.5] {
+            let labels = frame(&state, scale);
+            assert!(contains(&labels, "Studio"));
+            assert!(contains(&labels, t!("People in voice chat")));
+            assert!(contains(&labels, t!("Talking")));
+        }
+        let mut next = group;
+        next.rooms[0].members_in_voice = vec![4];
+        let event = client.test_publish_voice_roster(scope.session, vec![next]).unwrap();
+        for scale in [1.0, 1.5] {
+            let labels = frame(&state, scale);
+            assert!(!contains(&labels, "Studio"));
+            assert!(!contains(&labels, t!("People in voice chat")));
+            assert!(!contains(&labels, t!("Talking")));
+            assert!(contains(&labels, t!("Not confirmed")));
+            assert!(contains(&labels, t!("Microphone mute")));
+            assert!(contains(&labels, t!("Leave voice chat")));
+            assert!(contains(&labels, t!("Speakers or headphones")));
+        }
+        state.apply(&event);
+        assert!(contains(&frame(&state, 1.0), t!("People in voice chat")));
+        assert!(rx.try_recv().is_err());
+    }
+
+
+    /// Real detached actor receipt trace; no runner, login, transport, media
+    /// device or user state. The only two queued commands are explicit test Leave.
+    #[test]
+    fn w53m_parent_qam_shared_leave_lifecycle_with_lease_and_replacement() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = FrameTextures::default();
+        let mut focus = crate::bigpicture::focus::Focus::default();
+        let mut gestures = Gestures::default();
+        let theme = super::super::Theme::default();
+        let bounds = Rect::from_min_size(pos2(0., 0.), vec2(500., 880.));
+        let owner = Id::new("w53m-parent-roster-leave");
+        let mut prior = None::<(State, VoiceCallScope)>;
+        let mut visited = Vec::new();
+        let contains = |labels: &[String], text:&str| labels.iter().any(|line|
+            line.to_uppercase().contains(&text.to_uppercase()));
+        let mut now = 0.0_f64;
+        client::voice::replay_group_page_leave(|step, client, scope| {
+            visited.push(step);
+            let CallTarget::Room { group, room } = scope.target else { panic!("room fixture") };
+            if matches!(step, "submit" | "replacement") {
+                let (mut state, _) = party_fixture();
+                state.steam_id = scope.session.account;
+                state.voice_session_scope = Some(scope.session);
+                state.voice_call_scope = Some(scope);
+                state.voice.call.as_mut().unwrap().target = scope.target;
+                state.voice_settings.readback.session = Some(scope.session);
+                state.voice_settings.readback.output_device.verified_route = Some((scope, "synthetic-out".into()));
+                state.voice_settings.input_volume = 1.0;
+                state.voice_settings.readback.capture = Some((scope, 7));
+                state.voice_settings.readback.input_device.verified_route = Some((scope, "synthetic-in".into()));
+                state.chat_groups.clear();
+                // The existing Engine test trace publishes a live lease only.
+                // Never call the Custom-only roster publisher on this client.
+                // The companion paint test exercises real corroborated membership.
+                state.chat_groups.insert(group, model::ChatGroup {
+                    id: group, name: "Synthetic party".into(), rooms: vec![model::ChatRoomChannel {
+                        id: room, name: "Studio".into(), voice_allowed: true,
+                        members_in_voice: vec![3], ..Default::default()
+                    }], ..Default::default()
+                });
+                let proof = room_readback(client, &state, scope.session, group, room)
+                    .expect("synthetic live lease");
+                assert!(proof.roster.is_none(), "lease-only fixture is not a membership publication");
+                if step == "replacement" {
+                    let (_, old) = prior.as_ref().unwrap();
+                    assert_ne!(*old, scope);
+                    let mut out = ctx.run_ui(RawInput::default(), |ui| {
+                        assert!(Action::Leave(*old).dispatch(client, &state, ui, now).is_none());
+                        assert!(leave_feedback(ui, scope, now).is_none(), "old shared receipt must retire");
+                    });
+                    textures.finish(&mut out);
+                }
+                prior = Some((state, scope));
+            }
+            let (state, current) = prior.as_mut().unwrap();
+            assert_eq!(*current, scope);
+            let pending = matches!(step, "queued" | "processed" | "revoked");
+            let expected = match step {
+                "queued" => Some(t!("Waiting for confirmation")),
+                "processed" | "revoked" => Some(t!("Leave request processed locally. Remote departure not confirmed.")),
+                "rejected" | "retry" => Some(t!("Voice request rejected. Check the current session and retry.")),
+                _ => None,
+            };
+            let mut frame = |selected: Action, activate: bool, dispatch: bool| {
+                now += 0.1;
+                let mut picked = None;
+                let mut result = None;
+                let mut out = ctx.run_ui(RawInput {
+                    screen_rect: Some(bounds), focused: true, time: Some(now), ..Default::default()
+                }, |ui| {
+                    let feedback = leave_feedback(ui, scope, now);
+                    assert_eq!(feedback.map(|f| f.pending), expected.map(|_| pending), "{step}");
+                    assert_eq!(feedback.map(|f| f.label), expected, "{step}");
+                    focus.current = Some(selected.id());
+                    focus.begin(ui, None, activate);
+                    let mut rows = DrawerRows { ui, focus: &mut focus, theme: &theme, clip: bounds,
+                        span: egui::Rangef::new(24., 470.), y: 20., s: 1.5, active: true,
+                        place: crate::bigpicture::focus::Place::Page, open_style: true };
+                    picked = paint_live(&mut rows, &mut gestures, owner, &View::Call(scope),
+                        state, client, now, true, true, true);
+                    if pending {
+                        assert!(Action::Leave(scope).dispatch(client, state, ui, now).is_none());
+                        assert!(Action::OpenParty(scope).dispatch(client, state, ui, now).is_none());
+                    }
+                    if dispatch {
+                        assert_eq!(picked, Some(Action::Leave(scope)));
+                        result = picked.unwrap().dispatch(client, state, ui, now);
+                        let shared = ui.ctx().data(|d|
+                            d.get_temp::<(VoiceCallScope, Option<LeaveReceipt>, f64)>(shared_leave_attempt_id())).unwrap();
+                        assert_eq!(shared.0, scope);
+                        assert_eq!(shared.1.as_ref().unwrap().status_for(scope), Some(LeaveStatus::Queued));
+                    }
+                });
+                textures.finish(&mut out);
+                let mut labels = Vec::new();
+                fn collect(shape:&egui::Shape, labels:&mut Vec<String>) {
+                    match shape {
+                        egui::Shape::Text(t) => labels.push(t.galley.job.text.clone()),
+                        egui::Shape::Vec(shapes) => for shape in shapes { collect(shape, labels); },
+                        _ => {}
+                    }
+                }
+                for shape in &out.shapes { collect(&shape.shape, &mut labels); }
+                assert!(contains(&labels, t!("Microphone mute")));
+                assert!(contains(&labels, t!("Leave voice chat")));
+                if pending {
+                    assert!(!contains(&labels, "Studio"));
+                    assert!(!contains(&labels, t!("People in voice chat")));
+                    assert!(!contains(&labels, t!("Talking")));
+                    assert!(contains(&labels, expected.unwrap()));
+                } else {
+                    assert!(!contains(&labels, "Studio"), "lease-only cannot display a confirmed room");
+                    assert!(!contains(&labels, t!("People in voice chat")));
+                    assert!(contains(&labels, t!("Not confirmed")));
+                    assert!(contains(&labels, t!("Speakers or headphones")));
+                }
+                (picked, result)
+            };
+            let leave = Action::Leave(scope);
+            let mute = Action::Mute(scope);
+            assert!(frame(leave, false, false).0.is_none());
+            assert!(frame(leave, false, false).0.is_none());
+            if matches!(step, "submit" | "retry") {
+                assert!(matches!(frame(leave, true, true).1, Some(Effect::Requested)));
+            } else if pending {
+                assert!(frame(leave, true, false).0.is_none());
+                assert!(frame(mute, false, false).0.is_none());
+                assert_eq!(frame(mute, true, false).0, Some(mute), "fresh one-way Mute remains reachable");
+                // Deliberately do not dispatch Mute: fixture expects exactly two Leave submits.
+            }
+        });
+        assert_eq!(visited, ["submit", "queued", "rejected", "retry", "processed", "revoked", "replacement"]);
+    }
+
+    #[test]
+    fn w53m_parent_qam_people_pointer_cannot_cross_roster_or_return_visit() {
+        let (mut state, scope) = party_fixture();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = Client::from_sender(tx);
+        let group = state.chat_groups[&20].clone();
+        state.apply(&client.test_publish_voice_roster(scope.session, vec![group.clone()]).unwrap());
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = FrameTextures::default();
+        let mut focus = crate::bigpicture::focus::Focus::default();
+        let mut gestures = Gestures::default();
+        let theme = super::super::Theme::default();
+        let bounds = Rect::from_min_size(pos2(0., 0.), vec2(500., 880.));
+        let row_id = Action::OpenParty(scope).id();
+        let mut frame = |state:&State, visit:u64, retire:bool, events:Vec<egui::Event>| {
+            if retire { gestures.retire(); } // exact component retirement on resume_after_voice
+            let mut picked = None;
+            let mut route = None;
+            let mut rect = None;
+            let mut out = ctx.run_ui(RawInput { screen_rect:Some(bounds), focused:true, events,
+                ..Default::default() }, |ui| {
+                focus.begin(ui, None, false);
+                let mut rows = DrawerRows {ui, focus:&mut focus, theme:&theme, clip:bounds,
+                    span:egui::Rangef::new(24.,470.), y:20., s:1.5, active:true,
+                    place:crate::bigpicture::focus::Place::Page,open_style:true};
+                picked = paint_live(&mut rows, &mut gestures, Id::new(("w53m-return",visit)),
+                    &View::Call(scope), state, &client, 1., true, true, true);
+                rect = gestures.shown.iter().find(|r|r.id==row_id).map(|r|r.rect);
+                if let Some(action) = picked {
+                    route = match action.dispatch(&client,state,ui,1.) {
+                        Some(Effect::Review(route)) => Some(route),
+                        Some(Effect::Requested) => panic!("People must never send a voice command"),
+                        None => None,
+                    };
+                }
+            });
+            textures.finish(&mut out);
+            (picked,route,rect)
+        };
+        assert!(frame(&state,1,false,vec![]).0.is_none());
+        let point = frame(&state,1,false,vec![]).2.unwrap().center();
+        let edge = |pressed| egui::Event::PointerButton { pos:point,
+            button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE };
+        let down = ||vec![egui::Event::PointerMoved(point),edge(true)];
+        let up = ||vec![edge(false)];
+        assert!(frame(&state,1,false,down()).0.is_none());
+        let old_ticket=client.voice_room_ticket(scope.session,20,31).unwrap();
+        let mut changed=group;
+        changed.rooms[0].members_in_voice=vec![4];
+        let evt=client.test_publish_voice_roster(scope.session,vec![changed]).unwrap();
+        state.apply(&evt);
+        assert_eq!(client.voice_room_ticket(scope.session,20,31),Some(old_ticket));
+        assert_eq!(client.voice_room_member_count(old_ticket,&state.chat_groups[&20].rooms[0]),Some(1));
+        // Same coordinates, same lease, a new membership publication. Neither
+        // a stale press nor a carried release may become a fresh navigation.
+        let released=frame(&state,1,false,up());
+        assert_eq!(released.2.unwrap().center(),point);
+        assert!(released.0.is_none() && released.1.is_none());
+        assert!(frame(&state,1,false,vec![]).0.is_none());
+        assert!(frame(&state,1,false,down()).0.is_none());
+        let opened=frame(&state,1,false,up());
+        assert_eq!(opened.1,Some(VoiceRoute::Group(20)));
+        assert!(steam_ui::voice_route_available(&state,opened.1.unwrap()));
+        // A QAM visit returning from the full-page route retires the original
+        // registration. Keep the synthetic call unchanged across the review.
+        assert!(frame(&state,2,true,vec![]).0.is_none());
+        assert!(frame(&state,2,false,vec![]).0.is_none());
+        assert!(frame(&state,2,false,down()).0.is_none());
+        assert!(frame(&state,3,true,up()).0.is_none(),"cross-visit held contact cannot navigate");
+        assert!(frame(&state,3,false,vec![]).0.is_none());
+        assert!(frame(&state,3,false,down()).0.is_none());
+        assert_eq!(frame(&state,3,false,up()).1,Some(VoiceRoute::Group(20)));
+        assert!(rx.try_recv().is_err());
+    }
+
 }

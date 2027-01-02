@@ -287,4 +287,109 @@ mod tests {
         assert_eq!(rejoin.frozen_ids(), Some(vec![42]));
     }
 
+
+    #[test]
+    fn overlapping_single_and_bulk_keep_only_raw_proof_for_their_own_ids() {
+        use crate::NotificationReadRequest;
+
+        let scope = (7, 12);
+        let mut reads = ConfirmedNotificationReads::default();
+        let fetch = |unread, rows: &[(u64, bool)]| NotificationFetch {
+            data: fixture(unread, rows),
+            declared_unread: Some(unread),
+        };
+        let request = |request, refresh, frozen_all, ids| NotificationReadRequest {
+            owner: scope.0,
+            login_epoch: scope.1,
+            request,
+            refresh,
+            frozen_all,
+            ids,
+        };
+        let original = fetch(2, &[(42, false), (41, false)]);
+        let single = request(1, 1, false, vec![41]);
+        let pre_confirmation_bulk = request(2, 1, true, original.frozen_ids().unwrap());
+        assert!(single.overlaps(&pre_confirmation_bulk));
+        assert_eq!(pre_confirmation_bulk.ids, [41, 42]);
+
+        // Only the admitted single owns this receipt. A disjoint already-read
+        // row (44) is not durable proof of any request of ours.
+        let mut single_receipt = fetch(1, &[(44, true), (42, false), (41, true)]);
+        assert!(single.confirmed_by(&single_receipt.data));
+        assert!(!pre_confirmation_bulk.confirmed_by(&single_receipt.data));
+        reads.merge(scope, &mut single_receipt, single.ids.iter().copied());
+
+        let mut older_view = fetch(4, &[(43, false), (44, false), (41, false), (42, false)]);
+        reads.merge(scope, &mut older_view, std::iter::empty());
+        assert_eq!(older_view.data.unread, 3);
+        let bulk = request(3, 2, true, older_view.frozen_ids().unwrap());
+        assert!(!single.overlaps(&bulk));
+        assert_eq!(bulk.ids, [42, 43, 44]);
+
+        // Receipt order is independent of the frozen membership. 43 succeeds,
+        // 42 is explicitly still unread, 44 is omitted, and 45 arrives later.
+        let raw_reply = fetch(3, &[(45, false), (43, true), (41, false), (42, false), (46, true)]);
+        let raw = NotificationReadEvidence::from_data(&raw_reply.data);
+        assert_eq!(raw.read(44), None);
+        assert!(raw.any_unread(&bulk.ids));
+        assert!(!bulk.confirmed_by(&raw_reply.data));
+        let mut published = raw_reply.clone();
+        reads.merge(scope, &mut published, bulk.ids.iter().copied());
+        assert_eq!(published.frozen_ids(), Some(vec![42, 45]));
+        assert_eq!(NotificationReadEvidence::from_data(&published.data).read(41), Some(true));
+        assert!(!bulk.confirmed_by(&published.data));
+        assert_eq!(NotificationReadEvidence::from_data(&raw_reply.data).read(41), Some(false));
+
+        // A subsequent stale/partial page cannot relight either confirmed ID
+        // or establish a bulk cohort by guessing the unseen rows.
+        let mut partial = fetch(7, &[(43, false), (46, false), (45, false), (41, false)]);
+        reads.merge(scope, &mut partial, std::iter::empty());
+        assert_eq!(partial.data.unread, 7);
+        assert_eq!(partial.frozen_ids(), None);
+        let partial = NotificationReadEvidence::from_data(&partial.data);
+        assert!(partial.confirms(&[41, 43]));
+        assert_eq!(partial.read(46), Some(false));
+
+        // The omitted original ID returns without proof: it is not silently
+        // read, and the next explicit click can legitimately retry it.
+        let mut retry_view = fetch(6, &[
+            (46, false), (44, false), (43, false), (41, false), (45, false), (42, false),
+        ]);
+        reads.merge(scope, &mut retry_view, std::iter::empty());
+        assert_eq!(retry_view.data.unread, 4);
+        assert_eq!(retry_view.frozen_ids(), Some(vec![42, 44, 45, 46]));
+    }
+
+    #[test]
+    fn overlay_cannot_promote_a_contradictory_raw_count_to_bulk_authority() {
+        let scope = (7, 12);
+        let mut reads = ConfirmedNotificationReads::default();
+        let fetch = |unread, rows: &[(u64, bool)]| NotificationFetch {
+            data: fixture(unread, rows),
+            declared_unread: Some(unread),
+        };
+        let mut confirmed = fetch(0, &[(41, true)]);
+        reads.merge(scope, &mut confirmed, [41].into_iter());
+
+        let stale_flags = [(45, false), (41, false), (42, false)];
+        let mut contradictory = fetch(2, &stale_flags);
+        assert_eq!(contradictory.frozen_ids(), None);
+        reads.merge(scope, &mut contradictory, std::iter::empty());
+        assert_eq!(contradictory.data.unread, 2);
+        // The repaired visible set happens to match the raw aggregate, but
+        // the actor still must not publish an admission cohort for this page.
+        let repaired = NotificationReadEvidence::from_data(&contradictory.data);
+        assert_eq!(repaired.exact_unread_ids(), Some(vec![42, 45]));
+        assert!(repaired.confirms(&[41]));
+        assert!(repaired.any_unread(&[42, 45]));
+        assert_eq!(contradictory.declared_unread, None);
+        assert_eq!(contradictory.frozen_ids(), None);
+
+        // Identical rows in a newly *attested* page may grant the exact set.
+        let mut attested = fetch(3, &stale_flags);
+        reads.merge(scope, &mut attested, std::iter::empty());
+        assert_eq!(attested.data.unread, 2);
+        assert_eq!(attested.frozen_ids(), Some(vec![42, 45]));
+    }
+
 }

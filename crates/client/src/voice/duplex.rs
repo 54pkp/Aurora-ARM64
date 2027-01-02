@@ -25,6 +25,17 @@ enum Acceptance {
     Expired(tokio::time::Instant),
 }
 
+impl Acceptance {
+    fn output_current(self, sampled: Option<OutputOrigin>,
+        current: impl FnOnce() -> Option<OutputOrigin>) -> Option<Self> {
+        // Output transitions use their own native lock. The capture permit
+        // closes the input side, but does not pin the speaker activation.
+        // The same unique output observed before/after the pure capture
+        // acceptance proves that it survived that acceptance point.
+        (matches!(self, Self::Expired(_)) || current() == sampled).then_some(self)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Tracker {
     origin: Option<Origin>,
@@ -205,7 +216,11 @@ impl Runner {
         let acceptance = self.with_duplex_engine(machine, call, &proof, |engine| {
             let sample = tracker.sample(now, force, &proof, || output_origin(engine),
                 || engine.duplex_readback(&proof))?;
-            engine.with_current_input_capture(&proof, || match sample {
+            let sampled_output = match &sample {
+                Sample::Unchanged => tracker.origin.as_ref()?.output,
+                Sample::Observed(output, _) => *output,
+            };
+            let accepted = engine.with_current_input_capture(&proof, || match sample {
                 Sample::Unchanged => Acceptance::Unchanged,
                 Sample::Observed(output, read) => {
                     let accepted = tokio::time::Instant::now();
@@ -216,7 +231,12 @@ impl Runner {
                         None => Acceptance::Expired(accepted),
                     }
                 }
-            })
+            })?;
+            // Do not call Engine inside with_current_input_capture: the gate
+            // and key permit are already held. Check the exact output again
+            // after their release; a replacement in the handoff retires the
+            // tentative observation (including the cached fast path).
+            accepted.output_current(sampled_output, || output_origin(engine))
         }).flatten();
         self.duplex = tracker;
         let observed = match acceptance {
@@ -535,4 +555,40 @@ mod tests {
             Some((Some(2), 12, 14, 2)), now, wall);
         assert!(recovered.echo_applied && recovered.scope != lost.scope);
     }
+
+    #[test]
+    fn m53l_duplex_acceptance_fences_output_handoff_after_capture_gate() {
+        let call = fixture_call();
+        let first = fixture_origin(call);
+        let now = tokio::time::Instant::now();
+        let mono = std::time::Instant::now();
+        let wall = std::time::SystemTime::now();
+        let read = DuplexReadback { selected: DuplexConfig {
+            noise_suppression: true, echo_cancellation: true },
+            noise_applied: true, echo_applied: true };
+        let mut tracker = Tracker::default();
+        let displayed = tracker.observe_readback(call, first.clone(), read, now,
+            mono, wall, mono, wall).unwrap();
+        assert!(displayed.echo_applied);
+        let same_name_new_pipe = Some((None, 12, 13, 2));
+        // The engine read succeeded before the capture acceptance point.
+        // Both a fresh receipt and a cached early frame must lose authority
+        // if the speaker activation changed before that point.
+        assert!(Acceptance::Observed(displayed)
+            .output_current(first.output, || same_name_new_pipe).is_none());
+        assert!(Acceptance::Unchanged
+            .output_current(first.output, || same_name_new_pipe).is_none());
+        assert!(Acceptance::Unchanged
+            .output_current(first.output, || None).is_none());
+        assert!(Acceptance::Unchanged
+            .output_current(None, || same_name_new_pipe).is_none());
+        assert!(matches!(Acceptance::Unchanged
+            .output_current(first.output, || first.output), Some(Acceptance::Unchanged)));
+        assert!(matches!(Acceptance::Observed(displayed)
+            .output_current(first.output, || first.output), Some(Acceptance::Observed(r)) if r == displayed));
+        assert!(matches!(Acceptance::Expired(now)
+            .output_current(first.output, || panic!("expired evidence must not read output")),
+            Some(Acceptance::Expired(at)) if at == now));
+    }
+
 }

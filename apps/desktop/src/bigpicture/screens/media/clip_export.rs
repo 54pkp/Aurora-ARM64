@@ -2174,6 +2174,139 @@ mod tests {
     }
 
     #[test]
+    fn m53l_same_source_same_name_cancel_then_reselect_isolates_late_copy() {
+        // Only an empty synthetic handle exists in the test temp directory;
+        // all target publications below are in-memory fake-store results.
+        static LANE: AtomicBool = AtomicBool::new(false);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let root = std::env::temp_dir();
+        let target = root.join("m53l-synthetic-same-name.mp4");
+        let mut key = recording_key();
+        key.steam_root = root.join("m53l-synthetic-steam");
+        key.media_root = root.join("m53l-synthetic-recordings");
+        key.path = key.media_root.join("source.mp4");
+        let source = |visit| Source {
+            key: Key { scope: CopyScope { visit, ..key.scope }, ..key.clone() },
+            dir: Arc::new(tempfile::tempfile_in(&root).unwrap()),
+        };
+        let make_modal = |source, instance, stage, permit, selection| Modal {
+            source, origin: Id::new(("m53l-copy-origin", instance)), instance, stage, permit,
+            selection, fence: Default::default(), leaving: None, status_scroll: None,
+            terminal_presented: false, terminal_seen: None, terminal_candidate: None,
+        };
+        for earlier_saved in [false, true] {
+            let mut gallery = Gallery::default();
+            let mut store = BTreeMap::from([(key.path.clone(), vec![3_u8, 5, 7])]);
+
+            // A prior claimed operation completes and releases its slot
+            // before its terminal result reaches the original view.
+            let old_slot = Slot::try_acquire_in(&LANE).unwrap();
+            assert!(old_slot.claim_copy());
+            let old = Arc::new(Permit::new());
+            old.pulse();
+            let old_outcome = commit_once(true, true, || old.claim(), || {
+                if earlier_saved {
+                    store.insert(target.clone(), vec![3, 5, 7]);
+                    Ok(())
+                } else { Err(Outcome::CopyFailed) }
+            }).err().unwrap_or(Outcome::Saved);
+            let (late_tx, late_rx) = oneshot::channel();
+            install_modal(&mut gallery, make_modal(source(9), 11, Stage::Copying {
+                outcome: late_rx, allow_link: None,
+            }, Arc::clone(&old), None));
+            assert!(retire_modal(&mut gallery));
+            assert_eq!(gallery.clip_receipt.as_mut().unwrap().status(
+                &key, 1, Instant::now(), || true), Some((11, None)));
+            drop(old_slot);
+            let prior = store.clone();
+
+            let select = |visit, job| {
+                let slot = Slot::try_acquire_in(&LANE).expect("fresh chooser lane");
+                let window = PickWindow::new(Instant::now());
+                let (selection, mut rx) = Selection::start(&rt, slot, window,
+                    std::future::ready(Some(target.clone())), egui::Context::default());
+                let stage = rt.block_on(async {
+                    for _ in 0..1024 {
+                        if let Some(stage) = poll_pick(&mut rx, Some(window), Instant::now()) {
+                            return stage;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                    panic!("synthetic ready chooser did not deliver");
+                });
+                assert!(matches!(&stage, Stage::Selected(path, _) if path == &target));
+                make_modal(source(visit), job, stage, Arc::new(Permit::new()), Some(selection))
+            };
+
+            // Same source/stamp, same destination name, fresh visit. The
+            // earlier receiver cannot be read by the new chooser even if it
+            // now delivers a real terminal result.
+            install_modal(&mut gallery, select(10, 12));
+            assert!(gallery.clip_receipt.is_none());
+            assert!(late_tx.send(old_outcome).is_err());
+            let cancelled = gallery.clip_export.as_mut().unwrap();
+            let cancel = modal_action(true, true, None);
+            assert_eq!(cancelled.stage.copy_candidate(&cancel, true, true), None);
+            let cancel_permit = Arc::clone(&cancelled.permit);
+            cancelled.request_back();
+            assert_eq!(cancelled.leaving, Some(Exit::Cancelled));
+            assert!(matches!(cancelled.stage, Stage::Finished(Outcome::Cancelled)));
+            assert!(cancelled.selection.is_none() && !LANE.load(Ordering::Acquire));
+            cancel_permit.pulse(); // tardy heartbeat cannot renew a cancelled permit
+            assert_eq!(commit_once(true, true, || cancel_permit.claim(),
+                || panic!("cancelled selection reached publication")), Err::<(), _>(Outcome::Cancelled));
+            assert!(retire_modal(&mut gallery));
+            assert!(gallery.clip_receipt.is_none());
+            assert_eq!(store, prior, "cancelling cannot alter any existing media");
+
+            // Third selection of the same destination. A fresh permit owns
+            // progress and commit; neither the earlier bytes nor receipt can
+            // follow it. The fake sink preserves a pre-existing target and
+            // reports that failure instead of replacing it.
+            install_modal(&mut gallery, select(11, 13));
+            let current = gallery.clip_export.as_mut().unwrap();
+            let stay = modal_action(false, false, None);
+            let (path, at) = current.stage.copy_candidate(&stay, true, current.permit.open()).unwrap();
+            assert_eq!(path, target.as_path());
+            let (_, slot) = current.selection.as_ref().unwrap().promote(at, Instant::now()).unwrap();
+            drop(current.selection.take());
+            let fresh = Arc::clone(&current.permit);
+            old.bytes.store(99, Ordering::Release);
+            cancel_permit.bytes.store(88, Ordering::Release);
+            assert_eq!(fresh.bytes.load(Ordering::Acquire), 0);
+            fresh.pulse();
+            let result = commit_once(true, true, || fresh.claim(), || {
+                let std::collections::btree_map::Entry::Vacant(entry) = store.entry(target.clone()) else {
+                    return Err(Outcome::TargetExists);
+                };
+                entry.insert(vec![3, 5, 7]);
+                Ok(())
+            }).err().unwrap_or(Outcome::Saved);
+            let expected = if earlier_saved { Outcome::TargetExists } else { Outcome::Saved };
+            assert_eq!(result, expected);
+            let (tx, rx) = oneshot::channel();
+            current.stage = Stage::Copying { outcome: rx, allow_link: None };
+            let returned_key = current.source.key.clone();
+            drop(slot);
+            assert!(retire_modal(&mut gallery));
+            let receipt = gallery.clip_receipt.as_mut().unwrap();
+            assert_eq!(receipt.status(&returned_key, 2, Instant::now(), || true), Some((13, None)));
+            receipt.notice(11, 1); // obsolete receipt cannot acknowledge a new copy
+            tx.send(result).unwrap();
+            assert_eq!(receipt.status(&returned_key, 2, Instant::now(), || true), Some((13, Some(expected))));
+            assert_eq!(modal_action(false, true, Some(expected)),
+                if earlier_saved { ModalAction::FreshPicker } else { ModalAction::Stay });
+            receipt.notice(12, 1);
+            assert!(receipt.carry(Instant::now()));
+            receipt.notice(13, 2);
+            assert!(!receipt.carry(Instant::now()));
+            assert_eq!(store.get(&key.path), Some(&vec![3, 5, 7]));
+            assert_eq!(store.get(&target), Some(&vec![3, 5, 7]));
+            assert!(!LANE.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
     fn w53_m43a_fresh_clip_copy_does_not_inherit_prior_readback() {
         let key = recording_key();
         let old_job = 11;

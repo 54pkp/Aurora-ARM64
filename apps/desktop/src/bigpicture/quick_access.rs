@@ -10780,7 +10780,7 @@ fn show_with_geometry(
             .with((frame.0, f.app.state.launch_epoch, playing, f.app.state.playing_revision,
                 ppp.to_bits(), s.to_bits()));
         let action = drawer.voice_view.as_ref().and_then(|view|
-            voice::paint(&mut rows, &mut drawer.voice_controls, owner, view, &f.app.state, |session, group, room| crate::bigpicture::screens::live_voice_room(&f.app.client, session, group, room), now,
+            voice::paint_live(&mut rows, &mut drawer.voice_controls, owner, view, &f.app.state, &f.app.client, now,
                 presented, can_act, !matches!(bp.page(), Page::Voice(..))));
         if let Some(action) = action
             && let Some(effect) = action.dispatch(&f.app.client, &f.app.state, rows.ui, now)

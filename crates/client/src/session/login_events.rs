@@ -332,6 +332,7 @@ fn account_event(event: &Event) -> bool {
             | Cart(_)
             | CartStatus(_)
             | SteamCollections(_)
+            | SteamCollectionRules { .. }
             | SteamCollectionsSaved { .. }
             | StoreRecsStarted(_)
             | StoreRecommendations { .. }

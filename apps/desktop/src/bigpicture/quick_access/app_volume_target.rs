@@ -2016,6 +2016,21 @@ impl TrackFocusHold {
         }
         Some(hold.id)
     }
+    fn prepare_mixer_focus(
+        &mut self, current: Option<Id>, latest: Option<Publication<'_>>, now: Instant,
+    ) -> bool {
+        let selected = self.0.as_ref().is_some_and(|old| current == Some(old.id));
+        // valid_missing also handles a known replacement, same-numeric-ID
+        // conflict and expiry. A user move to another row clears the old
+        // anchor without fencing the new row's independent gesture.
+        if selected {
+            self.valid_missing(current, latest, now).is_none()
+        } else {
+            self.prepare(current, now);
+            false
+        }
+    }
+
     fn show_missing(&mut self,rows:&mut DrawerRows<'_>,latest:Option<Publication<'_>>,
         now:Instant,reason:&str)->bool{
         if !rows.active || !rows.ui.is_enabled() || rows.ui.ctx().will_discard(){self.0=None;return false;}
@@ -3891,8 +3906,13 @@ impl Mixer {
                 self.fresh_direction_tracks.insert(old.target.index);
             }
         }
-        // The current real row is remembered below, not the old paint.
-        self.focus_hold.prepare(rows.focus.current, now);
+        // Retire a selected missing/conflicting anchor before registering any
+        // surviving rows. Focus::end can passively fall back to an unrelated
+        // track; its next held direction is not a new gesture on that track.
+        // Explicit navigation away from an old anchor is not passive fallback.
+        if self.focus_hold.prepare_mixer_focus(rows.focus.current, publication, now) {
+            self.fresh_direction_all = true;
+        }
         let Some(latest) = publication else {
             // Temporary sample loss drops every existing writable Gate/lease.
             // HostControls::sync_audio_scope/reset already clears the hold on
@@ -3906,11 +3926,6 @@ impl Mixer {
             }
             return None;
         };
-        if self.focus_hold.retire_replaced(latest) {
-            // The old focused control is gone; normal focus fallback may
-            // find a new row, but the old held direction cannot write it.
-            self.fresh_direction_all = true;
-        }
         self.track_births.observe(latest);
         let tracks = active_tracks(latest);
         if tracks.is_empty() {
@@ -8511,6 +8526,132 @@ use crate::test_textures::FrameTextures;
                     }
                 }
             });
+        }
+    }
+
+    #[test]
+    fn m53l_mixer_passive_fallback_never_inherits_held_game_direction() {
+        // Same label, independently proved native tracks. Give the browser
+        // only a gain row so the actual focus reconciliation picks its gain,
+        // not its adjacent mute. No host audio service is ever consulted.
+        let mut browser = stream("41", "Twin", None, 21);
+        let mut game = stream("42", "Twin", Some(42), 38);
+        let mut game_peer = stream("43", "Twin", Some(42), 62);
+        for (row, pid, serial, birth) in [
+            (&mut browser, 20, 74, 733), (&mut game, 19, 75, 732),
+            (&mut game_peer, 19, 76, 732),
+        ] {
+            row.secure_pid = Some(pid);
+            let r = row.pulse_receipt.as_mut().unwrap();
+            r.process_pid = Some(pid);
+            r.secure_pid = Some(pid);
+            r.serial = serial;
+            r.track_owner = Some(PulseTrackOwner {
+                daemon_cookie: 11, process_start: birth, sink_serial: 17,
+            });
+            r.observed_mute = None;
+        }
+        let initial = [browser.clone(), game.clone(), game_peer.clone()];
+        let reordered = [game_peer.clone(), browser.clone(), game.clone()];
+        let only_browser = [browser.clone()];
+        // Recycled selected numeric track, now from another game/process.
+        let mut foreign = game.clone();
+        foreign.app_id = Some(99);
+        foreign.secure_pid = Some(20);
+        let r = foreign.pulse_receipt.as_mut().unwrap();
+        r.game = Some(99);
+        r.process_pid = Some(20);
+        r.secure_pid = Some(20);
+        r.serial = 99;
+        r.track_owner.as_mut().unwrap().process_start = 733;
+        let mut unreadable = foreign.clone();
+        unreadable.pulse_receipt.as_mut().unwrap().observed_gain = false;
+        let conflict = [browser.clone(), foreign];
+        let readonly_conflict = [browser.clone(), unreadable];
+        fn publication(streams: &[AppAudioStream]) -> Publication<'_> {
+            Publication { owner: Some(w15_owner()), backend: StreamBackend::ObservedPulseSinkInput, streams }
+        }
+        let start = publication(&initial);
+        let a = select_stream(None, start, &game).unwrap().row_id();
+        let b = select_stream(None, start, &browser).unwrap().row_id();
+        for boundary in [0, 1, 2] {
+            let ctx = w53_steam_ctx();
+            let mut textures = FrameTextures::default();
+            let theme = Theme::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 1200.0));
+            let mut focus = Focus::default();
+            focus.current = Some(a);
+            let mut mixer = Mixer::default();
+            let mut draw = |m: &mut Mixer, focus: &mut Focus, latest: Publication<'_>,
+                            delta: i32, fresh: bool| {
+                let mut intent = None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    if fresh { stamp_gain_direction(ui.ctx(), delta.signum()); }
+                    let prev = focus.current;
+                    focus.begin_drawer(ui, None, false, |_| false, false);
+                    let mut rows = DrawerRows {
+                        ui, theme: &theme, focus, clip: screen,
+                        span: Rangef::new(160.0, 820.0), y: 30.0, s: 1.0,
+                        active: true, place: Place::Page, open_style: true,
+                    };
+                    intent = m.draw(&mut rows, Step { item: prev, delta }, Some(latest), true, false);
+                    rows.focus.end(&[b], b);
+                });
+                textures.finish(&mut out);
+                intent
+            };
+            assert!(draw(&mut mixer, &mut focus, start, 0, false).is_none());
+            let old = draw(&mut mixer, &mut focus, start, 1, true).unwrap();
+            assert_eq!(old.authorize(start), Some(("42", TrackChange::Volume(43))));
+            let repeat = draw(&mut mixer, &mut focus, publication(&reordered), -1, false).unwrap();
+            assert_eq!(repeat.authorize(publication(&reordered)), Some(("42", TrackChange::Volume(33))));
+            assert!(mixer.owns_receipt(&old));
+            mixer.retire_track_route(42);
+            mixer.retire_track_route(43);
+            assert!(!old.active() && !repeat.active());
+            let missing = publication(&only_browser);
+            assert!(draw(&mut mixer, &mut focus, missing, 1, false).is_none());
+            assert_eq!(focus.current, Some(a));
+            // Deterministic expiry uses the fixture's existing deadline;
+            // no sleeping, shortened production timeout, or user operation.
+            let visible = match boundary {
+                1 => publication(&conflict),
+                2 => publication(&readonly_conflict),
+                _ => missing,
+            };
+            if boundary != 0 {
+                assert!(draw(&mut mixer, &mut focus, visible, 1, false).is_none());
+            } else {
+                mixer.focus_hold.0.as_mut().unwrap().deadline = Instant::now();
+                assert!(draw(&mut mixer, &mut focus, missing, 1, false).is_none());
+            }
+            let fallback = focus.current.expect("actual Focus::end reconciliation");
+            assert_ne!(fallback, a);
+            if boundary == 2 { assert_eq!(fallback, b); }
+            assert!(draw(&mut mixer, &mut focus, visible, 1, false).is_none(),
+                "held game direction must not write a passively chosen different track");
+            assert!(draw(&mut mixer, &mut focus, visible, 0, false).is_none());
+            assert!(draw(&mut mixer, &mut focus, visible, -1, false).is_none());
+            let fresh = draw(&mut mixer, &mut focus, visible, 1, true).unwrap();
+            let expected = if fallback == b { "41" } else { "42" };
+            assert_eq!(fresh.authorize(visible).unwrap().0, expected);
+            // Close and reopen; late old intent must not follow the new visit.
+            mixer.reset();
+            assert!(!old.active() && !fresh.active());
+            assert!(old.authorize(start).is_none());
+            assert!(!execute_pulse(&old, 100, || true, |_, _|
+                panic!("late retired game intent reached synthetic command sink")));
+            assert!(!execute_pulse(&fresh, 100, || true, |_, _|
+                panic!("closed mixer intent reached synthetic command sink")));
+            assert!(draw(&mut mixer, &mut focus, publication(&[]), 1, false).is_none());
+            assert!(mixer.probe_targets().is_empty());
+            focus.current = Some(a);
+            assert!(draw(&mut mixer, &mut focus, start, 0, false).is_none());
+            assert!(draw(&mut mixer, &mut focus, start, 1, false).is_none());
+            let returned = draw(&mut mixer, &mut focus, start, 1, true).unwrap();
+            assert_eq!(returned.authorize(start), Some(("42", TrackChange::Volume(43))));
         }
     }
 

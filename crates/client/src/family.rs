@@ -3416,4 +3416,62 @@ mod tests {
             assert_eq!(actor.worker_block_reason(me, epoch, app), Some(precise));
         }
     }
+    #[test]
+    fn m53a_owned_two_copy_release_retires_old_check_receipt_after_member_update() {
+        let (me, group, epoch, app) = (7, 42, 53, 960);
+        let family = make_family(group, &[me, 8, 9, 10], vec![
+            SharedApp { app_id: app, owners: vec![me, 8], ..Default::default() },
+        ], vec![(app, 8)]);
+        let mut ui = logged_in_state(me, family.clone());
+        ui.launch_epoch = epoch;
+        let actor = FamilyLaunchSnapshot::connected(me, epoch);
+        actor.observe(&Event::Family { steam_id: me, result: Ok(family.clone()) });
+        let row = |playing_members| Event::FamilyRunningApps {
+            steam_id: me, family_id: group,
+            apps: vec![FamilyRunningApp { app_id: app, playing_members }],
+        };
+        let mut publish = |event: &Event| { ui.apply(event); actor.observe(event); };
+        publish(&row(vec![FamilyPlayingMember { member: 9, owner: 0 }]));
+        let old = FamilyRecheckOffer::current_availability(&ui, app).unwrap();
+        let (request, lease, mut receipt) = FamilyRecheckRequest::new(old.clone());
+        let reply = request.take_reply().unwrap();
+        assert!(actor.authorizes_recheck(&request));
+        assert_eq!(inspect(&ui, app).availability, Availability::Unknown);
+        assert_eq!(actor.block_reason(me, epoch, app), Some("Game is unavailable"));
+        let personal = FamilyPlayingMember { member: 9, owner: me };
+        let spare = FamilyPlayingMember { member: 10, owner: 8 };
+        for event in [row(vec![personal, spare]), row(vec![spare])] {
+            ui.apply(&event);
+            actor.observe(&event);
+        }
+        let freed = copy_occupancy(&ui, app).unwrap();
+        assert_eq!(freed.copy_use(me), CopyUse::NotInUseByOther);
+        assert_eq!(freed.reported_holder(8), Some(10));
+        assert_eq!(inspect(&ui, app).availability,
+            Availability::Available { free_copies: 1, total_copies: 2 });
+        assert_eq!(actor.block_reason(me, epoch, app), None);
+        assert!(!old.matches(&ui));
+        assert!(!actor.authorizes_recheck(&request));
+        // A later membership-request receipt is independent of copy
+        // occupancy; it must not reactivate the superseded status prompt.
+        let update = Event::FamilyAction(Ok(model::FamilyActionDone::Invited { needs_2fa: true }));
+        ui.apply(&update);
+        actor.observe(&update);
+        assert_eq!(copy_occupancy(&ui, app), Some(freed));
+        assert!(FamilyRecheckOffer::current_availability(&ui, app).is_none());
+        assert!(reply.send(FamilyRecheckResult::Failed).is_ok());
+        assert_eq!(receipt.try_recv(), Ok(FamilyRecheckResult::Failed));
+        assert!(!old.matches(&ui));
+        assert_eq!(actor.block_reason(me, epoch, app), None);
+        drop(lease);
+        assert!(!request.live());
+        // The spare copy being busy cannot replace the required personal
+        // copy; a genuinely new reported personal holder still blocks.
+        let now_busy = row(vec![personal]);
+        ui.apply(&now_busy);
+        actor.observe(&now_busy);
+        assert_eq!(actor.block_reason(me, epoch, app), Some("Your copy is in use"));
+        assert!(matches!(inspect(&ui, app).conflict(),
+            Some(LenderConflict::PreferredLenderBusy { lender: 7, active_player: 9, .. })));
+    }
 }

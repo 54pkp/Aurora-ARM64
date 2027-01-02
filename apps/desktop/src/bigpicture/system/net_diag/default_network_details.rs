@@ -1060,4 +1060,127 @@ mod tests {
         assert_eq!(missing.ipv4, None);
     }
 
+    #[test]
+    fn m53l_roam_portal_retires_whole_receipt_across_wired_gap_and_dualstack_return() {
+        use super::super::{WifiBroadcast, WifiIpv6Readback, WifiRouteWitness};
+        use std::time::{Duration, Instant};
+
+        let on = Instant::now();
+        let reopened = on + Duration::from_millis(10);
+        let ssid = || Some(WifiBroadcast { ssid: "Same synthetic SSID".into(), signal: Some(71) });
+        let old = WifiRouteWitness {
+            ap: Some("/synthetic/ap/1".into()), ip4: Some("/synthetic/ip4/1".into()),
+            ip6: Some("/synthetic/ip6/1".into()), default4: true, default6: true,
+            connectivity: [Some(2), Some(2)],
+        };
+        let mut next = WifiRouteWitness {
+            ap: Some("/synthetic/ap/2".into()), ip4: None,
+            ip6: None, default4: false, default6: false, connectivity: [None, None],
+        };
+        let prior_ip6 = WifiIpv6Readback {
+            address: Some(("2001:db8:1::10".parse().unwrap(), 64)),
+            gateway: Some("fe80::11".parse().unwrap()),
+        };
+        let mut prior_detail = worker();
+        prior_detail.dns = vec!["192.0.2.53".into(), "fe80::51".into()];
+        let mut prior = old.finish(prior_detail, prior_ip6, HttpProxyState::Automatic, ssid());
+        prior.reachability = old.stable_reachability(&old, &prior.network.detail, &prior.ipv6);
+        let prior = (prior, on);
+        let mut first = project_bound(Wifi::Connected, false, Some(&prior.0)).0;
+        first.settle_default_interfaces([(Some("wlan-test"), false); 2]);
+        assert_eq!(first.reachability, WifiReachability::Portal);
+        assert_eq!(wifi_reachability_label(first.reachability), i18n::t!("Captive portal"));
+        assert_eq!(first.scoped_wifi_proxy_mode(), HttpProxyState::Automatic);
+        assert!(first.detail_value().contains("2001:db8:1::10/64"));
+        assert!(first.detail_value().contains("fe80::11%wlan-test"));
+        assert!(first.detail_value().contains("fe80::51%wlan-test"));
+
+        // A default switch alone does not disconnect an associated Wi-Fi.
+        // Its separate local details remain honest, its old default gateways do not.
+        let mut nondefault = project_bound(Wifi::Connected, false, Some(&prior.0)).0;
+        nondefault.settle_default_interfaces([(Some("eth-fixture"), false), (Some("vpn-fixture"), false)]);
+        assert_eq!((nondefault.gateway, nondefault.gateway6.as_deref()), (None, None));
+        assert_eq!(nondefault.reachability, WifiReachability::Portal);
+        assert_eq!(nondefault.scoped_wifi_proxy_mode(), HttpProxyState::Automatic);
+
+        // A same-device, same-SSID reconnect gets a new visit and new AP/config.
+        // A receipt started before or exactly at the floor is never current.
+        assert!(!old.same_routes(&next));
+        let at_floor = (prior.0.clone(), reopened);
+        for (link, pending, receipt) in [
+            (Wifi::Disconnected, false, Some(&prior.0)),
+            (Wifi::Connected, true, Some(&prior.0)),
+            (Wifi::Connected, false, ScopedWifiReadback::for_visit(Some(&prior), reopened)),
+            (Wifi::Connected, false, ScopedWifiReadback::for_visit(Some(&at_floor), reopened)),
+        ] {
+            let (mut row, admitted) = project_bound(link, pending, receipt);
+            row.settle_default_interfaces([(Some("eth-fixture"), false), (None, true)]);
+            assert!(admitted.is_none());
+            assert_eq!((row.ssid, row.ipv4, row.ipv6.as_deref(), row.gateway, row.gateway6.as_deref()),
+                (None, None, None, None, None));
+            assert_eq!(row.reachability, WifiReachability::Unknown);
+            assert_eq!(row.scoped_wifi_proxy_mode(), HttpProxyState::Unknown);
+            assert!(row.dns.is_empty());
+            for stale in ["192.0.2.", "2001:db8:1::", "fe80::51", "fe80::11", "Same synthetic SSID"] {
+                assert!(!row.detail_value().contains(stale), "{stale}");
+            }
+        }
+
+        // A new group may prove the AP before either lease is ready.
+        // Real producer finish must strip stale family payload, while retaining
+        // the verified new SSID. Missing resolver evidence is Unknown, not empty.
+        let mut premature = next.finish(prior.0.network.detail.clone(), prior.0.ipv6.clone(),
+            HttpProxyState::Unknown, ssid());
+        premature.reachability = next.stable_reachability(&next, &premature.network.detail, &premature.ipv6);
+        let (mut local, admitted) = project_bound(Wifi::Connected, false, Some(&premature));
+        local.settle_default_interfaces([(None, true); 2]);
+        assert!(admitted.is_some());
+        assert_eq!(local.ssid, Some("Same synthetic SSID"));
+        assert_eq!((local.ipv4, local.ipv6.as_deref(), local.gateway, local.gateway6.as_deref()),
+            (None, None, None, None));
+        assert!(local.dns.is_empty() && !local.no_dns_reported);
+        assert_eq!(local.reachability, WifiReachability::Unknown);
+        assert_eq!(local.scoped_wifi_proxy_mode(), HttpProxyState::Unknown);
+        assert!(!local.detail_value().contains("2001:db8:1::"));
+
+        next.ip4 = Some("/synthetic/ip4/2".into());
+        next.ip6 = Some("/synthetic/ip6/2".into());
+        next.default4 = true;
+        next.default6 = true;
+        next.connectivity = [Some(4), Some(4)];
+        let mut fresh_detail = worker();
+        fresh_detail.ip4_address = "198.51.100.20/24".into();
+        fresh_detail.gateway = "198.51.100.1".into();
+        fresh_detail.dns = vec!["198.51.100.53".into(), "fe80::52".into()];
+        let mut fresh = next.finish(fresh_detail, WifiIpv6Readback {
+            address: Some(("2001:db8:2::20".parse().unwrap(), 64)),
+            gateway: Some("fe80::22".parse().unwrap()),
+        }, HttpProxyState::NotConfigured, ssid());
+        fresh.reachability = next.stable_reachability(&next, &fresh.network.detail, &fresh.ipv6);
+        let fresh = (fresh, reopened + Duration::from_millis(1));
+        let current = ScopedWifiReadback::for_visit(Some(&fresh), reopened);
+        for (defaults, v4, v6) in [
+            ([(Some("eth-fixture"), false), (None, true)], None, None),
+            ([(None, true), (Some("wlan-test"), false)], None, Some("fe80::22%wlan-test")),
+            ([(Some("wlan-test"), false), (Some("wlan-test"), false)], Some("198.51.100.1"), Some("fe80::22%wlan-test")),
+        ] {
+            let (mut shown, admitted) = project_bound(Wifi::Connected, false, current);
+            shown.settle_default_interfaces(defaults);
+            assert!(admitted.is_some());
+            assert_eq!((shown.gateway, shown.gateway6.as_deref()), (v4, v6));
+            assert_eq!(shown.ssid, Some("Same synthetic SSID"));
+            assert_eq!(shown.reachability, WifiReachability::Full);
+            assert_eq!(shown.scoped_wifi_proxy_mode(), HttpProxyState::NotConfigured);
+            assert_eq!(shown.ipv4, Some("198.51.100.20/24"));
+            assert_eq!(shown.ipv6.as_deref(), Some("2001:db8:2::20/64"));
+            assert_eq!(shown.dns, ["198.51.100.53", "fe80::52"]);
+            let detail = shown.detail_value();
+            assert!(detail.contains("fe80::52%wlan-test"));
+            for stale in ["192.0.2.", "2001:db8:1::", "fe80::51", "fe80::11", "eth-fixture", "vpn-fixture"] {
+                assert!(!detail.contains(stale), "{stale}");
+            }
+            assert_ne!(wifi_reachability_label(shown.reachability), i18n::t!("Captive portal"));
+        }
+    }
+
 }

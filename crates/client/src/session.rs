@@ -3273,6 +3273,7 @@ pub(super) struct Queued {
     group_text: Option<crate::chat_groups::TextTicket>,
     social_order: Option<u64>,
     community_order: Option<u64>,
+    collection_issued: u64,
     voice_order: Option<u64>,
     pub(super) voice_leave: Option<crate::voice::LeaveDelivery>,
     pub(super) voice_join: Option<crate::voice::RoomJoinDelivery>,
@@ -3986,7 +3987,7 @@ impl Queued {
             _ => 0,
         };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let issued = if download_action(&command) || workshop_change(&command) || family_request(&command) || matches!(&command, Command::LoadSteamCollections | Command::SaveSteamCollections { .. }) {
+        let issued = if download_action(&command) || workshop_change(&command) || family_request(&command) {
             crate::download::held::ticket()
         } else if matches!(command,
             Command::LaunchSelected { .. } | Command::Launch { .. } | Command::LaunchWithoutCloud { .. } | Command::CloudSync { then_launch: Some(_), .. }
@@ -4003,6 +4004,9 @@ impl Queued {
             social_order: crate::chat_delivery::stamp(&command),
             community_order: (community_target(&command).is_some()
                 || matches!(&command, Command::OpenChatGroup { .. } | Command::LoadHistory { .. } | Command::ReadOlderDirectHistory(_))).then(community_order),
+            collection_issued: if matches!(&command, Command::LoadSteamCollections | Command::SaveSteamCollections { .. }) {
+                crate::collections::queue_stamp()
+            } else { 0 },
             voice_leave: None,
             voice_join: None,
             voice_order: matches!(&command, Command::Voice(_) | Command::VoiceScoped(..) | Command::VoiceSessionScoped(..)
@@ -9404,8 +9408,7 @@ struct Online {
     // Replace the cell at request time. A stale async reply can fill only its old cell.
     sale_assets: HashMap<(AppId, u64), SaleAssetSnapshot>,
     sale_rules: HashMap<(AppId, String), crate::market::MarketQuoteOwner>,
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    collection_epoch: Option<(u64, login_events::LoginEvents)>,
+    collection_epoch: Option<CollectionLogin>,
     // A reconnect can retain the login and app while replacing the connection.
     workshop_events: std::sync::Arc<login_events::LoginEvents>,
     workshop_attempts: crate::workshop::ItemAttempts,
@@ -12206,6 +12209,243 @@ fn w52_properties_quota_readout_keeps_an_accepted_refresh_but_not_a_revocation()
     assert_eq!(both.available(), Some(0));
 }
 
+struct CollectionLogin {
+    since: u64,
+    events: login_events::LoginEvents,
+    order: std::sync::Arc<std::sync::Mutex<crate::collections::ReceiptOrder>>,
+}
+
+impl CollectionLogin {
+    fn new(sink: &Sink) -> Self {
+        Self {
+            since: crate::collections::queue_stamp(),
+            events: login_events::LoginEvents::new(sink),
+            order: Default::default(),
+        }
+    }
+}
+
+impl Drop for CollectionLogin {
+    fn drop(&mut self) {
+        self.order.lock().unwrap_or_else(|e| e.into_inner()).retire();
+    }
+}
+
+fn finish_collection_snapshot(
+    order: &std::sync::Mutex<crate::collections::ReceiptOrder>, publish: &Sink, id: u64,
+    owner: SteamId, epoch: u64,
+    response: Result<proto::webui::CCloudConfigStoreDownloadResponse, String>,
+) {
+    let snapshot = response.as_ref().map_err(|e| e.clone()).and_then(crate::collections::snapshot_namespace);
+    let version = snapshot.as_ref().ok().map(|row| row.and_then(|d| d.version));
+    // This lock covers both enqueues, so a concurrent newer
+    // admission cannot split rules from the static list.
+    let Ok(mut order) = order.lock() else { return };
+    if !order.finish_read(id, version) { return; }
+    let rules = snapshot.as_ref().map_err(|e| e.clone()).and_then(|row| {
+        let d = row.ok_or_else(|| "Missing collection namespace".to_owned())?;
+        Ok(crate::social::collection_rules(d.version, d.entries.iter()
+            .map(|e| (e.key(), e.is_deleted(), e.value(), e.version))))
+    });
+    publish(Event::SteamCollectionRules { owner, epoch, result: rules });
+    publish(Event::SteamCollections(snapshot.map(|row| crate::social::collections(row.into_iter()
+        .flat_map(|d| d.entries.iter()).map(|e| (e.key(), e.is_deleted(), e.value()))))));
+}
+
+#[cfg(test)]
+mod collection_receipt_order_tests {
+    use super::*;
+    use crate::collections::{Collections, Entry, merge};
+    use proto::webui::{CCloudConfigStoreDownloadResponse as Download,
+        CCloudConfigStoreEntry as Row, CCloudConfigStoreNamespaceData as Namespace};
+    use std::sync::{Arc, Mutex};
+
+    fn row(id: &str, name: &str, games: &[u32], filter: bool) -> Row {
+        let mut value = serde_json::json!({"id":id,"name":name,"added":games});
+        if filter { value["filterSpec"] = serde_json::json!({"fixture":true}); }
+        Row { key: Some(format!("user-collections.{id}")), value: Some(value.to_string()), ..Default::default() }
+    }
+
+    fn snapshot(version: Option<u64>, rows: Vec<Row>) -> Download {
+        Download { data: vec![Namespace { enamespace: Some(1), version, entries: rows, ..Default::default() }] }
+    }
+
+    fn fixture() -> (CollectionLogin, Arc<Mutex<Vec<Event>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let dest = seen.clone();
+        let sink: Sink = Arc::new(move |e| dest.lock().unwrap().push(e));
+        (CollectionLogin::new(&sink), seen)
+    }
+
+    fn load(login: &CollectionLogin) -> u64 {
+        login.order.lock().unwrap().begin_read().unwrap().0
+    }
+
+    fn publish(login: &CollectionLogin, id: u64, response: Download) {
+        finish_collection_snapshot(&login.order, &login.events.events, id, 41, 5, Ok(response));
+    }
+
+    fn latest(seen: &Arc<Mutex<Vec<Event>>>) -> Collections {
+        seen.lock().unwrap().iter().rev().find_map(|e| match e {
+            Event::SteamCollections(Ok(rows)) => Some(rows.iter().filter(|r| !r.dynamic)
+                .map(|r| (r.id.clone(), Entry { name: r.name.clone(), games: r.games.iter().copied().collect() }))
+                .collect()),
+            _ => None,
+        }).unwrap()
+    }
+
+    #[test]
+    fn m53j_same_login_slow_snapshot_cannot_reverse_advanced_base() {
+        let (login, seen) = fixture();
+        let base_packet = snapshot(Some(7), vec![row("uc-a", "Old", &[1, 2], false), row("uc-b", "Same", &[70], false)]);
+        publish(&login, load(&login), base_packet.clone());
+        let base = latest(&seen);
+        let mut local = base.clone();
+        local.insert("uc-a".into(), Entry { name: "Same".into(), games: [2, 3].into() });
+        let waiting = load(&login);
+        publish(&login, load(&login), snapshot(Some(8), vec![
+            row("uc-a", "Old", &[1, 2, 4], false), row("uc-b", "Same", &[70, 71], false),
+            row("uc-d", "Same", &[4], true),
+        ]));
+        let fresh = latest(&seen);
+        let merged = merge(&base, &local, &fresh);
+        assert_eq!(merged["uc-a"].games, [2, 3, 4].into());
+        assert_eq!(merged["uc-b"].games, [70, 71].into());
+        assert_eq!(merge(&fresh, &merged, &base)["uc-a"].games, [2, 3].into(),
+            "this is the old response's real three-way rollback");
+        publish(&login, waiting, base_packet);
+        assert_eq!(latest(&seen), fresh, "late result must never become the desktop's new base");
+        let events = seen.lock().unwrap();
+        assert_eq!(events.len(), 4, "stale response must deliver neither static list nor dynamic rules");
+        assert!(matches!(&events[2], Event::SteamCollectionRules { owner: 41, epoch: 5, result: Ok(x) }
+            if x.namespace_version == Some(8) && x.rules.len() == 1 && x.rules[0].id == "uc-d"));
+    }
+
+    #[test]
+    fn m53j_unversioned_old_load_retires_at_save_and_reload_follows_save_receipt() {
+        let (login, seen) = fixture();
+        let old = load(&login);
+        let write = login.order.lock().unwrap().begin_write().unwrap();
+        assert!(login.order.lock().unwrap().begin_write().is_none());
+        let (next, mut after) = login.order.lock().unwrap().begin_read().unwrap();
+        let (fresh, mut barrier) = login.order.lock().unwrap().begin_read().unwrap();
+        assert!(after.as_ref().is_some_and(|r| !r.has_changed().unwrap()));
+        assert!(barrier.as_ref().is_some_and(|r| !r.has_changed().unwrap()));
+        assert!(!login.order.lock().unwrap().may_read(fresh));
+        let old_reply = snapshot(None, vec![row("favorite", "", &[1], false)]);
+        publish(&login, old, old_reply.clone());
+        assert!(seen.lock().unwrap().is_empty());
+        let save = vec![("favorite".into(), Entry { name: String::new(), games: [1, 2].into() })];
+        let sent = login.events.events.clone();
+        login.order.lock().unwrap().finish_write(write, Some(12), || {
+            sent(Event::SteamCollectionsSaved { save, delete: Vec::new(), result: Ok(()) });
+            assert!(!barrier.as_ref().unwrap().has_changed().unwrap(), "wake only after publishing the actual receipt");
+        });
+        assert!(after.take().unwrap().has_changed().is_err());
+        assert!(barrier.take().unwrap().has_changed().is_err());
+        assert!(!login.order.lock().unwrap().may_read(next));
+        assert!(login.order.lock().unwrap().may_read(fresh));
+        publish(&login, fresh, old_reply.clone());
+        assert!(matches!(&seen.lock().unwrap()[..], [Event::SteamCollectionsSaved { result: Ok(()), .. }]));
+        publish(&login, load(&login), snapshot(Some(11), vec![row("favorite", "", &[1], false)]));
+        assert_eq!(seen.lock().unwrap().len(), 1, "actual older server version cannot roll back a confirmed edit");
+        publish(&login, load(&login), snapshot(Some(12), vec![row("favorite", "", &[1, 2], false)]));
+        assert_eq!(latest(&seen)["favorite"].games, [1, 2].into());
+        publish(&login, load(&login), snapshot(Some(12), vec![row("favorite", "", &[1], false)]));
+        assert_eq!(seen.lock().unwrap().len(), 3, "repeated immutable revision cannot replace latest members");
+    }
+
+    #[test]
+    fn m53j_write_fences_prior_unversioned_read_even_without_another_reload() {
+        let (login, seen) = fixture();
+        let old = load(&login);
+        let write = login.order.lock().unwrap().begin_write().unwrap();
+        login.order.lock().unwrap().finish_write(write, None, || {});
+        publish(&login, old, snapshot(None, vec![row("favorite", "", &[7], false)]));
+        assert!(seen.lock().unwrap().is_empty(), "write admission retired the previously issued read even without server metadata");
+        publish(&login, load(&login), snapshot(None, vec![row("favorite", "", &[9], false)]));
+        assert_eq!(latest(&seen)["favorite"].games, [9].into());
+    }
+
+    #[test]
+    fn m53j_failed_save_and_undo_leave_visible_deltas_until_fresh_reload() {
+        let (login, seen) = fixture();
+        publish(&login, load(&login), snapshot(Some(20), vec![row("favorite", "", &[1], false)]));
+        let base = latest(&seen);
+        let mut local = base.clone();
+        local.get_mut("favorite").unwrap().games.insert(2);
+        let stale = load(&login);
+        let write = login.order.lock().unwrap().begin_write().unwrap();
+        let (read, wake) = login.order.lock().unwrap().begin_read().unwrap();
+        let sent = login.events.events.clone();
+        login.order.lock().unwrap().finish_write(write, None, || sent(Event::SteamCollectionsSaved {
+            save: vec![("favorite".into(), local["favorite"].clone())], delete: Vec::new(),
+            result: Err("synthetic save failure".into()),
+        }));
+        assert!(wake.unwrap().has_changed().is_err());
+        assert_eq!(latest(&seen), base, "failure leaves the last confirmed base");
+        publish(&login, stale, snapshot(Some(19), vec![row("favorite", "", &[], false)]));
+        assert_eq!(latest(&seen), base);
+        publish(&login, read, snapshot(Some(21), vec![row("favorite", "", &[1, 3], false)]));
+        let confirmed = latest(&seen);
+        assert_eq!(merge(&base, &local, &confirmed)["favorite"].games, [1, 2, 3].into());
+        // Undo the failed local addition, preserving the authoritative remote addition.
+        let merged = merge(&base, &local, &confirmed);
+        local = merged;
+        local.get_mut("favorite").unwrap().games.remove(&2);
+        assert_eq!(merge(&confirmed, &local, &confirmed)["favorite"].games, [1, 3].into());
+        let new_write = login.order.lock().unwrap().begin_write().unwrap();
+        login.order.lock().unwrap().finish_write(write, Some(99), || panic!("old write receipt reached new turn"));
+        assert!(login.order.lock().unwrap().begin_write().is_none(), "new write remained pending");
+        login.order.lock().unwrap().finish_write(new_write, None, || {});
+    }
+
+    #[test]
+    fn m53j_cutoff_and_transport_retire_for_relogin_or_account_switch() {
+        let (login, seen) = fixture();
+        let issued = crate::collections::queue_stamp();
+        assert!(crate::collections::admits_queued(login.since, issued));
+        let old = load(&login);
+        let old_sink = login.events.events.clone();
+        let old_order = login.order.clone();
+        let write = login.order.lock().unwrap().begin_write().unwrap();
+        let (_, wait) = login.order.lock().unwrap().begin_read().unwrap();
+        drop(login);
+
+        let (new_login, other) = fixture();
+        assert!(!crate::collections::admits_queued(new_login.since, issued));
+        assert!(!crate::collections::admits_queued(new_login.since, u64::MAX));
+        assert!(wait.unwrap().has_changed().is_err());
+        old_order.lock().unwrap().finish_write(write, Some(99), || panic!("retired write delivered"));
+        finish_collection_snapshot(&old_order, &old_sink, old, 41, 5,
+            Ok(snapshot(Some(99), vec![row("favorite", "", &[99], false)])));
+        // Also prove the source lifetime independently filters the dynamic event.
+        old_sink(Event::SteamCollectionRules { owner: 41, epoch: 5, result: Err("retired".into()) });
+        assert!(seen.lock().unwrap().is_empty());
+        let id = load(&new_login);
+        finish_collection_snapshot(&new_login.order, &new_login.events.events, id, 42, 8,
+            Ok(snapshot(Some(1), vec![row("favorite", "", &[7], false)])));
+        assert_eq!(latest(&other)["favorite"].games, [7].into(), "new owner has its own revision floor");
+        assert!(matches!(&other.lock().unwrap()[0], Event::SteamCollectionRules { owner: 42, epoch: 8, .. }));
+    }
+
+    #[test]
+    fn m53j_only_collections_namespace_contributes_rows_and_legacy_empty_is_not_a_version() {
+        let (login, seen) = fixture();
+        let mut mixed = snapshot(None, vec![row("favorite", "", &[7], false)]);
+        mixed.data.push(Namespace { enamespace: Some(2), version: Some(99),
+            entries: vec![row("favorite", "", &[99], false)], ..Default::default() });
+        publish(&login, load(&login), mixed.clone());
+        assert_eq!(latest(&seen)["favorite"].games, [7].into());
+        mixed.data.push(mixed.data[0].clone());
+        publish(&login, load(&login), mixed);
+        assert!(matches!(seen.lock().unwrap().last(), Some(Event::SteamCollections(Err(_)))));
+        let (legacy, receipts) = fixture();
+        publish(&legacy, load(&legacy), Download { data: Vec::new() });
+        assert!(latest(&receipts).is_empty());
+    }
+}
+
 /// The signed-in session, connected or not. `link` is `None` for offline
 /// mode: everything comes from the cache saved at the last sign-in. A lost
 /// connection doesn't end it: running games and the UI carry on while it
@@ -12378,8 +12618,7 @@ async fn online(
         web: Default::default(),
         sale_assets: Default::default(),
         sale_rules: Default::default(),
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        collection_epoch: (!offline_start).then(|| (crate::download::held::ticket(), login_events::LoginEvents::new(sink))),
+        collection_epoch: (!offline_start).then(|| CollectionLogin::new(sink)),
         workshop_events: std::sync::Arc::new(login_events::LoginEvents::new(sink)),
         workshop_attempts: Default::default(),
         game_ugc_reads: Default::default(),
@@ -13073,6 +13312,7 @@ async fn online(
         let mut queued_text = None;
         let mut social_order = None;
         let mut community_stamp = None;
+        let mut collection_issued = 0;
         let mut legacy_link = None;
         let mut voice_stamp = None;
         let mut voice_leave = None;
@@ -13197,6 +13437,7 @@ async fn online(
                 queued_text = item.group_text;
                 social_order = item.social_order;
                 community_stamp = item.community_order;
+                collection_issued = item.collection_issued;
                 legacy_link = item.legacy_link;
                 voice_stamp = item.voice_order;
                 voice_leave = item.voice_leave;
@@ -14950,31 +15191,23 @@ async fn online(
                     sink(Event::Locations { country, state, result });
                 }),
                 Some(Command::LoadSteamCollections) => {
-                    let owner = st.me;
-                    let launch_epoch = st.launch_epoch;
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    let Some((epoch, events)) = &st.collection_epoch else { continue };
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    if issued <= *epoch || st.link != Link::Online { continue; }
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    let sink = &events.events;
-                    let (conn, sink) = (conn.clone(), sink.clone());
+                    let Some(login) = &st.collection_epoch else { continue };
+                    if !crate::collections::admits_queued(login.since, collection_issued)
+                        || st.link != Link::Online || st.me == 0 || st.account == "demo" { continue; }
+                    let Some((id, pending_write)) = login.order.lock().ok().and_then(|mut order| order.begin_read()) else { continue };
+                    let (owner, epoch) = (st.me, st.launch_epoch);
+                    let (conn, publish, order) = (conn.clone(), login.events.events.clone(), login.order.clone());
                     tokio::spawn(async move {
+                        if let Some(mut settled) = pending_write {
+                            // This is the already requested reload, not a retry.
+                            // Wait for its exact predecessor's published receipt.
+                            let _ = settled.changed().await;
+                        }
+                        if !order.lock().is_ok_and(|order| order.may_read(id)) { return; }
                         let req = proto::webui::CCloudConfigStoreDownloadRequest { versions: vec![proto::webui::CCloudConfigStoreNamespaceVersion { enamespace: Some(1), version: Some(0) }] };
-                        let result = conn
-                            .call::<_, proto::webui::CCloudConfigStoreDownloadResponse>("CloudConfigStore.Download#1", &req)
-                            .await
-                            .map_err(|e| e.to_string());
-                        let rules = result.as_ref().map_err(|e| e.clone()).and_then(|r| {
-                            let mut rows = r.data.iter().filter(|d| d.enamespace == Some(1));
-                            let d = rows.next().ok_or_else(|| "Missing collection namespace".to_owned())?;
-                            if rows.next().is_some() { return Err("Ambiguous collection namespace".into()); }
-                            Ok(crate::social::collection_rules(d.version, d.entries.iter()
-                                .map(|e| (e.key(), e.is_deleted(), e.value(), e.version))))
-                        });
-                        sink(Event::SteamCollectionRules { owner, epoch: launch_epoch, result: rules });
-                        sink(Event::SteamCollections(result.map(|r| crate::social::collections(r.data.iter()
-                            .flat_map(|d| d.entries.iter()).map(|e| (e.key(), e.is_deleted(), e.value()))))));
+                        let response = conn.call::<_, proto::webui::CCloudConfigStoreDownloadResponse>("CloudConfigStore.Download#1", &req)
+                            .await.map_err(|e| e.to_string());
+                        finish_collection_snapshot(&order, &publish, id, owner, epoch, response);
                     });
                 }
                 Some(Command::SaveSteamCollections {
@@ -14982,19 +15215,23 @@ async fn online(
                     owner,
                     save, delete,
                 }) => {
+                    let Some(login) = &st.collection_epoch else { continue };
+                    if !crate::collections::admits_queued(login.since, collection_issued)
+                        || st.link != Link::Online || st.me == 0 || st.account == "demo" { continue; }
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    let Some((epoch, events)) = &st.collection_epoch else { continue };
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    if issued <= *epoch || owner == 0 || owner != st.me || st.link != Link::Online { continue; }
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    let sink = &events.events;
-                    let (conn, sink) = (conn.clone(), sink.clone());
+                    if owner != st.me { continue; }
+                    let Some(id) = login.order.lock().ok().and_then(|mut order| order.begin_write()) else { continue };
+                    let (conn, publish, order) = (conn.clone(), login.events.events.clone(), login.order.clone());
                     tokio::spawn(async move {
-                        let result = crate::collections::save(&conn, &save, &delete).await;
-                        if let Err(e) = &result {
+                        let receipt = crate::collections::save_receipt(&conn, &save, &delete).await;
+                        if let Err(e) = &receipt {
                             tracing::warn!("saving collections to Steam failed: {e}");
                         }
-                        sink(Event::SteamCollectionsSaved { save, delete, result });
+                        let version = receipt.as_ref().ok().copied().flatten();
+                        let Ok(mut order) = order.lock() else { return };
+                        order.finish_write(id, version, || {
+                            publish(Event::SteamCollectionsSaved { save, delete, result: receipt.map(|_| ()) });
+                        });
                     });
                 }
                 Some(Command::LoadComments { steam_id, start }) => st.with_web(chat_sink, move |web, sink| async move {
@@ -22406,8 +22643,7 @@ impl Online {
         self.quote_events = None;
         self.wallet_currency = None;
         self.osk_read = OskListRead::default();
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        { self.collection_epoch = None; }
+        self.collection_epoch = None;
         self.workshop_subscribed_reads.retire();
         self.workshop_browse_reads.retire();
         self.workshop_attempts.retire_all();
@@ -22524,8 +22760,7 @@ impl Online {
         self.text_filter_words.retire();
         self.group_read_scope.retire();
         self.set_link(Link::Online, sink);
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        { self.collection_epoch = Some((crate::download::held::ticket(), login_events::LoginEvents::new(sink))); }
+        self.collection_epoch = Some(CollectionLogin::new(sink));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.move_scope.retire();
         sink(Event::LoggedIn { steam_id: self.me, account: self.account.clone() });
