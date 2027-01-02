@@ -708,6 +708,22 @@ fn cancel_action_state(
     actions.focus(screen)
 }
 
+fn settle_failed_reply_return(stage: Stage, suspended: &mut Option<SuspendedReply>,
+    editor_scroll: &mut Option<ThreadScroll>, editor_comment: &mut Option<ReplyReadingAnchor>)
+{
+    if stage == Stage::Unavailable {
+        *suspended = None;
+    }
+    *editor_scroll = None;
+    // A failed same-visit Retry retains only the settled local draft. Its
+    // display-only reading coordinate must survive alongside that draft,
+    // not with an old action or reader grant. A later verified read still
+    // checks exact comment/author, geometry, and current posting permission.
+    if suspended.is_none() {
+        *editor_comment = None;
+    }
+}
+
 impl Reader {
     fn set_failed(&mut self, stage: Stage) {
         self.visit.cancel_actions();
@@ -719,11 +735,8 @@ impl Reader {
             || self.unconfirmed.as_ref().is_some_and(|held| !held.access.is_current()) {
             self.unconfirmed = None;
         }
-        if stage == Stage::Unavailable {
-            self.suspended=None;
-        }
-        self.editor_scroll=None;
-        self.editor_comment=None;
+        settle_failed_reply_return(stage, &mut self.suspended,
+            &mut self.editor_scroll, &mut self.editor_comment);
         self.rows.clear();
         self.cursor = None;
         self.pending = None;
@@ -1694,6 +1707,84 @@ mod tests {
                 assert_eq!(bp.focus.current, Some(origin.screen(egui::ViewportId::ROOT).with("heading")));
             }
         }
+    }
+
+    #[test]
+    fn m57l_same_visit_error_retry_preserves_only_suspended_draft_reading_anchor() {
+        let scope = Id::new("m57l-reply-return");
+        let row = FriendThreadComment { author: 7, ..comment(20) };
+        let anchor = ReplyReadingAnchor { comment: row.id, author: row.author,
+            gap: -52.0, preferred: scope.with((20u64, 0i32)) };
+        let read_pos = ThreadScroll { pos: 112.0, target: 128.0, scale: 1.0 };
+        let text = "synthetic unsent reply";
+        let caret = ActivityCursor::capture(text, 6, Some(2), false);
+        let mut actions = Actions::default();
+        actions.availability.0 = Some(true);
+        actions.draft = text.into();
+        actions.cursor = Some(caret);
+        let mut editor_scroll = Some(read_pos);
+        let mut editor_comment = Some(anchor);
+        // Same operation order as Reader::suspend_for_readback: take the
+        // local draft/current coordinate, fail the old read, then retain
+        // only the suspended local return.
+        let saved = suspend_local_reply(&mut actions, read_pos).unwrap();
+        let mut suspended = None;
+        let saved_anchor = editor_comment;
+        settle_failed_reply_return(Stage::Unknown, &mut suspended,
+            &mut editor_scroll, &mut editor_comment);
+        actions.cancel();
+        actions.availability = (None, None);
+        suspended = Some(saved);
+        editor_comment = saved_anchor;
+        assert!(!actions.engaged() && !actions.busy());
+
+        // An explicit first retry fails. A second page revision is also
+        // changed, then a third read fails closed. None reauthorizes a
+        // draft or consumes its passive position; only the exact visit
+        // still has the suspended text (send/review remains retired).
+        for stage in [Stage::Error, Stage::Changed, Stage::Unknown] {
+            settle_failed_reply_return(stage, &mut suspended,
+                &mut editor_scroll, &mut editor_comment);
+            assert!(editor_scroll.is_none());
+            assert_eq!(suspended.as_ref().unwrap().text, text);
+            let retained = editor_comment.expect("same-visit error retry retains draft-owned reading anchor");
+            assert_eq!((retained.comment, retained.author, retained.gap, retained.preferred),
+                (anchor.comment, anchor.author, anchor.gap, anchor.preferred));
+            assert!(!may_restore_suspended_reply(actions.availability.0, false, false));
+            assert!(actions.draft.is_empty() && actions.cursor.is_none() && !actions.busy());
+        }
+        settle_read_actions(&mut actions, (Some(true), None));
+        assert!(may_restore_suspended_reply(actions.availability.0, true, false));
+        let restored_scroll = restore_suspended_reply(&mut actions, suspended.take().unwrap());
+        let retained = editor_comment.take().unwrap();
+        assert_eq!((actions.draft.as_str(), actions.cursor), (text, Some(caret)));
+        assert!(!actions.busy() && actions.offer.is_none() && actions.pending.is_none());
+        for scale in [1.0, 1.42, 1.5] {
+            let scroller = restored_scroll.restore(scale);
+            assert!((scroller.pos - 112.0 * scale).abs() < 0.001);
+            assert!(retained.matches(&[comment(40), row.clone()]));
+            assert!(!retained.matches(&[comment(40)]));
+            assert!(!retained.matches(&[FriendThreadComment { author: 8, ..row.clone() }]));
+            assert!(!retained.matches(&[row.clone(), row.clone()]));
+            // The rewrapped anchor stays relative to the new clip and scale.
+            let delta = retained.delta(100.0, 200.0, 40.0, 240.0, scale).unwrap();
+            assert!((delta - (60.0 + 52.0 * scale)).abs() < 0.001);
+        }
+
+        // A vanished source/page switch cannot carry either the local
+        // draft or its coordinate into another visit.
+        let mut suspended = suspend_local_reply(&mut actions, read_pos);
+        let mut editor_scroll = Some(read_pos);
+        let mut editor_comment = Some(anchor);
+        settle_failed_reply_return(Stage::Unavailable, &mut suspended,
+            &mut editor_scroll, &mut editor_comment);
+        assert!(suspended.is_none() && editor_scroll.is_none() && editor_comment.is_none());
+        // A failure without an exact unsent local draft must also clear
+        // the coordinate, not give review or a remote receipt ownership.
+        let mut editor_comment = Some(anchor);
+        settle_failed_reply_return(Stage::Error, &mut suspended,
+            &mut editor_scroll, &mut editor_comment);
+        assert!(editor_comment.is_none());
     }
 
     #[test]

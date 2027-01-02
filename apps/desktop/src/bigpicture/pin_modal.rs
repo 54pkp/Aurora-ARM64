@@ -3011,7 +3011,10 @@ fn paint_pin_footer(ui: &Ui, rect: Rect, label: &str, hint: &str, scale: f32, in
     let text = rect.shrink2(vec2(4.0, 1.0));
     let p = ui.painter().with_clip_rect(clip);
     let galley = pin_footer_galley(&p, text, label, hint, scale, ink);
-    let pos = Align2::CENTER_CENTER.anchor_size(text.center(), galley.size()).min;
+    // Center alignment gives the galley a nonzero local origin.
+    // Anchor the real text rectangle, not its unshifted paint origin.
+    let pos = Align2::CENTER_CENTER.anchor_size(text.center(), galley.size()).min
+        - galley.rect.min.to_vec2();
     p.galley(pos, galley, ink);
 }
 
@@ -6865,5 +6868,155 @@ mod m55k_pin_return_regression {
             frame(vec![key(true, false, Modifiers::NONE)]),
             (true, true, false)
         );
+    }
+}
+
+#[cfg(test)]
+mod m57l_pin_back_regression {
+    use super::*;
+    use super::super::system::family_pin::{MandatoryPinTrigger, PinLockRecord, PinLockState};
+
+    #[test]
+    fn final_symbol_then_cancel_discards_confirmation_and_replacement_contact() {
+        let code = PinCode::from_digits("246802").unwrap(); // generated anonymous fixture
+        for mandatory in [false, true] {
+            for reverse in [false, true] {
+                let mut ctrl = PinLockController::from_record(PinLockRecord::with_salt(
+                    &code, "0011223344556677", LockScreenPolicy::default()));
+                let scope = PinSessionScope::new(Some(17), 9).unwrap();
+                let mut modal = if mandatory {
+                    assert!(ctrl.engage_mandatory(MandatoryPinTrigger::Wake, Some(scope)));
+                    PinLockModal::open_mandatory(ctrl.mandatory_challenge().unwrap(), 10)
+                } else {
+                    PinLockModal::open(PinModalPurpose::VerifyToDisable, 10)
+                };
+                let before = ctrl.state();
+                let challenge = ctrl.mandatory_challenge();
+                let opener = Id::unique("m57l-open");
+                let after = Id::unique("m57l-after");
+                modal.remember_settings_row(17, 2, opener, after);
+                modal.feed_presses(&[], 1);
+                assert_eq!(modal.mandatory_frame_armed(2, true, true), (false, true));
+                assert_eq!(modal.mandatory_frame_armed(3, true, false), (true, false));
+                for digit in [2, 4, 6, 8, 0] {
+                    assert!(modal.push_digit(digit, &ctrl, 10));
+                }
+                let last = egui::Event::Key { key: egui::Key::Num2, physical_key: Some(egui::Key::Num2),
+                    pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+                let edits = [last];
+                let mut permit = PinConfirmOnPaint::new(true, modal.input_mode, modal.focus,
+                    &[(Press::Y, false)], pin_keyboard_edits_draft(&edits));
+                assert!(!permit.claim_pad(true), "a final edit cannot share the previous confirmation paint");
+                modal.apply_keyboard_edits(&edits, true, &ctrl, 10);
+                assert_eq!(modal.entered_len(), MAX_PIN_LEN);
+                assert_eq!(modal.focused_cell(), KeypadCell::Confirm);
+                assert!(modal.native_focus_visible(KeypadCell::Confirm, false));
+                assert!(!permit.claim(true), "same-frame pointer cannot submit the new draft");
+                assert_eq!(ctrl.failed_attempts(), 0);
+                let redacted = format!("{modal:?}");
+                assert!(redacted.contains("<redacted>") && !redacted.contains("246802"));
+
+                // Match the production host's pre-dispatch B priority, in both event orders.
+                let mut events = [(Press::B, false), (Press::Y, false)];
+                if reverse { events.reverse(); }
+                modal.feed_presses(&events, 4);
+                assert_eq!(modal.pending_presses, events);
+                assert!(pin_cancel_pressed(modal.input_mode, &modal.pending_presses, false));
+                let outcome = modal.back_batch(4, true);
+                assert_eq!(outcome, if mandatory { PinModalOutcome::Pending } else { PinModalOutcome::Cancelled });
+                assert_eq!(modal.entered_len(), 0);
+                assert!(matches!(modal.stage, ConfigureStage::EnterFirst));
+                assert!(modal.pending_presses.is_empty());
+                assert_eq!(ctrl.state(), before);
+                assert_eq!(ctrl.failed_attempts(), 0);
+                assert_eq!(ctrl.mandatory_challenge(), challenge);
+                if mandatory {
+                    assert_eq!(modal.return_row(outcome), None);
+                    assert!(modal.native_focus_visible(KeypadCell::Digit(1), false));
+                    modal.feed_presses(&[(Press::Y, false)], 5);
+                    assert!(modal.pending_presses.is_empty());
+                    assert!(modal.clear_batch.blocks_pointer(5, true));
+                    assert!(!modal.entry_neutral(5, true));
+                    assert!(modal.clear_batch.blocks_pointer(6, false));
+                    assert_eq!(modal.mandatory_frame_armed(6, true, modal.entry_neutral(6, true)), (false, true));
+                    modal.feed_presses(&[(Press::A, false)], 6);
+                    assert!(modal.pending_presses.is_empty());
+                    assert_eq!(modal.mandatory_frame_armed(7, true, false), (true, false));
+                    assert!(!modal.clear_batch.blocks_pointer(7, false));
+                    assert!(modal.push_digit(7, &ctrl, 11));
+                    assert_eq!(modal.entered_len(), 1);
+                    assert_eq!(ctrl.mandatory_challenge(), challenge);
+                } else {
+                    assert_eq!(modal.return_row(outcome), Some((2, opener)));
+                    assert_eq!(modal.return_row(outcome), None);
+                    let mut replacement = PinLockModal::open(PinModalPurpose::Unlock, 11);
+                    replacement.feed_presses(&[(Press::A, false), (Press::Y, false)], 5);
+                    assert!(replacement.pending_presses.is_empty());
+                    assert!(!replacement.entry_neutral(5, true));
+                    assert_eq!(replacement.mandatory_frame_armed(6, true, true), (false, true));
+                    assert_eq!(replacement.mandatory_frame_armed(7, true, false), (true, false));
+                    assert!(replacement.push_digit(7, &ctrl, 11));
+                    assert_eq!(replacement.entered_len(), 1);
+                    assert!(replacement.native_focus_visible(KeypadCell::Digit(1), false));
+                    assert_eq!(ctrl.state(), before);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_footer_replacement_purpose_never_redeems_old_touch() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        super::super::steam_ui::settings_paint::publish_native_text_scale(&ctx, 150);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(840.0, 540.0));
+        let scale = 1.5;
+        let (body, footer) = pin_host_layout(screen, scale, None);
+        let (_, old_back) = pin_footer_action_targets(footer, scale, false);
+        let (_, new_back) = pin_footer_action_targets(footer, scale, true);
+        let pos = old_back.unwrap().intersect(new_back.unwrap()).center();
+        let raw_edge = |pressed, finger| vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::Touch { device_id: egui::TouchDeviceId(11), id: egui::TouchId(finger),
+                phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                pos, force: None },
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed,
+                modifiers: egui::Modifiers::NONE }
+        ];
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let long = "Annuler la saisie actuelle";
+        let clear = "Effacer la saisie actuelle";
+        let mut hits = Vec::new();
+        for (phase, events) in [vec![], raw_edge(true, 1), raw_edge(false, 1),
+            vec![], raw_edge(true, 2), raw_edge(false, 2)].into_iter().enumerate() {
+            let mandatory = phase >= 2;
+            let back = if mandatory { new_back.unwrap() } else { old_back.unwrap() };
+            let label = if mandatory { clear } else { long };
+            let mut received = false;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                events, ..Default::default() }, |ui| {
+                assert_eq!(body.bottom(), footer.top());
+                assert!(footer.contains_rect(back) && !body.contains(back.center()));
+                let surface = Id::unique(("m57l-purpose", mandatory, pin_rect_key(footer)));
+                let aim = PinPointerAim::sample(ui, "bp-pin-host-contact", surface, true);
+                received = pin_footer_clicked(ui, back, Id::unique("m57l-back"), aim);
+                if phase == 1 {
+                    assert!(pin_cancel_pressed(PinInputMode::Numeric, &[(Press::B, false)], false));
+                    PinPointerAim::retire_modal(ui);
+                }
+                paint_pin_footer(ui, back, label, "B / Échap", scale, Color32::WHITE);
+            });
+            textures.finish(&mut out);
+            let text_shape = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().contains(label) => Some((t, s.clip_rect)),
+                _ => None
+            }).expect("current long action must be painted");
+            assert!(back.contains_rect(text_shape.1));
+            assert!(!text_shape.0.galley.elided);
+            assert!(back.expand(0.5).contains_rect(text_shape.0.galley.rect.translate(text_shape.0.pos.to_vec2())), "phase {phase}: back={back:?} clip={:?} galley={:?} pos={:?} ink={:?}", text_shape.1, text_shape.0.galley.rect,text_shape.0.pos,text_shape.0.galley.mesh_bounds.translate(text_shape.0.pos.to_vec2()));
+            assert!(text_shape.1.contains_rect(text_shape.0.galley.mesh_bounds.translate(text_shape.0.pos.to_vec2())));
+            hits.push(received);
+        }
+        assert_eq!(hits, [false, false, false, false, false, true]);
     }
 }

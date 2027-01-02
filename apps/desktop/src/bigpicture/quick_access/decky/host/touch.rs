@@ -1688,4 +1688,72 @@ mod tests {
         assert_eq!(fresh.tap,Some(true));
     }
 
+    #[test]
+    fn w53_m57l_secondary_contact_cannot_revive_a_gesture_retired_under_the_drawer_cover() {
+        for scale in [1.0, 1.42, 1.5] {
+            let rect = Rect::from_min_size(pos2(20., 30.), vec2(400., 320.) * scale);
+            let at = |x, y| rect.min + vec2(x, y) * scale;
+            let a = at(80.5, 110.5);
+            let end = at(82.5, 110.5);
+            let b = at(201.5, 151.5);
+            let covered = at(120.5, 110.5);
+            let surface = Surface {
+                rect,
+                clip: rect,
+                cover: Some(Rect::from_min_max(at(115., 95.), at(126., 124.))),
+                size: [400, 320],
+                scale,
+            };
+            let hit = TextureHitMap::new(surface.rect, surface.clip, surface.size)
+                .unwrap()
+                .excluding(surface.cover);
+            assert!(rect.contains(covered) && hit.page_pixel(covered).is_none());
+
+            let mut ui = TestUi::default();
+            let mut contact = None;
+            let touch_frame = |ui: &mut TestUi, contact: &mut Option<Contact>, events| {
+                ui.pass_surface_dpr(contact, events, surface, Some(scale))
+            };
+            let first = touch_frame(&mut ui, &mut contact, projected_touch_start(1, 11, a));
+            assert_eq!(first.events, [("down", [80, 110])]);
+
+            // The unprojected second finger may land on a different control.
+            // It must not own the active capture or cancel a valid tap.
+            let secondary = touch_frame(
+                &mut ui, &mut contact, vec![touch(1, 12, TouchPhase::Start, b),
+                                           touch(1, 12, TouchPhase::Move, b)],
+            );
+            assert!(secondary.events.is_empty());
+            assert_eq!(secondary.tap, None);
+            assert!(contact.is_some());
+
+            // The real owner crosses the native overlay, then moves back
+            // within two CSS pixels before lifting. Endpoints alone would
+            // look like a tap; the intermediate occlusion must stay final.
+            let into_cover = touch_frame(
+                &mut ui, &mut contact, vec![touch(1, 11, TouchPhase::Move, covered),
+                                           Event::PointerMoved(covered)],
+            );
+            assert_eq!(into_cover.events, [("cancel", [80, 110])]);
+            assert_eq!(into_cover.tap, Some(false));
+            assert!(contact.is_none());
+            let mut late = vec![touch(1, 11, TouchPhase::Move, end), Event::PointerMoved(end),
+                                touch(1, 12, TouchPhase::End, b)];
+            late.extend(projected_touch_end(1, 11, end, b));
+            let retired = touch_frame(&mut ui, &mut contact, late);
+            assert!(retired.events.is_empty());
+            assert_eq!(retired.tap, None);
+
+            // A new, fully projected primary contact at the other control
+            // remains valid, even if an old unprojected terminal edge follows.
+            let mut next = projected_touch_start(1, 13, b);
+            next.push(touch(1, 12, TouchPhase::Cancel, b));
+            next.extend(projected_touch_end(1, 13, b, end));
+            let fresh = touch_frame(&mut ui, &mut contact, next);
+            assert_eq!(fresh.events, [("down", [201, 151]), ("up", [201, 151])]);
+            assert_eq!(fresh.tap, Some(true));
+            assert!(contact.is_none());
+        }
+    }
+
 }

@@ -3283,4 +3283,82 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn w53_m57f_room_attempt_terminal_is_not_media_recovery_or_consent() {
+        let open = VoiceOp::JoinRoom { group: 10, room: 20 };
+        for end in 0..3 {
+            let mut m = scoped_machine();
+            let origin = m.session_scope().unwrap();
+            assert_eq!(op(&mut m, open.clone()), [Action::Connect]);
+            let old = m.call_scope().unwrap();
+            assert_eq!(link_up(&mut m), [Action::JoinRoom { group: 10, room: 20 }]);
+            // A pending call can hold explicit intent for *itself* only.
+            assert!(m.grant_microphone(old).is_empty());
+            assert!(m.microphone_authorized());
+            let stopped = match end {
+                0 => m.handle_call(old, Input::Reply(Reply::Joined(Err("room rejected".into())))),
+                1 => m.handle_session(origin, Input::Op(VoiceOp::Leave)),
+                _ => m.handle_session(origin, Input::Disconnected),
+            };
+            let mut expected = vec![Action::Transmit(false), Action::StopEngine];
+            if end < 2 { expected.push(Action::RetireRoom(old)); }
+            expected.push(Action::Ended(match end {
+                0 => CallEnd::Failed("room rejected".into()),
+                1 => CallEnd::Finished,
+                _ => CallEnd::Failed("The connection to Steam was lost".into()),
+            }));
+            assert_eq!(stopped, expected);
+            assert_eq!(phase(&m), None);
+            assert!(m.muted() && !m.microphone_authorized());
+            assert!(m.handle_call(old, Input::Engine(EngineEvent::MediaBack)).is_empty());
+            assert!(m.handle_session(origin, Input::Notice(Notice::Rejoin { group: 10, room: 20 })).is_empty());
+
+            if end == 2 {
+                let next = VoiceSessionScope { epoch: origin.epoch + 1, ..origin };
+                assert!(m.bind_session(next).is_empty());
+            }
+            let session = m.session_scope().unwrap();
+            assert_eq!(op(&mut m, open.clone()), [Action::Connect]);
+            let current = m.call_scope().unwrap();
+            assert_eq!(current.target, old.target);
+            assert_ne!(current, old);
+            assert_eq!(link_up(&mut m), [Action::JoinRoom { group: 10, room: 20 }]);
+            assert!(m.grant_microphone(current).is_empty());
+            assert!(m.microphone_authorized());
+            assert_eq!(m.handle_call(current, Input::Engine(EngineEvent::MediaLost)), [Action::Transmit(false)]);
+            assert!(m.handle_call(old, Input::Reply(Reply::Joined(Ok(77)))).is_empty());
+            assert!(m.handle_call(old, Input::Reply(Reply::Joined(Err("late rejection".into())))).is_empty());
+            assert!(m.expects_chat_receipt(current, true));
+            assert_eq!(phase(&m), Some(CallPhase::Connecting));
+            assert_eq!(m.handle_call(current, Input::Reply(Reply::Joined(Ok(78)))), [
+                Action::Report { voice_chat: 78, session: SESSION },
+            ]);
+            assert!(m.handle_call(old, Input::Reply(Reply::Reported(Err("late report failure".into())))).is_empty());
+            assert_eq!(m.handle_call(current, Input::Reply(Reply::Reported(Ok(())))), [
+                Action::Transmit(false),
+                Action::SendStatus { voice_chat: 78, muted: true, deaf: false, no_mic: true },
+            ]);
+            assert_eq!(phase(&m), Some(CallPhase::Reconnecting));
+            assert!(m.handle_call(old, Input::Engine(EngineEvent::MediaBack)).is_empty());
+            assert!(m.handle_call(old, Input::Op(VoiceOp::SetMuted(false))).is_empty());
+            assert_eq!(phase(&m), Some(CallPhase::Reconnecting));
+            assert!(m.muted() && !m.microphone_authorized());
+            if end == 2 {
+                assert!(m.handle_session(origin, Input::Disconnected).is_empty());
+            }
+            assert_eq!(m.handle_session(session, Input::Op(open.clone())), []);
+            assert_eq!(m.handle_call(current, Input::Engine(EngineEvent::MediaBack)), [
+                Action::RefreshReceive,
+                Action::SendStatus { voice_chat: 78, muted: true, deaf: false, no_mic: true },
+            ]);
+            assert_eq!(phase(&m), Some(CallPhase::InCall));
+            assert_eq!(m.call_scope(), Some(current));
+            assert!(m.handle_call(current, Input::Engine(EngineEvent::MediaBack)).is_empty());
+            assert!(m.muted() && !m.microphone_authorized());
+            assert!(m.confirmed_input_capture(current).is_none());
+            assert!(m.grant_microphone(current).contains(&Action::Transmit(true)));
+            assert!(m.microphone_authorized());
+        }
+    }
 }

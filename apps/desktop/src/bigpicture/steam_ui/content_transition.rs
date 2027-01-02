@@ -235,6 +235,9 @@ struct PointerFence {
     domain: PaintDomain,
     frame: u64,
     current: u32,
+    // The same logical frame may paint again after the rail has committed
+    // this exact tab. That paint did not acquire a fresh pointer edge.
+    selected: Option<u32>,
 }
 
 // A down on translated ink never owns a later release on stationary
@@ -379,7 +382,8 @@ impl BodyPaint {
         // boundaries. A real pointer addressed to earlier translated ink
         // fences every pass of this frame, including the terminal tick.
         let inherited_fence = fence.is_some_and(|f| {
-            f.frame == frame && f.current == current && Some(&f.domain) == domain.as_ref()
+            f.frame == frame && (f.current == current || f.selected == Some(current))
+                && Some(&f.domain) == domain.as_ref()
         });
         let (down, pressed, released) = ctx.input(|i| (
             i.pointer.any_down(), i.pointer.any_pressed(), i.pointer.any_released()));
@@ -401,7 +405,7 @@ impl BodyPaint {
         }
         if block_pointer && let Some(domain) = domain.as_ref() {
             ctx.data_mut(|d| d.insert_temp(key, Some(PointerFence {
-                domain: domain.clone(), frame, current,
+                domain: domain.clone(), frame, current, selected: switch.map(|(to, _)| to),
             })));
         }
         let transition = (|| {
@@ -724,6 +728,67 @@ fn translate_fade(c: &mut ClippedShape, body: Rect, dx: f32, alpha: f32) {
 mod tests {
     use super::*;
     use crate::test_textures::FrameTextures;
+    #[test]
+    fn m57e_retarget_release_follows_only_the_committed_tab_through_repass() {
+        for (replacement, same_visit, fenced) in [(1, true, true), (2, true, true),
+                                                   (3, true, false), (2, false, false)] {
+            let ctx = Context::default();
+            ctx.options_mut(|options| options.max_passes = std::num::NonZeroUsize::new(2).unwrap());
+            let mut textures = FrameTextures::default();
+            let key = Id::new("m57e-retarget-release");
+            let visit = Id::new("m57e-owner");
+            let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+            let ink = Rect::from_min_size(egui::pos2(200.0, 220.0), vec2(48.0, 42.0));
+            let mut paint = |time, events, f: &mut dyn FnMut(&mut Ui)| {
+                let mut output = ctx.run_ui(egui::RawInput {
+                    time: Some(time), screen_rect: Some(view), events, ..Default::default()
+                }, |ui| f(ui));
+                textures.finish(&mut output);
+                output
+            };
+            paint(1.0, vec![], &mut |ui| {
+                let (motion, _) = BodyPaint::begin(ui, key, Some(visit), None,
+                    view, view, 1.0, 0, Some((1, 1.0)), false);
+                ui.painter().rect_filled(ink, 0.0, egui::Color32::RED);
+                if let Some(motion) = motion { motion.finish(ui, false); }
+            });
+            let tap = |pressed| egui::Event::PointerButton {
+                pos: ink.center(), button: egui::PointerButton::Primary,
+                pressed, modifiers: egui::Modifiers::NONE,
+            };
+            let mut result = Vec::new();
+            let output = paint(1.12, vec![tap(true), tap(false)], &mut |ui| {
+                let first = result.is_empty();
+                let current = if first { 1 } else { replacement };
+                let scope = Some(if first || same_visit { visit } else { Id::new("m57e-other-visit") });
+                let released = ui.input(|i| i.pointer.any_released());
+                let (motion, block) = BodyPaint::begin(ui, key, scope, None,
+                    view, view, 1.12, current, first.then_some((2, 1.0)), true);
+                result.push((motion.is_some(), block, released));
+                ui.painter().rect_filled(ink, 0.0,
+                    if first { egui::Color32::GREEN } else { egui::Color32::BLUE });
+                if let Some(motion) = motion { motion.finish(ui, false); }
+                if first { ui.ctx().request_discard("commit selection before replacement pass"); }
+            });
+            assert_eq!(result, [(true, true, true), (false, fenced, false)],
+                "replacement tab {replacement}, same visit {same_visit}");
+            let ink = output.shapes.iter().find_map(|c| match &c.shape {
+                Shape::Rect(r) if r.rect == ink => Some(r.fill),
+                _ => None,
+            });
+            assert_eq!(ink, Some(egui::Color32::BLUE));
+            assert!(ctx.data(|data| data.get_temp::<Option<Pending>>(key).flatten().is_none()));
+
+            let mut blocked = false;
+            paint(1.14, vec![tap(true), tap(false)], &mut |ui| {
+                blocked = BodyPaint::begin(ui, key, Some(visit), None,
+                    view, view, 1.14, replacement, None, true).1;
+            });
+            assert!(!blocked, "the retired pass must not block a fresh next-frame tap");
+        }
+    }
+
+
     #[test]
     fn m48j_tab_reverse_releases_snapshot_after_its_last_paint() {
         let ctx = Context::default();

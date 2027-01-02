@@ -562,4 +562,75 @@ mod tests {
             assert!(output[FRAME..].iter().all(|&s| s == SENTINEL));
         }
     }
+
+    #[test]
+    fn m57f_codec_malformed_short_packet_cannot_replace_loss_or_resume_pcm() {
+        const SENTINEL: f32 = 9.0;
+        // Two equal-length frames require an even payload size. The TOC
+        // alone suggests an ordinary 20 ms total, but the decoder must
+        // reject the one-byte payload rather than report PCM or run PLC.
+        let malformed = [0x01, 0x55];
+        assert_eq!(packet_sample_count(&malformed), Some(FRAME));
+
+        let mut encoder = Encoder::new().unwrap();
+        let (mut decoder, mut reference) = (Decoder::new().unwrap(), Decoder::new().unwrap());
+        let mut packet = [0u8; MAX_PACKET_BYTES];
+        let mut pcm = [SENTINEL; MAX_DECODED + 1];
+        let mut expected = pcm;
+
+        for tick in 0..4 {
+            let n = encoder.encode(&synthetic_speech(tick), &mut packet).unwrap();
+            assert_eq!(decoder.decode(&packet[..n], &mut pcm).unwrap(), FRAME);
+            assert_eq!(reference.decode(&packet[..n], &mut expected).unwrap(), FRAME);
+            assert_eq!(pcm, expected);
+        }
+        assert!(rms(&pcm[..FRAME]) > 0.0);
+        let previous = pcm;
+        assert!(decoder.decode(&malformed, &mut pcm).is_err());
+        assert_eq!(pcm, previous, "failed ordinary decode published PCM");
+        assert!(decoder.recover(&malformed, &mut pcm).is_err());
+        assert_eq!(pcm, previous, "failed recovery published PCM");
+        assert_eq!(m49g_last_decoded_samples(&mut decoder), FRAME);
+
+        // A missing 20 ms frame advances only the sender. The following
+        // valid 2.5 ms CELT packet has no FEC; its recovery must match PLC.
+        encoder.encode(&synthetic_speech(4), &mut packet).unwrap();
+        let short = &synthetic_speech(5)[..FRAME / 8];
+        // SAFETY: a legal mono frame and independent writable packet
+        // storage, with the uniquely owned encoder used by this test.
+        let len = unsafe {
+            sys::opus_encode_float(
+                encoder.0,
+                short.as_ptr(),
+                short.len() as c_int,
+                packet.as_mut_ptr(),
+                packet.len() as c_int,
+            )
+        };
+        assert!((1..=packet.len() as c_int).contains(&len));
+        let next = &packet[..len as usize];
+        assert_eq!(packet_sample_count(next), Some(short.len()));
+        pcm.fill(SENTINEL);
+        expected.fill(SENTINEL);
+        assert_eq!(decoder.recover(next, &mut pcm).unwrap(), FRAME);
+        assert_eq!(reference.conceal(&mut expected).unwrap(), FRAME);
+        assert_eq!(pcm, expected, "malformed packet affected concealment or its tail");
+        assert!(pcm[FRAME..].iter().all(|&s| s == SENTINEL));
+
+        // Reuse the exact same buffer with the old 20 ms samples still in
+        // it. Only the returned 2.5 ms prefix is newly valid PCM.
+        let concealed = pcm;
+        assert_eq!(decoder.decode(next, &mut pcm).unwrap(), short.len());
+        assert_eq!(reference.decode(next, &mut expected).unwrap(), short.len());
+        assert_eq!(pcm, expected);
+        assert_eq!(&pcm[short.len()..], &concealed[short.len()..]);
+
+        let n = encoder.encode(&synthetic_speech(6), &mut packet).unwrap();
+        assert_eq!(decoder.decode(&packet[..n], &mut pcm).unwrap(), FRAME);
+        assert_eq!(reference.decode(&packet[..n], &mut expected).unwrap(), FRAME);
+        assert_eq!(pcm, expected);
+        assert!(pcm[..FRAME].iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        assert!(pcm[FRAME..].iter().all(|&s| s == SENTINEL));
+    }
+
 }

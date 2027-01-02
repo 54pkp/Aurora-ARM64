@@ -399,9 +399,35 @@ impl LiveVeils {
         self.entries.iter().map(|(_, entry)| entry.rect).collect()
     }
 
-    fn push(&mut self, mut entry: RootDialogVeil) {
-        entry.order = self.entries.last().map_or(0, |(_, old)| old.order + 1);
-        self.entries.push((self.key, entry));
+    fn push(&mut self, entry: RootDialogVeil) {
+        self.push_at(entry, None);
+    }
+
+    fn push_at(&mut self, mut entry: RootDialogVeil, prior_order: Option<u64>) {
+        entry.order = prior_order.unwrap_or_else(|| self.entries.last().map_or(0, |(_, old)| old.order + 1));
+        let index = self.entries.partition_point(|(_, old)| old.order < entry.order);
+        self.entries.insert(index, (self.key, entry));
+    }
+
+    fn previous_slot_order(&self, p: &Painter, slots: [egui::layers::ShapeIdx; 2]) -> Option<u64> {
+        self.entries.iter().find(|(family, entry)| {
+            *family == self.key && entry.layer == p.layer_id() && entry.slots == Some(slots)
+        }).map(|(_, entry)| entry.order)
+    }
+
+    fn permits_d01_blur(&self, rect: Rect, layer: egui::LayerId,
+        replacement: Option<([egui::layers::ShapeIdx; 2], u64)>) -> bool
+    {
+        self.entries.iter().all(|(_, entry)| {
+            !entry.rect.intersect(rect).is_positive() || replacement.is_some_and(|(slots, order)| {
+                // Rewriting an already owned slot does not move it to the end of
+                // the paint list. A later dim-only entry cannot have tinted its
+                // source. Never resample a preceding veil or duplicate a blur.
+                entry.layer == layer && entry.order > order
+                    && entry.shapes.marker.is_none() && entry.shapes.veil.0 > slots[1].0
+                    && entry.slots.is_none_or(|other| other[0].0 > slots[1].0)
+            })
+        })
     }
 
     fn rebuild(&mut self, ctx: &egui::Context) {
@@ -509,6 +535,7 @@ fn paint_d01_backdrop_guarded(
 ) {
     let ctx = painter.ctx();
     let mut live = LiveVeils::load(ctx, d01_veil_key(ctx));
+    let replacement = slots.and_then(|slots| live.previous_slot_order(painter, slots).map(|order| (slots, order)));
     if let Some(slots) = slots {
         if !live.take_slots(painter, slots) {
             ctx.request_repaint();
@@ -533,9 +560,9 @@ fn paint_d01_backdrop_guarded(
     };
     let sigma_points = D01_BLUR_CSS_PX * points_per_css_px * e;
     let mut marker = None;
-    // A partially covered request may own new dim-only strips, never a
-    // second blur over the old aperture. Preserve the original transport.
-    if is_uncovered(clipped, &live.covers()) && p.opacity() >= 0.999
+    // A covered request can only keep a blur in its original, earlier
+    // reservation when no overlapping blur has already been submitted.
+    if live.permits_d01_blur(clipped, p.layer_id(), replacement) && p.opacity() >= 0.999
         && p.is_visible() && sigma_points.is_finite() && sigma_points > 0.0
     {
         if let Some(callback) = callback(BackdropBlur {
@@ -553,7 +580,7 @@ fn paint_d01_backdrop_guarded(
     if let Some(receipt) = RootDialogVeil::capture(&p, clipped, alpha,
         BackdropShapes { marker, veil }, slots, extra)
     {
-        live.push(receipt);
+        live.push_at(receipt, replacement.map(|(_, order)| order));
         live.rebuild(ctx);
     }
     live.save(ctx);
@@ -1023,6 +1050,118 @@ pub(crate) mod veil_evidence {
 mod tests {
     use super::*;
     use crate::test_textures::FrameTextures;
+
+
+    #[test]
+    fn m57e_reserved_dialog_repaint_keeps_blur_before_later_dim_only_glass() {
+        let root = Rect::from_min_max(egui::pos2(4.0, 7.0), egui::pos2(84.0, 67.0));
+        let clip = root.shrink(2.0);
+        let request = Rect::from_min_max(egui::pos2(10.0, 12.0), egui::pos2(61.0, 61.0));
+        let glass = Rect::from_min_max(egui::pos2(20.0, 16.0), egui::pos2(67.0, 64.0));
+        for has_transport in [true, false] {
+            let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
+            let raw = || {
+                let mut raw = egui::RawInput { screen_rect: Some(root), ..Default::default() };
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.5);
+                raw
+            };
+            let make = |blur| has_transport.then(|| Arc::new(blur) as Arc<DrawCallback>);
+            let mut out = ctx.run_ui(raw(), |ui| {
+                let p = ui.painter().with_clip_rect(clip);
+                let slots = [p.add(egui::Shape::Noop), p.add(egui::Shape::Noop)];
+                paint_dialog_backdrop_at(&p, request, 1.0, 1.0, Some(slots), make);
+                paint_launcher_body_glass_dim(&p, glass, 1.0);
+                paint_dialog_backdrop_at(&p, request, 1.5, 1.0, Some(slots), make);
+            });
+            textures.finish(&mut out);
+            let parts = veil_evidence::parts(&ctx, &out, |_, _, _| true);
+            veil_evidence::assert_coverage(&parts, root, &[(request, 217), (glass, 179)]);
+            // The overlap belongs to the reserved dialog ink, not the later
+            // glass slot. Compare the actual paint-list positions.
+            let overlap = request.intersect(glass).center();
+            let glass_only = egui::pos2(65.0, 49.0);
+            let ink_index = |point| parts.iter().find(|(_, rect, _, _)| rect.contains(point))
+                .map(|part| (part.0, part.3)).unwrap();
+            let (overlap_idx, overlap_alpha) = ink_index(overlap);
+            let (glass_idx, glass_alpha) = ink_index(glass_only);
+            assert_eq!((overlap_alpha, glass_alpha), (217, 179));
+            assert!(overlap_idx < glass_idx, "replacement must retain its actual earlier paint position");
+            let markers: Vec<_> = out.shapes.iter().enumerate().filter_map(|(i, entry)| {
+                if let egui::Shape::Callback(mark) = &entry.shape {
+                    Some((i, entry.clip_rect, mark))
+                } else { None }
+            }).collect();
+            assert_eq!(markers.len(), usize::from(has_transport));
+            if let Some((idx, scissor, mark)) = markers.first().copied() {
+                assert_eq!((mark.rect, scissor), (request, request));
+                assert!(parts.iter().all(|(i, rect, _, _)| *i > idx || !rect.intersect(request).is_positive()));
+                let blur = *mark.callback.downcast_ref::<BackdropBlur>().unwrap();
+                assert_eq!(blur.sigma_points(), 4.5);
+                let k = blur.kernel(out.pixels_per_point).unwrap();
+                assert!(k.preserve_destination_alpha);
+                let mut rgba: Vec<_> = (0..128 * 104).flat_map(|i| {
+                    let val = if (i / 128 + i % 128) % 2 == 0 { 28 } else { 208 };
+                    [val, 11, 13, (i % 251) as u8]
+                }).collect();
+                let before = rgba.clone();
+                let px = Rect::from_min_max(
+                    (mark.rect.min.to_vec2() * out.pixels_per_point).to_pos2(),
+                    (mark.rect.max.to_vec2() * out.pixels_per_point).to_pos2(),
+                );
+                assert!(blur_rgba8(&mut rgba, 128, 104, px, &k));
+                assert_ne!(rgba, before);
+                assert!(rgba.chunks_exact(4).zip(before.chunks_exact(4)).all(|(a, b)| a[3] == b[3]));
+                assert_eq!(&rgba[..4], &before[..4]);
+            }
+
+            let mut closed = ctx.run_ui(raw(), |ui| {
+                let p = ui.painter().with_clip_rect(clip);
+                paint_launcher_body_glass_dim(&p, glass, 1.0);
+            });
+            textures.finish(&mut closed);
+            let parts = veil_evidence::parts(&ctx, &closed, |_, _, _| true);
+            veil_evidence::assert_coverage(&parts, root, &[(glass, 179)]);
+            assert!(!closed.shapes.iter().any(|s| matches!(s.shape, egui::Shape::Callback(_))));
+        }
+    }
+
+
+    #[test]
+    fn m57e_reserved_repaint_wont_resample_earlier_ink_or_duplicate_a_later_blur() {
+        let xy = egui::pos2;
+        let root = Rect::from_min_max(xy(0.0, 0.0), xy(90.0, 70.0));
+        let old = Rect::from_min_max(xy(5.0, 10.0), xy(28.0, 56.0));
+        let new = Rect::from_min_max(xy(5.0, 10.0), xy(53.0, 56.0));
+        let glass = Rect::from_min_max(xy(33.0, 14.0), xy(72.0, 62.0));
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let make = |blur| Some(Arc::new(blur) as Arc<DrawCallback>);
+        for earlier_dim in [true, false] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(root), ..Default::default() }, |ui| {
+                let p = ui.painter();
+                if earlier_dim {
+                    paint_launcher_body_glass_dim(p, glass, 1.0);
+                }
+                let slots = [p.add(egui::Shape::Noop), p.add(egui::Shape::Noop)];
+                paint_dialog_backdrop_at(p, old, 1.0, 1.0, Some(slots), make);
+                if !earlier_dim {
+                    paint_launcher_qam_backdrop(p, glass, glass.right(), 1.0, 1.0, make);
+                }
+                paint_dialog_backdrop_at(p, new, 1.5, 1.0, Some(slots), make);
+            });
+            textures.finish(&mut out);
+            let parts = veil_evidence::parts(&ctx, &out, |_, _, _| true);
+            veil_evidence::assert_coverage(&parts, root, &[(new, 217), (glass, 179)]);
+            let markers: Vec<_> = out.shapes.iter().filter_map(|entry| match &entry.shape {
+                egui::Shape::Callback(mark) => Some((entry.clip_rect, mark.rect)),
+                _ => None,
+            }).collect();
+            let expected = if earlier_dim { vec![] } else { vec![(glass, glass)] };
+            assert_eq!(markers, expected);
+        }
+    }
+
 
     fn m40u_alpha_at(shapes: &[egui::epaint::ClippedShape], point: egui::Pos2) -> Vec<u8> {
         fn collect(shape: &egui::Shape, point: egui::Pos2, out: &mut Vec<u8>) {

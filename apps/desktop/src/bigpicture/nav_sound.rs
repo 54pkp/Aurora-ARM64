@@ -1904,6 +1904,97 @@ use crate::test_textures::FrameTextures;
 
 
     #[test]
+    fn m57e_mapped_repeat_disabled_target_back_and_next_valid_action_are_distinct() {
+        use egui::{Event, Key, Modifiers, PointerButton, Rect, Sense, pos2, vec2};
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let ids = [egui::Id::new("m57e-origin"), egui::Id::new("m57e-disabled"),
+            egui::Id::new("m57e-next"), egui::Id::new("m57e-overlay-tail")];
+        let row = |i| Rect::from_min_size(pos2(30.0, 25.0 + i as f32 * 44.0), vec2(180.0, 38.0));
+        let key = |key, pressed, repeat| Event::Key {
+            key, physical_key: None, pressed, repeat, modifiers: Modifiers::NONE,
+        };
+        let disabled = row(1).center();
+        let point = |pressed| Event::PointerButton {
+            pos: disabled, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        // The fixture represents the already-mapped direction and settled
+        // focus reported by the parent. It never reads a controller or plays
+        // audio. Disabled target admission is the actual egui response.
+        let mut focus = ids[0];
+        let mut overlay = true;
+        let (_, cues) = record_test_cues(|| {
+            for (step, (events, proposed, root_repeat_fenced, expected)) in [
+                (vec![], 0, false, None),
+                (vec![key(Key::ArrowDown, true, false)], 1, false, None),
+                (vec![key(Key::ArrowDown, true, true), Event::PointerMoved(disabled), point(true)], 1, false, None),
+                (vec![key(Key::ArrowDown, true, true), point(false), Event::PointerGone], 2, false, Some(Cue::FocusMove)),
+                (vec![key(Key::ArrowDown, true, true)], 2, false, None),
+                (vec![key(Key::ArrowDown, true, true), key(Key::Escape, true, false)], 3, false, Some(Cue::Back)),
+                (vec![key(Key::Escape, false, false), key(Key::ArrowDown, true, true)], 2, true, None),
+                (vec![key(Key::ArrowDown, false, false)], 0, true, None),
+                (vec![key(Key::ArrowDown, true, false)], 2, false, Some(Cue::FocusMove)),
+                (vec![key(Key::ArrowDown, false, false), key(Key::Enter, true, false)], 2, false, Some(Cue::Confirm)),
+            ].into_iter().enumerate() {
+                let n = CAPTURED_CUES.with(|slot| slot.borrow().as_ref().unwrap().len());
+                let mut frame = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 280.0))),
+                    time: Some(1.0 + step as f64 * 0.1), focused: true, events, ..Default::default()
+                }, |ui| {
+                    let context = ui.ctx().clone();
+                    let ctx = &context;
+                    begin_reader_feedback(ctx);
+                    {
+                        let _frame = input_frame(ctx);
+                        let policy = set_input_policy(ctx, audible());
+                        let responses = ids.iter().enumerate().map(|(i, id)| {
+                            ui.add_enabled_ui(i != 1, |ui| ui.interact(row(i), *id, Sense::click())).inner
+                        }).collect::<Vec<_>>();
+                        assert!(!responses[1].enabled());
+                        assert!(!responses[1].clicked(), "disabled pointer release cannot own Confirm");
+                        assert!(!play_input_cue(ctx, Cue::Confirm, responses[1].enabled()));
+                        let before = focus;
+                        let directional = ctx.input(|i| i.key_pressed(Key::ArrowDown)) && !root_repeat_fenced;
+                        if directional && responses[proposed].enabled() {
+                            focus = ids[proposed];
+                        }
+                        // A direction may exist without an accepted focus change.
+                        // Two readers of one action use the real per-frame cue mask.
+                        if verified_focus_move(directional, directional, Some(before), Some(focus)) {
+                            assert!(play_input_cue(ctx, Cue::FocusMove, policy.allows_playback()));
+                            assert!(!play_with_policy(Cue::FocusMove, policy));
+                        }
+                        if ctx.input(|i| i.key_pressed(Key::Escape)) && overlay {
+                            assert!(play_input_cue(ctx, Cue::Back, true));
+                            assert!(!play_with_policy(Cue::Back, policy));
+                            overlay = false;
+                            focus = ids[0]; // parent restore is not a second action
+                            seal_input_handoff(ctx);
+                            assert!(!play_input_cue(ctx, Cue::FocusMove, true));
+                            assert!(!play_with_policy(Cue::Confirm, policy));
+                        }
+                        if ctx.input(|i| i.key_pressed(Key::Enter)) && !overlay
+                            && responses[proposed].enabled() && focus == ids[proposed] {
+                            assert!(play_input_cue(ctx, Cue::Confirm, true));
+                            assert!(!play_generic_focus_confirm(ctx));
+                        }
+                    }
+                    finish_reader_feedback(ctx, true, false);
+                    finish_reader_feedback(ctx, true, false);
+                });
+                textures.finish(&mut frame);
+                CAPTURED_CUES.with(|slot| {
+                    let expected = expected.into_iter().collect::<Vec<_>>();
+                    assert_eq!(&slot.borrow().as_ref().unwrap()[n..], expected.as_slice(),
+                        "logical frame {step}: no disabled/boundary/retired repeat cue or doubled Back");
+                });
+            }
+        });
+        assert_eq!(focus, ids[2]);
+        assert_eq!(cues, [Cue::FocusMove, Cue::Back, Cue::FocusMove, Cue::Confirm]);
+    }
+
+    #[test]
     fn m49u_retained_feedback_after_touch_release_and_held_pad_boundary() {
         use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
         let ctx = egui::Context::default();

@@ -5142,6 +5142,115 @@ mod tests {
     }
 
     #[test]
+    fn m57l_reattach_consumes_only_current_launch_receipt_across_small_view_and_off() {
+        use std::time::Duration;
+        // Local cadence instances exercise the actual cost policy only. The
+        // native owner decides when a target ends and allocates its policy.
+        let mut outgoing = level::PassiveHudCadence::default();
+        outgoing.observe(Duration::from_millis(40));
+        outgoing.observe(Duration::from_millis(4));
+        assert_eq!(outgoing.interval(), Duration::from_millis(500));
+        let mut incoming = level::PassiveHudCadence::default();
+        assert_eq!(incoming.interval(), level::PASSIVE_HUD_SAMPLE);
+        incoming.observe(Duration::from_millis(4));
+        assert_eq!(incoming.interval(), level::PASSIVE_HUD_SAMPLE);
+        // The new target's cheap sample must neither inherit nor clear A's debt.
+        assert_eq!(outgoing.interval(), Duration::from_millis(500));
+        outgoing.observe(Duration::from_millis(4));
+        assert_eq!(outgoing.interval(), level::PASSIVE_HUD_SAMPLE);
+
+        let a = (42, 71);
+        let b = (42, 72); // same game, different launch
+        let c = (43, 73);
+        let observation = |launch, mfps| HudObservation {
+            launch, native_mfps: Some(mfps), output_mfps: None,
+            generated: None, direct: None, upscale: UpscaleReadout::default(),
+        };
+        let old = observation(a, 173_000);
+        let fresh = observation(b, 61_000);
+        let foreign = observation(c, 37_000);
+        let snapshot = sample_snapshot();
+        let missing = PerfHudSnapshot::default();
+        let plate = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
+        for level in PerfOverlayLevel::ALL.into_iter().filter(|l| l.is_visible()) {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            for (step, (launch, requested, staged, ppp, size, expected)) in [
+                (a, level, Some(old), 1.0, vec2(960.0, 540.0), Some("173")),
+                (a, PerfOverlayLevel::Off, Some(old), 1.0, vec2(960.0, 540.0), None),
+                // Off did not consume the preceding frame's staging. The
+                // reattached same-AppId launch must not inherit that receipt.
+                (a, level, None, 1.5, vec2(480.0, 270.0), Some(MISSING_METRIC)),
+                // Same AppId and launch also needs an independent observation after a gap.
+                (b, level, None, 1.5, vec2(480.0, 270.0), Some(MISSING_METRIC)),
+                // Even a current-frame receipt for A does not belong to B.
+                (b, level, Some(old), 1.5, vec2(480.0, 270.0), Some(MISSING_METRIC)),
+                (b, level, Some(fresh), 1.5, vec2(480.0, 270.0), Some("61")),
+                // One-shot receipt cannot stand in for a later observation.
+                (b, level, None, 1.5, vec2(480.0, 270.0), Some(MISSING_METRIC)),
+                (c, level, Some(fresh), 1.0, vec2(960.0, 540.0), Some(MISSING_METRIC)),
+                (c, level, Some(foreign), 1.0, vec2(960.0, 540.0), Some("37")),
+                (c, PerfOverlayLevel::Off, None, 1.0, vec2(960.0, 540.0), None),
+            ].into_iter().enumerate() {
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), size);
+                let mut raw = egui::RawInput { screen_rect: Some(screen),
+                    time: Some(1.0 + step as f64 * 0.25), ..Default::default() };
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+                let mut layout = None;
+                let mut viewport = Rect::NOTHING;
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let ctx = ui.ctx();
+                    viewport = ctx.content_rect().intersect(ui.clip_rect());
+                    super::super::level_hud::publish_native_passive_text_factor(ctx, 1.0);
+                    if let Some(receipt) = staged {
+                        stage_standalone_observation(ctx, Some(receipt));
+                    }
+                    layout = if requested == PerfOverlayLevel::Off {
+                        // Exercise the explicit off path without consuming
+                        // the staging slot across the no-paint frame.
+                        paint_perf_hud_for_managed_game(ctx, requested, &missing, HudCorner::BottomRight, launch)
+                    } else {
+                        with_native_passive_hud_paint(ui, None, None, || {
+                            paint_with_staged_observation(ctx, || {
+                                paint_perf_hud_for_managed_game(ctx, requested,
+                                    if step == 0 { &snapshot } else { &missing },
+                                    HudCorner::BottomRight, launch)
+                            })
+                        })
+                    };
+                });
+                textures.with_frame(&mut out, |_, out| {
+                    let plates: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                        Shape::Rect(r) if r.fill == plate => Some((r.rect, shape.clip_rect)),
+                        _ => None,
+                    }).collect();
+                    let ink: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                        Shape::Text(t) => Some(t.galley.text()), _ => None,
+                    }).collect();
+                    let Some(want) = expected else {
+                        assert!(layout.is_none() && plates.is_empty() && ink.is_empty());
+                        return;
+                    };
+                    let panel = layout.as_ref().expect("visible level fits the current positive viewport");
+                    assert_eq!(panel.level, requested);
+                    assert!(viewport.expand(0.002).contains_rect(panel.panel_rect));
+                    assert_eq!(plates, [(panel.panel_rect, panel.panel_rect)]);
+                    assert!(ink.contains(&want), "launch {launch:?} step {step} level {level:?}: {ink:?}");
+                    if step != 0 {
+                        assert!(!ink.contains(&"173"));
+                        if launch == c { assert!(!ink.contains(&"61")); }
+                        assert!(panel.sparkline_rect.is_none(), "outgoing frame history cannot appear in a new target's empty snapshot");
+                    }
+                    let meshes = ctx.tessellate(out.shapes.clone(), out.pixels_per_point);
+                    assert!(meshes.iter().any(|p| p.clip_rect == panel.panel_rect
+                        && matches!(&p.primitive, egui::epaint::Primitive::Mesh(m)
+                        if m.vertices.iter().any(|v| v.color == plate))));
+                });
+            }
+        }
+    }
+
+    #[test]
     fn m42b_managed_hud_rolling_level_clip_off_and_foreign_reopen() {
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();

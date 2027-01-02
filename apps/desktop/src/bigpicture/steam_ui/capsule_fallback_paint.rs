@@ -213,6 +213,7 @@ pub(super) fn paint_missing_home_capsule_title(
     let p = p.with_clip_rect(clip);
     // Reserve at most two whole rows and do not change the ordinary font
     // when it fits. Retry only tight geometries, with a bounded font search.
+    let mut punctuation_only = None;
     for _ in 0..4 {
         let mut row_height = p.fonts_mut(|fonts| fonts.row_height(&font));
         if !(row_height.is_finite() && row_height > 0.0) {
@@ -224,18 +225,28 @@ pub(super) fn paint_missing_home_capsule_title(
         }
 
         let one = paint::layout_line(&p, title, font.clone(), ink, bounds.width());
-        if one.elided && 2.0 * row_height <= bounds.height() {
-            let two = paint::wrapped_galley(&p, title, font.clone(), ink, bounds.width(), 2);
-            if let Some(anchor) = missing_capsule_title_anchor(&p, bounds, &two) {
-                paint::line_galley(&p, anchor, Align2::CENTER_CENTER, title, two, ink);
-                return;
+        let two = (one.elided && 2.0 * row_height <= bounds.height())
+            .then(|| paint::wrapped_galley(&p, title, font.clone(), ink, bounds.width(), 2));
+        for galley in two.into_iter().chain(std::iter::once(one)) {
+            if let Some(anchor) = missing_capsule_title_anchor(&p, bounds, &galley) {
+                // Layout retains the input string even when paint contains
+                // only the overflow marker. Retry to keep some title ink.
+                let has_title_ink = !galley.elided || galley.rows.iter().any(|row| {
+                    row.glyphs.iter().any(|g| g.chr != '…' && !g.chr.is_whitespace())
+                });
+                if has_title_ink {
+                    paint::line_galley(&p, anchor, Align2::CENTER_CENTER, title, galley, ink);
+                    return;
+                }
+                // Preserve the largest fitting marker if no tried size can
+                // fit a distinguishable prefix at this extreme card width.
+                punctuation_only.get_or_insert((anchor, galley));
             }
         }
-        if let Some(anchor) = missing_capsule_title_anchor(&p, bounds, &one) {
-            paint::line_galley(&p, anchor, Align2::CENTER_CENTER, title, one, ink);
-            return;
-        }
         font.size *= 0.875;
+    }
+    if let Some((anchor, galley)) = punctuation_only {
+        paint::line_galley(&p, anchor, Align2::CENTER_CENTER, title, galley, ink);
     }
 }
 
@@ -316,6 +327,11 @@ mod w53_m46q_capsule_title_ink_tests {
             assert!(text.next().is_none());
             assert_eq!(ink_clip, clip);
             assert!(expected_rows.contains(&shape.galley.rows.len()));
+            let first = title.chars().next().expect("fixture has a title");
+            assert!(
+                shape.galley.rows.iter().any(|row| row.glyphs.iter().any(|g| g.chr == first)),
+                "retained galley source text is not proof that title ink survived elision: {title:?} @ {ppp}, {size:?}",
+            );
             let layout = (shape.pos, shape.galley.rect, shape.galley.elided);
             assert_eq!(
                 *reference.get_or_insert(layout),
@@ -374,6 +390,17 @@ mod w53_m46q_capsule_title_ink_tests {
         let title = "好友正在玩";
         for ppp in [1.0, 1.42, 1.5] {
             check_title_ink(title, vec2(52.0, 77.0), 24.0, ppp, 2..=2, true);
+        }
+    }
+
+    #[test]
+    fn w53_m57e_tight_missing_capsule_keeps_a_real_title_prefix() {
+        // At 150%, an 81pt reveal-height cap can shrink Home's 2:3 card
+        // to 54x81pt. Its 15pt inset leaves 24x51pt for 24pt semibold.
+        // A centered ellipsis fits but is not the game's title.
+        let title = "好友正在玩好友正在玩好友正在玩";
+        for ppp in [1.0, 1.42, 1.5, 2.25] {
+            check_title_ink(title, vec2(24.0, 51.0), 24.0, ppp, 1..=2, true);
         }
     }
 
