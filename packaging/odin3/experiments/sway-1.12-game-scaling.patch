@@ -104,7 +104,7 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  	odin_capture_revalidate();
  	struct sway_output *output =
  		wl_container_of(listener, output, frame);
-@@ -478,6 +488,7 @@
+@@ -480,6 +490,7 @@
  	struct wlr_output_event_present *output_event = data;
  
 +	odin_scaling_present(output, output_event->commit_seq, output->enabled && output_event->presented);
@@ -1654,7 +1654,7 @@ new file mode 100644
 diff --git a/include/sway/output.h b/include/sway/output.h
 --- a/include/sway/output.h
 +++ b/include/sway/output.h
-@@ -74,4 +74,7 @@
+@@ -75,6 +75,9 @@
  	struct odin_drm_flip { uint32_t seq, flags; } odin_drm_flip;
  	bool allow_tearing;
  	bool hdr;
@@ -1662,6 +1662,8 @@ diff --git a/include/sway/output.h b/include/sway/output.h
 +	uint32_t scale_restore_ticket, scale_early_seq;
 +	bool scale_restore_build, scale_early_shown;
  };
+ 
+ struct sway_output_non_desktop {
 diff --git a/sway/odin_menu.c b/sway/odin_menu.c
 --- a/sway/odin_menu.c
 +++ b/sway/odin_menu.c
