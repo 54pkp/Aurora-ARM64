@@ -1315,4 +1315,131 @@ mod w37_tab_band_tests {
         let view = Rect::from_min_size(pos2(35.0, 40.0), vec2(0.0, 32.0));
         assert_eq!(detail_tab_content_span(view, 1.5), (35.0, 0.0));
     }
+    #[test]
+    fn m54y_detail_localized_suffix_ink_and_direct_hit_lanes() {
+        use egui::epaint::Shape;
+        let labels = [
+            "Aktivit\u{e4}ten deiner Freundesliste",
+            "Tus logros y contenido adicional",
+            "\u{421}\u{43e}\u{43e}\u{431}\u{449}\u{435}\u{441}\u{442}\u{432}\u{43e} \u{438}\u{433}\u{440}\u{43e}\u{43a}\u{43e}\u{432}",
+            "Informations suppl\u{e9}mentaires du jeu",
+        ];
+        let tabs = std::array::from_fn::<_, 4, _>(|i| SpTabItem {
+            id: Id::new(labels[i]),
+            label: labels[i],
+            count: [Some(12345), Some(678), None, None][i],
+            unread_dot: false,
+        });
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(2800.0, 400.0));
+        for scale in [1.42_f32, 1.5] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(scale);
+            for width in [2600.0, 660.0] {
+                let strip = Rect::from_min_size(pos2(20.0, 60.0), vec2(width, 58.0 * scale));
+                let mut frame = |events: Vec<egui::Event>, clip: Rect, focus: usize| {
+                    let mut lanes = Vec::new();
+                    let mut clicked = Vec::new();
+                    let mut receipt = false;
+                    let mut out = ctx.run_ui(
+                        egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                        |ui| {
+                            let p = ui.painter().clone();
+                            receipt = paint_detail_tab_strip(
+                                &p, strip, clip, &tabs, 0, GlyphFamily::SteamDeck,
+                                DetailTabStyle { scale, high_contrast: false, native_rail: true },
+                                Some(SpTabAddon { index: 3, icon: icons::CHECK, color: SpPalette::BLUE_8 }),
+                                |i, lane, effective| {
+                                    let direct = lane.intersect(effective);
+                                    if direct.is_positive() &&
+                                        ui.interact(direct, tabs[i].id, egui::Sense::click()).clicked() {
+                                        clicked.push(i);
+                                    }
+                                    lanes.push(lane);
+                                    TabState { focused: i == focus, glow: 0.0 }
+                                },
+                            );
+                        },
+                    );
+                    crate::test_textures::finish_frame(&ctx, &mut out);
+                    (lanes, clicked, receipt, out.shapes)
+                };
+                let (lanes, _, receipt, shapes) = frame(vec![], strip, 2);
+                assert_eq!(lanes.len(), 4);
+                for (i, lane) in lanes.iter().enumerate() {
+                    assert!(strip.contains_rect(*lane) && lane.width() >= paint::MIN_HIT_TARGET_PX);
+                    if i > 0 { assert!(lanes[i - 1].right() < lane.left()); }
+                }
+                let labels_upper = labels.map(str::to_uppercase);
+                let find_text = |value: &str| -> Option<(Rect, Rect)> {
+                    shapes.iter().find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.job.text == value => Some((
+                            s.clip_rect,
+                            t.galley.mesh_bounds.translate(t.pos.to_vec2()).intersect(s.clip_rect),
+                        )),
+                        _ => None,
+                    })
+                };
+                let badge = shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Circle(c) if c.fill == SpPalette::BLUE_8 &&
+                        (c.radius - 9.25 * scale).abs() < 0.01 => Some((
+                            s.clip_rect, Rect::from_center_size(c.center, vec2(c.radius * 2.0, c.radius * 2.0)),
+                        )),
+                    _ => None,
+                });
+                let active = shapes.iter().filter(|s| matches!(&s.shape,
+                    Shape::Rect(r) if r.fill == SpPalette::SURFACE_TRANSLUCENT_15 &&
+                        r.rect.center() == lanes[0].center() &&
+                        (r.rect.height() - 34.0 * scale).abs() < 0.1)).count();
+                assert_eq!(active, 1, "active detail pill survives independent controller focus");
+                let focus = shapes.iter().filter(|s| matches!(&s.shape,
+                    Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG &&
+                        r.rect.center() == lanes[2].center() &&
+                        (r.rect.height() - 34.0 * scale).abs() < 0.1)).count();
+                assert_eq!(focus, 1);
+                for i in 0..4 {
+                    let (label_clip, _) = find_text(&labels_upper[i]).expect("localized label shape");
+                    assert!(lanes[i].contains_rect(label_clip));
+                    if let Some(value) = tabs[i].count {
+                        if let Some((count_clip, count_ink)) = find_text(&value.to_string()) {
+                            assert!(lanes[i].contains_rect(count_clip));
+                            assert!(count_ink.is_positive() && label_clip.right() <= count_ink.left());
+                        } else {
+                            assert!(width < 1000.0, "wide tabs must render the count");
+                        }
+                    }
+                    if i == 3 {
+                        if let Some((badge_clip, badge_rect)) = badge {
+                            assert!(lanes[i].contains_rect(badge_clip));
+                            assert!(badge_clip.contains_rect(badge_rect));
+                            assert!(label_clip.right() <= badge_rect.left());
+                        } else {
+                            assert!(width < 1000.0, "wide tabs must render verified status art");
+                        }
+                    }
+                }
+                if width > 1000.0 { assert!(receipt, "complete active title should be observable"); }
+                let cut = Rect::from_min_max(pos2(lanes[0].center().x, strip.top()), strip.max);
+                let (now, _, cropped, _) = frame(vec![], cut, 1);
+                assert_eq!(now, lanes, "crop and focus cannot recenter registered geometry");
+                assert!(!cropped, "half-hidden active title cannot claim complete visible text");
+                let pointer = |pos, pressed| egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                for (point, expect) in [
+                    (pos2(lanes[0].left() + 1.0, lanes[0].center().y), None),
+                    (lanes[1].center(), Some(1)),
+                    (lanes[3].center(), Some(3)),
+                ] {
+                    frame(vec![egui::Event::PointerMoved(point)], cut, 2);
+                    assert!(frame(vec![pointer(point, true)], cut, 2).1.is_empty());
+                    let (next, clicks, _, _) = frame(vec![pointer(point, false)], cut, 3);
+                    assert_eq!(next, lanes);
+                    assert_eq!(clicks, expect.into_iter().collect::<Vec<_>>());
+                }
+            }
+        }
+    }
+
+
 }

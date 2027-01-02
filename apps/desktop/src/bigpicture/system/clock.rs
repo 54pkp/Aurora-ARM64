@@ -287,4 +287,43 @@ mod tests {
         ));
         assert!(!sample_is_current(wake, current.utc_minute, current.window));
     }
+
+    #[test]
+    fn m55e_future_attempt_cannot_hide_cross_zone_midnight_recheck() {
+        let now = Instant::now();
+        let wall = 86_400 - 32;
+        let old = Reading::from_offset(wall, 0).unwrap();
+        let key = |reading: &Reading| Some((reading.utc_minute, reading.window));
+        let obsolete_at = now + Duration::from_secs(1);
+
+        // After an anomalous monotonic regression, an old attempt falls in
+        // the future. The wall-clock key can still match even though the
+        // user's timezone has changed; it is not a freshness certificate.
+        let wake_wall = wall + 1;
+        assert!(sample_is_current(wake_wall, old.utc_minute, old.window));
+        assert_eq!(age_remaining(now, obsolete_at, MAX_AGE), None);
+        assert!(should_read(wake_wall, key(&old), Some(obsolete_at), now));
+
+        let read = Reading::from_offset(wake_wall, 30).unwrap();
+        assert_eq!(read.utc_minute, old.utc_minute);
+        assert_eq!(read.label, "23:59");
+        assert_eq!(read.window.1 - wake_wall, 1);
+        assert!(!should_read(wake_wall, key(&read), Some(now), now));
+
+        let next_wall = wake_wall + 1;
+        let next = now + Duration::from_secs(1);
+        assert!(!sample_is_current(next_wall, read.utc_minute, read.window));
+        assert!(should_read(next_wall, key(&read), Some(now), next));
+        let midnight = Reading::from_offset(next_wall, 30).unwrap();
+        assert_eq!(midnight.utc_minute, read.utc_minute);
+        assert_eq!(midnight.label, "00:00");
+        assert!(!should_read(next_wall, key(&midnight), Some(next), next));
+        assert_eq!(age_remaining(next, next, RECHECK), Some(RECHECK));
+        assert!(should_read(
+            next_wall + RECHECK.as_secs(),
+            key(&midnight),
+            Some(next),
+            next + RECHECK,
+        ));
+    }
 }

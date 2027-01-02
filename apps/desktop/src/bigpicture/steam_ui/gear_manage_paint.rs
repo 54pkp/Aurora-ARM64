@@ -772,3 +772,108 @@ fn m49v_manage_back_uses_current_smaller_aperture_and_tail_after_rows_retire() {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn m54y_gear_lower_edge_multirow_arrow_and_horizontal_crop_keep_exact_witnesses() {
+    use super::game_menu_row_paint::{GearRowTone, paint_gear_row_face};
+    use egui::emath::GuiRounding;
+    // The host selects two columns only when the measured width fits 2.5
+    // times. This is just inside that real gate, not an invented flip path.
+    // Exercise 150% type on separate fractional DPRs and a low parent anchor.
+    for (s, dpr) in [(0.94_f32, 1.42_f32), (1.25, 1.5), (1.5, 1.9)] {
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let width = 300.0 * s;
+        let row_h = 62.0 * s;
+        let gap = 2.0 * s;
+        let margin = 16.0 * s;
+        let bounds = Rect::from_min_size(pos2(11.23, 32.17),
+            vec2(2.5 * width + 0.25, 400.0 * s));
+        let parent_h = 4.0 * row_h + 2.0 * gap;
+        let centered = Rect::from_min_size(
+            pos2(bounds.center().x - width * 0.5, bounds.bottom() - margin - parent_h),
+            vec2(width, parent_h),
+        );
+        let m = SideMetrics { width, row_h, margin, center_bias: 3.0 * s };
+        let anchor = 3.0 * row_h + 2.0 * gap;
+        let (parent, child) = side_panels(bounds, centered, m, anchor, 3.0 * row_h + gap)
+            .expect("fit at host two-column threshold");
+        assert!(bounds.contains_rect(parent));
+        assert!(bounds.contains_rect(child));
+        assert_eq!(parent.right(), child.left());
+        assert!((child.bottom() - (bounds.bottom() - margin)).abs() * dpr < 0.01);
+        let manage = Rect::from_min_size(pos2(parent.left(), parent.top() + anchor),
+            vec2(width, row_h));
+        let back_id = egui::Id::unique("m54y-back");
+        let max_scroll = (6.0 * row_h + 2.0 * gap) - child.height();
+        let edges = FlatGearRows::new((child.top(), child.bottom()), true, max_scroll,
+            (row_h, gap), (6, 2), Some((3, 1)));
+        let back = Rect::from_min_max(pos2(child.left(), edges.edge(5, 2)),
+            pos2(child.right(), edges.edge(6, 2)));
+        assert_eq!(back.bottom(), child.bottom());
+        assert!(!manage.intersect(back).is_positive());
+        let screen = Rect::from_min_max(pos2(0.0, 0.0), bounds.max + vec2(10.0, 10.0));
+        let side_crop = Rect::from_min_max(child.min,
+            pos2(child.right() - 1.0 / dpr, child.bottom()));
+        for clip in [child, side_crop, child] {
+            let visible = back.intersect(clip);
+            let mut clicked = false;
+            let mut registered = Rect::NOTHING;
+            let mut render = |events| {
+                let mut raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+                let mut out = ctx.run_ui(raw, |ui| {
+                    paint_parent_with_type(ui.painter(), bounds, parent, row_h, gap, s, 1.5*s, [
+                        ParentRow { label: "Add to collection", manage: false, submenu: false, gap_after: true },
+                        ParentRow { label: "Game options", manage: false, submenu: false, gap_after: false },
+                        ParentRow { label: "Properties", manage: false, submenu: false, gap_after: true },
+                        ParentRow { label: "Manage", manage: true, submenu: true, gap_after: false },
+                    ]);
+                    ui.set_clip_rect(clip);
+                    let response = ui.interact(visible, back_id, egui::Sense::click());
+                    clicked = response.clicked();
+                    registered = response.interact_rect;
+                    let ink = paint_gear_row_face(ui.painter(), back, GearRowTone::Normal, true, 0.0);
+                    paint_bounded_label(ui.painter(), back.shrink2(vec2(14.0*s, 0.0)),
+                        Align2::LEFT_CENTER, "Back", w::font(SpTypography::FIELD_LABEL * 1.5*s), ink);
+                });
+                textures.finish(&mut out);
+                out
+            };
+            let pos = visible.center();
+            let pointer = |pressed| egui::Event::PointerButton { pos,
+                button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            render(vec![egui::Event::PointerMoved(pos)]);
+            render(vec![pointer(true)]);
+            let out = render(vec![pointer(false)]);
+            assert!(clicked);
+            assert_eq!(registered, visible);
+            // Host rejects cropped full-row witnesses even if egui's partial
+            // physical hit is valid; after crop removal the anchor is intact.
+            assert_eq!(clip.contains_rect(back), clip == child);
+            assert_eq!(crate::test_textures::last_pass_widget(&ctx, back_id).unwrap().interact_rect, visible);
+            let arrow = out.shapes.iter().find_map(|item| match &item.shape {
+                egui::Shape::Path(path) if path.points.len() == 3 => Some((item.clip_rect, path)),
+                _ => None,
+            }).expect("Manage breadcrumb arrow");
+            let at = pos2(manage.right()-13.0*s, manage.center().y);
+            assert!((arrow.1.points[1].x - (at.x + 2.0*s)).abs()*dpr < 0.01);
+            assert!((arrow.1.points[1].y - at.y).abs()*dpr < 0.01,
+                "gap-separated Manage arrow must retain its original parent row anchor");
+            assert_eq!(arrow.0, parent.intersect(bounds));
+            assert!(manage.contains(arrow.1.points[1]));
+            let lane = Rect::from_min_max(pos2(manage.left()+14.0*s,manage.top()),
+                pos2(manage.right()-36.0*s,manage.bottom()));
+            let label = out.shapes.iter().find_map(|item| match &item.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Manage" => Some((item.clip_rect,t)),
+                _ => None,
+            }).expect("complete Manage label");
+            assert!(!label.1.galley.elided);
+            assert!(lane.expand(0.001).contains_rect(label.1.galley.mesh_bounds.translate(
+                label.1.pos.round_to_pixels(out.pixels_per_point).to_vec2())));
+            assert!(!out.shapes.iter().any(|item| matches!(&item.shape,
+                egui::Shape::Rect(r) if parent.contains_rect(r.rect) && r.fill==SpPalette::FOCUS_BG)));
+        }
+    }
+}

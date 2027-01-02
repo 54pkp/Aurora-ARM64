@@ -2132,4 +2132,166 @@ mod tests {
         assert!(!back_fence_blocks(&state, Some(&other), 21, true));
         assert!(!back_fence_blocks(&state, None, 21, true));
     }
+
+    fn m54y_fixture_card(app_id: AppId, post_index: usize, gid: &str) -> HomeNewsCard {
+        HomeNewsCard {
+            app_id,
+            post_index,
+            gid: gid.into(),
+            title: "Identical display title".into(),
+            summary: String::new(),
+            source_label: String::new(),
+            date_label: String::new(),
+            image_urls: vec![],
+        }
+    }
+
+    fn m54y_fixture_feed(cards: &[HomeNewsCard]) -> (Scope, HomeNewsLive, HomeModel) {
+        let scope = Scope {
+            owner: 42,
+            login: 9,
+            launch: 2,
+            visit: 3,
+            country: "us".into(),
+            language: "english",
+        };
+        let live = HomeNewsLive {
+            scope_valid: true,
+            online: true,
+            pending: false,
+            failed: false,
+            exhausted: false,
+            owner: scope.owner,
+            login_epoch: scope.login,
+            country: scope.country.clone(),
+            language: scope.language,
+            articles: cards.iter().map(|c| (c.app_id, c.post_index, c.gid.clone())).collect(),
+            missing_return_origin: None,
+        };
+        let model = HomeModel {
+            installed_ready: true,
+            carousel: vec![],
+            active_tab: HomeTab::WhatsNew,
+            show_whats_new: true,
+            news_loading: false,
+            news: cards.to_vec(),
+            updates: vec![],
+            popular: vec![],
+            specials: HomeSpecials::Inactive,
+            online_friends_count: 0,
+            friends: vec![],
+            friend_owner: None,
+            friend_favorites: vec![],
+            friend_activity: HomeFriendActivity::Inactive,
+            recommended: vec![],
+            store_scope: None,
+            store_unconfirmed: false,
+        };
+        (scope, live, model)
+    }
+
+    #[test]
+    fn m54y_news_rebound_key_round_trips_without_hiding_same_title_siblings() {
+        let root = tempfile::tempdir().unwrap();
+        let a = m54y_fixture_card(7, 1, "original");
+        let same_app = m54y_fixture_card(7, 1, "replacement");
+        let same_gid = m54y_fixture_card(8, 1, "original");
+        let (_, old_live, _) = m54y_fixture_feed(std::slice::from_ref(&a));
+        let opener = Witness {
+            key: card_key(&old_live, &a).unwrap(),
+            id: news_card_id(Some(&old_live), &a),
+            order: 0,
+            index: 1,
+            rect: Rect::from_min_size(pos2(20.0, 40.0), vec2(160.0, 96.0)),
+        };
+        let a = HomeNewsCard { post_index: 3, ..a };
+        let (scope, new_live, model) = m54y_fixture_feed(&[same_app, same_gid, a]);
+        let baseline = read_hidden(root.path(), scope.owner).unwrap();
+        let (order, current) = visible_menu_card(&model.news, Some(&baseline), &new_live, &opener)
+            .expect("retains the authenticated story rather than its old ordinal");
+        assert_eq!((order, current.app_id, current.post_index), (2, 7, 3));
+        let key = card_key(&new_live, current).unwrap();
+        assert_eq!(key, opener.key);
+        let saved = persist_edit(root.path(), &baseline, &Edit::Hide(key.clone())).unwrap();
+        assert_eq!(read_hidden(root.path(), scope.owner).unwrap(), saved);
+        assert_eq!(read_hidden(root.path(), scope.owner + 1).unwrap(), Hidden::empty(scope.owner + 1));
+
+        // Reopening reads the actual synthetic file; projection is not a
+        // mutation, and sibling records may share either component of the key.
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            sync_projection(ui.ctx(), Some(&scope), root.path().to_owned(), &model, read_hidden);
+            let projected = hidden_projection(ui.ctx(), &model).unwrap();
+            assert_eq!(
+                projected.news.iter().map(|c| (c.app_id, c.gid.as_str())).collect::<Vec<_>>(),
+                vec![(7, "replacement"), (8, "original")],
+            );
+            assert!(visible_menu_card(&model.news, Some(&saved), &new_live, &opener).is_none());
+            assert!(restore_focus(ui.ctx()).is_some());
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        assert_eq!(saved.entries.into_iter().collect::<Vec<_>>(), vec![key]);
+    }
+
+    #[test]
+    fn m54y_news_back_on_empty_refresh_retires_menu_without_reusing_card_focus() {
+        let card = m54y_fixture_card(7, 1, "only-story");
+        let (scope, live, mut model) = m54y_fixture_feed(std::slice::from_ref(&card));
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+        bp.tab = Tab::Home;
+        bp.steam_home_tab = HomeTab::WhatsNew;
+        let id = news_card_id(Some(&live), &card);
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 400.0));
+        let rect = Rect::from_min_size(pos2(30.0, 64.0), vec2(160.0, 96.0));
+
+        for step in 0..4 {
+            if step == 2 {
+                // Back is routed before the freshly emptied feed is painted.
+                model.news.clear();
+            }
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(view),
+                focused: true,
+                time: Some(step as f64 * 0.06),
+                ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(view);
+                bp.focus.begin(ui, None, false);
+                if step >= 2 {
+                    assert_eq!(consume_scoped_back(&mut bp, ui.ctx(), Some(&scope)), step == 2);
+                }
+                begin_scoped(&mut bp, ui, &model, Some(&live), Some(scope.clone()),
+                    step == 1, false, PathBuf::new());
+                if step < 2 {
+                    let hit = Hit { focused: true, activated: false, glow: 0.0, response: None };
+                    assert_eq!(offer(&mut bp, ui, Some(&live), &card, 0, id, rect, view, true, &hit), step == 1);
+                }
+                if step == 1 {
+                    // Seed the paint receipt at this test boundary. The press,
+                    // Back dispatch, rebind, and retirement are the real code.
+                    let state_key = state_id(ui.ctx());
+                    let frame = ui.ctx().cumulative_frame_nr();
+                    ui.ctx().data_mut(|d| {
+                        let mut state = take_home_temp::<State>(d, state_key).unwrap();
+                        let menu = state.menu.as_mut().unwrap();
+                        menu.painted = frame;
+                        menu.paint = Some(MenuPaint {
+                            panel: view, rows: [rect; 3], view, presentation: id,
+                        });
+                        d.insert_temp(state_key, state);
+                    });
+                }
+                if step >= 2 {
+                    let state_key = state_id(ui.ctx());
+                    let state = ui.ctx().data(|d| d.get_temp::<State>(state_key));
+                    assert!(state.is_some_and(|s| s.menu.is_none() && s.pending.is_none() && s.back_restore.is_none()));
+                    assert_eq!(bp.focus.current, Some(HomeTab::WhatsNew.id()));
+                    assert_eq!(blocking(ui.ctx()), step == 2, "only the retiring input frame stays shielded");
+                }
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+        }
+    }
 }

@@ -44,6 +44,26 @@ impl ShelfRows {
     pub(super) fn headings(&self) -> &[(Section, f32)] {
         match self { Self::Six(s) => &s.headings, Self::Reflow { headings, .. } => headings }
     }
+    /// Page by the real vertical distance between packed row starts. Section
+    /// headings consume viewport space; at least the adjacent row remains
+    /// reachable even when the clip is shorter than one row.
+    pub(super) fn page_visible(&self, from: Option<usize>, down: bool, clip: Rect) -> Option<usize> {
+        if !clip.is_finite() || !clip.is_positive() { return None; }
+        let cells = self.cells();
+        let Some(cell) = from.and_then(|i| cells.get(i)) else {
+            return self.page(from, down, 1);
+        };
+        let height = clip.height();
+        let target = if down {
+            let end = cells.partition_point(|next| next.y - cell.y <= height);
+            cells[end - 1].row
+        } else {
+            let first = cells.partition_point(|next| cell.y - next.y > height);
+            cells[first].row
+        };
+        self.page(from, down, target.abs_diff(cell.row))
+    }
+
     pub(super) fn page(&self, from: Option<usize>, down: bool, count: usize) -> Option<usize> {
         match self {
             Self::Six(s) => s.page(from, down, count),
@@ -1625,6 +1645,99 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn m55g_packed_page_uses_effective_clip_and_preserves_short_tail() {
+        use super::*;
+        use egui::{pos2, Rect};
+        for album in [false, true] {
+            for (u, cols) in [(1., 6), (0.75, 3), (1.25, 6)] {
+                let grid = Gallery::fit(1920. * u, u, album).unwrap();
+                let keys = [vec![Section::Recent; cols], vec![Section::Unknown; cols],
+                    vec![Section::Month(11); cols], vec![Section::Unknown; 2]].concat();
+                let packed = ShelfRows::pack(grid, cols, keys);
+                let stride = grid.pitch();
+                let outer = Rect::from_min_size(pos2(0., 0.), egui::vec2(1920. * u, 3. * stride));
+                let view = Rect::from_min_size(pos2(0., 20. * u), egui::vec2(1920. * u, 2.5 * stride));
+                let parent = Rect::from_min_size(pos2(0., 35. * u), egui::vec2(1920. * u, 2.05 * stride));
+                let clip = outer.intersect(view).intersect(parent);
+                let start = cols - 1;
+                let target = packed.page_visible(Some(start), true, clip).unwrap();
+                assert_eq!(target, 2 * cols - 1);
+                assert_eq!(packed.page_visible(Some(3 * cols - 1), false, clip), Some(2 * cols - 1));
+                let old = packed.page(Some(start), true, (clip.height() / stride).floor() as usize).unwrap();
+                assert!(packed.cells()[old].y - packed.cells()[start].y > clip.height());
+                assert!(packed.cells()[target].y - packed.cells()[start].y <= clip.height());
+                // Broader clip permits two packed rows; last ragged row clamps
+                // the original column, including a repeated heading key.
+                assert_eq!(packed.page_visible(Some(2 * cols - 1), true, outer), Some(3 * cols + 1));
+                assert_eq!(packed.page_visible(Some(3 * cols + 1), true, outer), Some(3 * cols + 1));
+                assert_eq!(packed.page_visible(None, true, clip), Some(0));
+                assert_eq!(packed.page_visible(None, false, clip), None);
+                assert_eq!(packed.page_visible(Some(start), true, Rect::NOTHING), None);
+                let tiny = Rect::from_min_size(pos2(0., 0.), egui::vec2(100., 1.));
+                assert_eq!(packed.page_visible(Some(start), true, tiny), Some(2 * cols - 1));
+                let flat = ShelfRows::pack(grid, cols, vec![Section::Flat; cols * 4]);
+                assert_eq!(flat.page_visible(Some(start), true, clip), flat.page(Some(start), true, 2));
+            }
+        }
+    }
+
+    // The two Unknown bands are separate occurrences, despite their identical
+    // display text. The input here is the currently projected AppId sequence;
+    // hiding a group is simulated at the input boundary, not by UI clicks.
+    #[test]
+    fn m54y_reflow_pages_respect_repeated_heading_occurrences_and_visible_ids() {
+        use super::*;
+        let items = [
+            (10, Section::Recent), (11, Section::Recent),
+            (20, Section::Unknown), (21, Section::Unknown), (22, Section::Unknown),
+            (23, Section::Unknown), (24, Section::Unknown), (25, Section::Unknown),
+            (26, Section::Unknown),
+            (30, Section::Month(11)), (31, Section::Month(11)), (32, Section::Month(11)),
+            (33, Section::Month(11)), (34, Section::Month(11)), (35, Section::Month(11)),
+            (40, Section::Unknown), (41, Section::Unknown),
+        ];
+        for album in [false, true] {
+            for (cols, omit_first_unknown) in [(6, false), (3, false), (3, true), (6, false)] {
+                let grid = Gallery::fit(1920., 1., album).unwrap();
+                let visible: Vec<_> = items.iter().copied().filter(|(id, _)|
+                    !omit_first_unknown || !(20..=26).contains(id)
+                ).collect();
+                let packed = ShelfRows::pack(grid, cols, visible.iter().map(|&(_, key)| key));
+                let index_of = |id| visible.iter().position(|&(app, _)| app == id).unwrap();
+                let tail = index_of(41);
+                let focus = index_of(35);
+                let keys: Vec<_> = packed.headings().iter().map(|&(key, _)| key).collect();
+                if omit_first_unknown {
+                    assert_eq!(keys, [Section::Recent, Section::Month(11), Section::Unknown]);
+                } else {
+                    assert_eq!(keys, [Section::Recent, Section::Unknown, Section::Month(11), Section::Unknown]);
+                }
+                let head_indices: Vec<_> = visible.iter().enumerate().filter_map(|(i, &(_, key))|
+                    (i == 0 || visible[i - 1].1 != key).then_some(i)).collect();
+                for ((_, heading_y), index) in packed.headings().iter().zip(head_indices) {
+                    assert_eq!(packed.cells()[index].col, 0);
+                    assert!((packed.cells()[index].y - grid.heading_lead() - heading_y).abs() < 0.001);
+                }
+                assert_eq!(packed.page(Some(focus), true, 1), Some(tail));
+                assert_eq!(packed.page(Some(tail), true, usize::MAX), Some(tail));
+                let backward = packed.page(Some(tail), false, 1).unwrap();
+                assert_eq!(visible[backward].0, if cols == 3 { 34 } else { 31 });
+                assert_eq!(packed.cells()[backward].row + 1, packed.cells()[tail].row);
+
+                let clip_top = 186.;
+                let clip_bottom = clip_top + grid.height * 1.5;
+                let cover_top = grid.top(clip_top) + packed.cells()[tail].y;
+                let target = grid.reveal(0., 0., cover_top, clip_top, clip_bottom).unwrap();
+                assert!(cover_top - target >= clip_top - 0.001);
+                assert!(cover_top - target + grid.height <= clip_bottom + 0.001);
+                let again = grid.reveal(target, target * 0.5, cover_top - target * 0.5,
+                    clip_top, clip_bottom).unwrap();
+                assert!((again - target).abs() < 0.001);
+            }
+        }
+    }
+
     use super::*;
     #[test]
     fn local_header_is_app_scoped_and_supports_both_cache_layouts() {

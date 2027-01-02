@@ -91,6 +91,8 @@ impl Editor {
 pub(in crate::bigpicture) struct Actions {
     pub(in crate::bigpicture) availability: (Option<bool>, Option<FriendThreadRating>),
     pub(in crate::bigpicture) draft: String,
+    // This text may already have been posted. Never park it as a new, unsent draft.
+    pub(in crate::bigpicture) recovered_reply: bool,
     pub(in crate::bigpicture) cursor: Option<osk::ActivityCursor>,
     pub(in crate::bigpicture) editor: Option<Editor>,
     pub(in crate::bigpicture) offer: Option<FriendThreadActionOffer>,
@@ -192,6 +194,7 @@ impl Actions {
         self.offer = None;
         self.sending = false;
         self.draft.clear();
+        self.recovered_reply = false;
         self.cursor = None;
         self.feedback = uncertain.then_some("Action unconfirmed. Reload before trying again.");
         if uncertain { self.availability=(None,None); }
@@ -789,6 +792,9 @@ fn draw_inner(actions:&Actions,bp:&mut BigPicture,ui:&Ui,s:f32,dim:Color32,scope
         text_slot+=1;
         area.bottom()+8.0*s
     };
+    if actions.recovered_reply {
+        y=text(bp,y,&i18n::tr_dyn("This reply may already be posted. Check the thread before sending it again."));
+    }
     if let Some(feedback)=actions.feedback { y=text(bp,y,&i18n::tr_dyn(feedback)); }
     let mut row=|bp:&mut BigPicture,y:f32,tag,label:&str,enabled,c| {
         let (bottom,accepted)=button(bp,ui,s,dim,scope,actions.revision,tag,label,left,y,width,bounds,active,enabled);

@@ -522,6 +522,7 @@ impl Group {
         match (self, row) {
             (Self::Family, Row::Info { .. }) => true,
             (Self::Remote, Row::Info { .. }) => index > 0,
+            (Self::Remote, Row::Button { key, .. }) => key == REMOTE_FAQ_KEY,
             (Self::Recording, Row::Choice { key, .. }) => matches!(
                 key.as_str(),
                 "rec-buffer-min" | "rec-max-height" | "rec-quality" | "rec-max-storage"
@@ -578,7 +579,7 @@ fn w200_gap1a_same_semantics_without_reference_geometry() {
         let slot = reference_slot(RailEntry::Unavailable("Remote Play"), live);
         assert_eq!(matches!(slot, RailEntry::Live(REMOTE_READOUT)), live);
     }
-    assert!(remote_rows().iter().all(|r| matches!(r, Row::Info { .. })));
+    assert!(remote_status_rows().iter().all(|r| matches!(r, Row::Info { .. })));
 }
 
 pub(super) fn reference_slot(entry: RailEntry, enabled: bool) -> RailEntry {
@@ -589,7 +590,45 @@ pub(super) fn reference_slot(entry: RailEntry, enabled: bool) -> RailEntry {
     }
 }
 
+const REMOTE_FAQ_KEY: &str = "remote-support-faq";
+
+fn remote_faq_target(standalone_arm: bool, browser_blocked: bool) -> Option<&'static str> {
+    // Valve's Remote Play Settings FAQ is a fixed public help URL. It is
+    // unrelated to enablement, invitations, pairing or starting Steam.
+    (!standalone_arm && !browser_blocked)
+        .then_some("https://help.steampowered.com/faqs/view/0689-74B8-92AC-10F2")
+}
+
+fn remote_faq_browser_target() -> Option<&'static str> {
+    remote_faq_target(client::STANDALONE_ARM, crate::links::external_browser_blocked_in_session())
+}
+
 pub(super) fn remote_rows() -> Vec<Row> {
+    let mut rows = remote_status_rows();
+    if remote_faq_browser_target().is_some() {
+        rows.push(action_row(REMOTE_FAQ_KEY, icons::QUESTION, t!("View FAQ"),
+            act(|bp, f, ctx| {
+                if !bp.active || !bp.is_steam_skin() || bp.in_game()
+                    || !matches!(bp.page(), super::Page::Settings)
+                    || bp.settings.section != REMOTE_READOUT
+                    || Group::Remote.is_closed(bp.settings.gap1a_fold_toggled[Group::Remote as usize])
+                    || f.app.demo || f.app.exiting || f.app.overlay.is_visible()
+                {
+                    return;
+                }
+                if let Some(url) = remote_faq_browser_target() {
+                    // Explicit user action only. The support handoff validates
+                    // the host and owns errors; a queued opener is not success.
+                    crate::links::open_support(ctx, url);
+                } else {
+                    f.actions.push(super::Action::Toast(t!("Not available in Aurora").into()));
+                }
+            })));
+    }
+    rows
+}
+
+fn remote_status_rows() -> Vec<Row> {
     use super::super::remote_play;
     vec![
         Row::Info {
@@ -660,9 +699,9 @@ mod tests {
         assert_eq!(reference_slot(off, true), RailEntry::Live(REMOTE_READOUT));
         let other = RailEntry::Unavailable("Music");
         assert_eq!(reference_slot(other, true), other);
-        assert!(remote_rows().iter().all(|r| matches!(r, Row::Info { .. })));
-        let open = Group::Remote.project(remote_rows(), false);
-        let closed = Group::Remote.project(remote_rows(), true);
+        assert!(remote_status_rows().iter().all(|r| matches!(r, Row::Info { .. })));
+        let open = Group::Remote.project(remote_status_rows(), false);
+        let closed = Group::Remote.project(remote_status_rows(), true);
         assert!(
             matches!(&open[..], [Row::Info { .. }, Row::Button { key, .. }, Row::Info { .. }] if key == Group::Remote.key())
         );
@@ -680,11 +719,34 @@ mod tests {
             assert!(!other.is_closed(false));
             assert!(other.is_closed(true));
         }
-        let projected = Group::Remote.project(remote_rows(), Group::Remote.is_closed(false));
+        let projected = Group::Remote.project(remote_status_rows(), Group::Remote.is_closed(false));
         assert!(matches!(projected.as_slice(), [Row::Info { value, .. }, Row::Button { key, .. }]
             if value.as_str() == super::super::super::remote_play::settings_short_status() && key == Group::Remote.key()));
-        assert!(matches!(Group::Remote.project(remote_rows(), Group::Remote.is_closed(true)).as_slice(),
+        assert!(matches!(Group::Remote.project(remote_status_rows(), Group::Remote.is_closed(true)).as_slice(),
             [Row::Info { .. }, Row::Button { .. }, Row::Info { .. }]));
+    }
+
+    #[test]
+    fn m55g_remote_faq_is_fixed_and_only_exposed_inside_open_details() {
+        for (standalone_arm, browser_blocked) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(remote_faq_target(standalone_arm, browser_blocked), None);
+        }
+        assert_eq!(remote_faq_target(false, false),
+            Some("https://help.steampowered.com/faqs/view/0689-74B8-92AC-10F2"));
+        let rows = || {
+            let mut rows = remote_status_rows();
+            rows.push(action_row(REMOTE_FAQ_KEY, icons::QUESTION, "FAQ", act(|_, _, _| {})));
+            rows
+        };
+        let faq_count = |rows: &[Row]| rows.iter()
+            .filter(|row| matches!(row, Row::Button { key, .. } if key == REMOTE_FAQ_KEY)).count();
+        for toggled in [false, true, false] {
+            let rows = Group::Remote.project(rows(), Group::Remote.is_closed(toggled));
+            assert_eq!(faq_count(&rows), usize::from(toggled));
+            assert!(matches!(rows.first(), Some(Row::Info { .. })));
+            assert!(matches!(rows.get(1), Some(Row::Button { key, .. }) if key == Group::Remote.key()));
+            assert!(!rows.iter().any(|row| matches!(row, Row::Toggle { .. } | Row::Choice { .. })));
+        }
     }
 
     #[test]

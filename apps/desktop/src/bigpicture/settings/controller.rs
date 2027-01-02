@@ -627,6 +627,23 @@ fn controller_root_rows(bp: &mut BigPicture, ctx: &egui::Context, steam_skin: bo
     p: &crate::app::Prefs, cfg: &client::ControllerSettings, devices: &client::DetectionSnapshot,
     owner: Option<pad_details::DevicePreferenceScope>,
 ) -> Vec<Row> {
+    let qam_return = take_qam_reorder_focus(ctx);
+    let previous = pad_details::current_order_view();
+    if qam_return {
+        pad_details::retire_order_view();
+        if steam_skin {
+            // QAM targets this actual Advanced visit; never reopen an old ticket.
+            gap18_inventory::enter(bp);
+        }
+    }
+    let scope = order_scope_for_owner(bp, ctx, owner);
+    // When this Settings visit can own reordering, consult the published
+    // roster even when the display cache still shows fewer than two eligible
+    // controllers. Otherwise a newly addressable second pad can remain
+    // falsely unavailable until the slower inventory cache catches up.
+    // Read the existing passive publisher; do not force a hardware rescan.
+    let latest = scope.as_ref().map(|_| client::poll_controllers());
+    let devices = latest.as_ref().unwrap_or(devices);
     let (swap, stick) = (p.bigpicture_swap_ab, p.bigpicture_stick.min(2));
     let hints = p.bigpicture_hints;
     let cal = cfg.calibration.clamped();
@@ -787,24 +804,6 @@ fn controller_root_rows(bp: &mut BigPicture, ctx: &egui::Context, steam_skin: bo
             }),
         ));
     }
-    let qam_return = take_qam_reorder_focus(ctx);
-    let previous = pad_details::current_order_view();
-    if qam_return {
-        pad_details::retire_order_view();
-        if steam_skin {
-            // QAM targets this actual Advanced visit; never reopen an old ticket.
-            gap18_inventory::enter(bp);
-        }
-    }
-    let scope = order_scope_for_owner(bp, ctx, owner);
-    // Existing passive UI-reader snapshot clone, not the potentially
-    // three-second cached labels or an additional hardware scan. Use this
-    // same observation for following device cards rather than reconciling an
-    // old cache over the just-presented order.
-    let latest = (scope.is_some() && devices.controllers.iter()
-        .filter(|pad| pad_details::addressable(&devices.controllers, pad)).count() >= 2)
-        .then(client::poll_controllers);
-    let devices = latest.as_ref().unwrap_or(devices);
     let slots = pad_details::reconcile_controller_slots(&devices.controllers);
     let order_view = if let Some(scope) = scope.filter(|_| latest.is_some() && slots.len() >= 2) {
         let neutral = order_neutral(bp, ctx, &devices.controllers);

@@ -331,6 +331,137 @@ mod tests {
     }
 
 
+
+    pub(super) fn m55g_mono_rename_exit_replay(states: [Observed; 10]) {
+        use std::sync::{Arc, atomic::AtomicBool};
+        use std::time::{Duration, Instant};
+        use crate::bigpicture::system::audio_mixer::{SettingsAudioKind, SettingsAudioServer, SettingsAudioTarget};
+        let now = Instant::now();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let epoch = crate::bigpicture::system::Controls::settings_output_epoch();
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let epoch = 0;
+        let a = PhysicalOutput {
+            target: SettingsAudioTarget {
+                server: SettingsAudioServer { cookie: 31, socket_device: 32, socket_inode: 33 },
+                kind: SettingsAudioKind::Output, index: 7, serial: 99, name: "fixture-speaker".into(),
+            },
+            port: Some("fixture-port".into()), epoch,
+            lease: Arc::new(AtomicBool::new(true)), sampled_at: now,
+        };
+        // Name-only retarget, same numerical identity and authority object.
+        let b = PhysicalOutput {
+            target: SettingsAudioTarget { name: "fixture-bluetooth".into(), ..a.target.clone() },
+            ..a.clone()
+        };
+        let c = PhysicalOutput {
+            target: SettingsAudioTarget { name: "fixture-returned".into(), serial: 100, ..b.target.clone() },
+            lease: Arc::new(AtomicBool::new(true)), ..b.clone()
+        };
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut gate = EdgeFence::default();
+        let pos = egui::pos2(130.0, 80.0);
+        let pointer = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+            pressed, modifiers: egui::Modifiers::NONE };
+        let mut draw = |gate: &mut EdgeFence, page: Option<u64>, state: Observed,
+                        output: Option<&PhysicalOutput>, events: Vec<egui::Event>| {
+            let known = gate.observe_output(state, output, now);
+            let mut shown = None;
+            let mut frame = ctx.run_ui(egui::RawInput { focused: true, events, ..Default::default() }, |ui| {
+                let visit = page.filter(|_| known).map(|v| Visit::for_frame(ui.ctx(), v, v));
+                shown = gate.present_frame(visit, state, ui.ctx()).0;
+            });
+            textures.finish(&mut frame);
+            (shown, description(state, true, page.is_some() && known))
+        };
+        let submit = |gate: &mut EdgeFence, shown: Presented, actual: Observed, output: Option<&PhysicalOutput>| {
+            let admitted = gate.output_current(actual, output, now);
+            gate.accept(shown, actual, admitted)
+        };
+        let off = states[0];
+        draw(&mut gate, Some(1), off, Some(&a), vec![]);
+        let held = draw(&mut gate, Some(1), off, Some(&a),
+            vec![egui::Event::PointerMoved(pos), pointer(true)]).0.unwrap();
+        assert!(!held.blocked);
+        assert!(a.current(now) && b.current(now));
+        assert!(!gate.output_current(off, Some(&b), now));
+        assert_eq!(submit(&mut gate, held, off, Some(&b)), None);
+        let renamed = draw(&mut gate, Some(1), off, Some(&b), vec![pointer(false)]).0.unwrap();
+        assert!(renamed.blocked);
+        assert_eq!(submit(&mut gate, renamed, off, Some(&b)), None);
+        draw(&mut gate, Some(1), off, Some(&b), vec![]);
+        draw(&mut gate, Some(1), off, Some(&b), vec![pointer(true)]);
+        let fresh = draw(&mut gate, Some(1), off, Some(&b), vec![pointer(false)]).0.unwrap();
+        assert_eq!(submit(&mut gate, fresh, off, Some(&b)), Some(true));
+        assert_eq!(submit(&mut gate, fresh, off, Some(&b)), None);
+
+        let (busy, note) = draw(&mut gate, Some(1), states[1], None, vec![]);
+        assert!(busy.unwrap().blocked && !states[1].enabled && note.contains(t!("Pending")));
+        assert_eq!(readback_repaint(states[1]), Some(Duration::from_millis(100)));
+        draw(&mut gate, Some(1), states[2], None, vec![]);
+        draw(&mut gate, Some(1), states[2], None, vec![pointer(true)]);
+        let on = draw(&mut gate, Some(1), states[2], None, vec![pointer(false)]).0.unwrap();
+        assert!(on.actual.enabled);
+        assert_eq!(submit(&mut gate, on, states[2], None), Some(false));
+
+        // Explicit Off in flight may still have a confirmed On receipt.
+        // Leaving the page is not an operation, nor does it discard that receipt.
+        let (settling, note) = draw(&mut gate, Some(1), states[3], None, vec![pointer(true)]);
+        let settling = settling.unwrap();
+        assert!(settling.actual.enabled && settling.actual.pending && settling.blocked);
+        assert!(note.contains(t!("Pending")) && !note.contains(t!("Unavailable")));
+        assert_eq!(submit(&mut gate, settling, states[3], None), None);
+        assert!(draw(&mut gate, None, states[3], None, vec![]).0.is_none());
+        let (returned, note) = draw(&mut gate, Some(2), states[4], None, vec![pointer(false)]);
+        let returned = returned.unwrap();
+        assert!(!returned.actual.enabled && returned.actual.pending && returned.blocked);
+        assert!(note.contains(t!("Pending")) && !note.contains(t!("Try again")));
+        assert!(!note.contains(t!("Unavailable")));
+        assert_eq!(submit(&mut gate, on, states[4], None), None);
+        assert_eq!(submit(&mut gate, returned, states[4], None), None);
+
+        // Failure of the old cleanup: recovered output has its own identity.
+        let (failed, note) = draw(&mut gate, Some(2), states[5], Some(&c), vec![]);
+        assert!(failed.unwrap().blocked && !states[5].enabled && !states[5].pending);
+        assert!(note.contains(t!("Readback unavailable")) && note.contains(t!("Try again")));
+        for (failed, pending) in [(states[5], states[6]), (states[7], states[8])] {
+            draw(&mut gate, Some(2), failed, Some(&c), vec![]);
+            draw(&mut gate, Some(2), failed, Some(&c), vec![pointer(true)]);
+            let retry = draw(&mut gate, Some(2), failed, Some(&c), vec![pointer(false)]).0.unwrap();
+            assert_eq!(submit(&mut gate, retry, failed, Some(&c)), Some(true));
+            assert_eq!(submit(&mut gate, retry, failed, Some(&c)), None);
+            let (busy, note) = draw(&mut gate, Some(2), pending, None, vec![]);
+            assert!(busy.unwrap().blocked && note.contains(t!("Pending")) && !note.contains(t!("Try again")));
+            assert_eq!(submit(&mut gate, retry, pending, None), None);
+        }
+        draw(&mut gate, Some(2), states[9], None, vec![]);
+        let (live, note) = draw(&mut gate, Some(2), states[9], None, vec![]);
+        let live = live.unwrap();
+        assert!(live.actual.enabled && !live.blocked && !note.contains(t!("Pending")));
+        assert_eq!(readback_repaint(states[9]), Some(Duration::from_millis(400)));
+        assert_eq!(submit(&mut gate, live, states[9], None), Some(false));
+        assert_eq!(submit(&mut gate, live, states[9], None), None);
+    }
+
+    #[test]
+    fn m55g_mono_name_cutover_pending_off_back_and_retry() {
+        let off = Observed::default();
+        m55g_mono_rename_exit_replay([
+            off,
+            Observed { pending: true, input_epoch: 1, ..off },
+            Observed { enabled: true, input_epoch: 1, ..off },
+            Observed { enabled: true, pending: true, input_epoch: 2, ..off },
+            Observed { pending: true, input_epoch: 2, ..off },
+            Observed { failure: Some(MonoFailure::Cleanup), input_epoch: 3, ..off },
+            Observed { pending: true, input_epoch: 4, ..off },
+            Observed { failure: Some(MonoFailure::Activation), input_epoch: 4, ..off },
+            Observed { pending: true, input_epoch: 5, ..off },
+            Observed { enabled: true, input_epoch: 5, ..off },
+        ]);
+    }
+
+
     #[test]
     fn w53_m34k_mono_off_held_release_requires_current_physical_output() {
         use std::sync::{Arc, atomic::AtomicBool};

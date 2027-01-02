@@ -155,6 +155,7 @@ struct Reader {
     intent: Option<ActionIntent>,
     resume: Option<ParkedReply>,
     suspended: Option<SuspendedReply>,
+    unconfirmed: Option<UnconfirmedReply<HomeFriendThreadAccess>>,
     editor_scroll: Option<ThreadScroll>,
     editor_comment: Option<ReplyReadingAnchor>,
     scale: f32,
@@ -168,8 +169,52 @@ struct SuspendedReply {
     scroll: ThreadScroll,
 }
 
+// An uncertain send is not an ordinary draft. Keep it off the card and out
+// of Home's parked/suspended state until a user-requested, positive reread.
+// The old access witness must still be alive, not just a new positive lease.
+struct UnconfirmedReply<A> {
+    target: FriendStatusThread,
+    access: A,
+    text: String,
+}
+
+fn unconfirmed_reply_result(sending: bool, intent: Option<ActionIntent>, reply: &Option<FriendThreadActionReply>) -> bool {
+    sending && intent == Some(ActionIntent::Reply) && matches!(reply, Some(FriendThreadActionReply::Unknown))
+}
+
+// A negative/retired result closes an earlier recovery even during a new
+// read-only review. A later permission grant must not resurrect that text.
+fn may_keep_review_failure(sending: bool, recovered: bool, reply: &Option<FriendThreadActionReply>) -> bool {
+    !sending && (!recovered || matches!(reply, Some(FriendThreadActionReply::Unknown)))
+}
+
+impl<A> UnconfirmedReply<A> {
+    fn capture(target: &FriendStatusThread, access: Option<A>, live: impl FnOnce(&A) -> bool,
+        actions: &mut Actions) -> Option<Self>
+    {
+        let access = access.filter(live)?;
+        (actions.availability.0 == Some(true) && card::valid_reply(&actions.draft)).then(|| Self {
+            target: target.clone(), access, text: std::mem::take(&mut actions.draft),
+        })
+    }
+
+    fn restore(self, target: &FriendStatusThread, live: impl FnOnce(&A) -> bool,
+        verified: bool, reading: bool, actions: &mut Actions) -> bool
+    {
+        if self.target != *target || !live(&self.access) || actions.engaged()
+            || !may_restore_suspended_reply(actions.availability.0, verified, reading)
+        { return false; }
+        actions.draft = self.text;
+        actions.recovered_reply = true;
+        actions.cursor = None;
+        actions.set_return(Choice::Edit);
+        actions.advance();
+        true
+    }
+}
+
 fn may_suspend_draft(actions: &Actions) -> bool {
-    !actions.sending && actions.pending.is_none() && actions.offer.is_none()
+    !actions.recovered_reply && !actions.sending && actions.pending.is_none() && actions.offer.is_none()
         && card::valid_reply(&actions.draft)
 }
 
@@ -576,8 +621,7 @@ pub(super) fn consume_back(bp:&mut BigPicture,ctx:&Context,app:&SteamApp,from_ke
     }
     // A reviewed, pending or unconfirmed send is still cancelled by the
     // original action path; a settled local draft alone may follow the pop.
-    if reader.actions.pending.is_none() && reader.actions.offer.is_none() && !reader.actions.sending
-        && reader.pending.is_none() && card::valid_reply(&reader.actions.draft)
+    if may_suspend_draft(&reader.actions) && reader.pending.is_none()
         && reader.actions.availability.0==Some(true)
         && reader.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current)
         && origin.source(bp,app).is_some_and(|post|reader.visit.is_current(&app.state,post,origin.language))
@@ -623,7 +667,7 @@ pub(super) fn open(
         origin, visit, stage: Stage::Initial, rows: Vec::new(), cursor: None, pending: None,
         pending_home_snapshot:None, history_reveal: HistoryReveal::default(),
         access: None, revision: 0, actions:Actions::default(), intent:None,
-        resume, suspended:None, editor_scroll:None, editor_comment:None, scale:f.s,
+        resume, suspended:None, unconfirmed:None, editor_scroll:None, editor_comment:None, scale:f.s,
     }))));
 }
 
@@ -655,7 +699,7 @@ fn cancel_action_state(
         *revision = revision.saturating_add(1);
         return screen.with("heading");
     }
-    if has_transient {
+    if has_transient && !actions.recovered_reply {
         actions.cancel_transient(None);
     } else {
         actions.cancel();
@@ -671,6 +715,10 @@ impl Reader {
         self.actions.availability=(None,None);
         self.intent=None;
         self.resume=None;
+        if matches!(stage, Stage::Unavailable | Stage::Changed)
+            || self.unconfirmed.as_ref().is_some_and(|held| !held.access.is_current()) {
+            self.unconfirmed = None;
+        }
         if stage == Stage::Unavailable {
             self.suspended=None;
         }
@@ -747,6 +795,7 @@ impl Reader {
                         }
                         settle_read_actions(&mut self.actions, next);
                         if next.0 != Some(true) {
+                            self.unconfirmed = None;
                             self.suspended = None;
                             self.resume = None;
                             self.editor_scroll = None;
@@ -788,6 +837,7 @@ impl Reader {
     fn cancel_action(&mut self,ctx:&Context)->Id {
         let screen=self.origin.screen(ctx.viewport_id());
         self.visit.cancel_actions();
+        self.unconfirmed = None;
         let has_transient=self.actions.offer.is_some() || self.actions.pending.is_some();
         cancel_action_state(&mut self.actions,&mut self.intent,&mut self.suspended,
             &mut self.rows,&mut self.cursor,&mut self.access,
@@ -795,7 +845,13 @@ impl Reader {
     }
     fn action_failed(&mut self,bp:&mut BigPicture,ctx:&Context,reason:&'static str,preserve_draft:bool) {
         let scroll = ThreadScroll::capture(bp.scroller("page"), self.scale);
-        if preserve_draft {
+        if preserve_draft && self.actions.recovered_reply {
+            let held = UnconfirmedReply::capture(self.visit.target(), self.access.take(),
+                HomeFriendThreadAccess::is_current, &mut self.actions);
+            self.suspended = None;
+            self.set_failed(Stage::Unknown);
+            self.unconfirmed = held;
+        } else if preserve_draft {
             self.actions.pending=None;
             self.actions.offer=None;
             self.actions.sending=false;
@@ -835,6 +891,8 @@ impl Reader {
                 self.intent=None;
                 match effect {
                     FriendThreadActionEffect::ReplyPosted{..}=>{
+                        self.unconfirmed = None;
+                        self.actions.recovered_reply = false;
                         self.actions.draft.clear();
                         self.actions.cursor=None;
                         self.suspended=None;
@@ -855,8 +913,17 @@ impl Reader {
                 }
                 bp.focus.by_pointer=false; bp.focus.take_press(); bp.recording_fresh_a=false;
             }
-            _=>self.action_failed(bp,ctx,if sending {"Action unconfirmed. Reload before trying again."}
-                else {"Could not verify the thread action."},!sending),
+            ref outcome if unconfirmed_reply_result(sending, self.intent, outcome) => {
+                let held = UnconfirmedReply::capture(self.visit.target(), self.access.take(),
+                    HomeFriendThreadAccess::is_current, &mut self.actions);
+                self.action_failed(bp,ctx,if held.is_some() {
+                    "Reply not confirmed. Reload to check the thread and recover your text. Nothing was resent."
+                } else { "Action unconfirmed. Reload before trying again." },false);
+                self.unconfirmed = held;
+            }
+            ref outcome=>self.action_failed(bp,ctx,if sending {"Action unconfirmed. Reload before trying again."}
+                else {"Could not verify the thread action."},
+                may_keep_review_failure(sending, self.actions.recovered_reply, outcome)),
         }
         ctx.request_repaint();
     }
@@ -906,7 +973,8 @@ impl Reader {
             _=>return,
         };
         if !sending {self.actions.set_return(choice);}
-        if pending.is_none() {self.action_failed(bp,ctx,"Could not verify the thread action.",!sending);return;}
+        // No ticket was admitted: this gesture did not send anything.
+        if pending.is_none() {self.action_failed(bp,ctx,"Could not verify the thread action.",true);return;}
         self.intent=Some(intent);
         self.actions.pending=pending; self.actions.sending=sending;
         self.actions.feedback=None; self.actions.advance();
@@ -1033,6 +1101,17 @@ pub(super) fn page(
         }
     }
     let display = reader.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current);
+    if real_pass && display && let Some(held) = reader.unconfirmed.take() {
+        let reader = &mut *reader;
+        if held.restore(reader.visit.target(), HomeFriendThreadAccess::is_current,
+            reader.stage.has_verified_content(), reader.pending.is_some(), &mut reader.actions)
+        {
+            bp.focus.current = Some(reader.actions.focus(screen));
+            bp.focus.by_pointer = false;
+            bp.focus.take_press();
+            bp.recording_fresh_a = false;
+        }
+    }
     if real_pass && display && let Some(suspended) = reader.suspended.take() {
         // The exact Origin/visit/author/family is checked above. This is a
         // new read that authorizes drafting, not permission to post.
@@ -2072,6 +2151,82 @@ mod tests {
             assert_eq!(actions.availability, (None, None));
             assert_eq!(actions.feedback, Some("Action unconfirmed. Reload before trying again."));
             assert_eq!(revision, 6);
+        }
+    }
+
+    #[test]
+    fn m55a_only_an_unconfirmed_dispatched_reply_is_recoverable() {
+        use FriendThreadActionReply as R;
+        let reply = Some(ActionIntent::Reply);
+        assert!(unconfirmed_reply_result(true, reply, &Some(R::Unknown)));
+        assert!(!unconfirmed_reply_result(false, reply, &Some(R::Unknown)));
+        assert!(!unconfirmed_reply_result(true, Some(ActionIntent::Rating(true)), &Some(R::Unknown)));
+        // None after poll has finished means a retired lease, not a lost receipt.
+        for terminal in [None, Some(R::Unavailable), Some(R::Changed),
+            Some(R::Confirmed(FriendThreadActionEffect::ReplyPosted { comment_id: 7, total: 1 }))] {
+            assert!(!unconfirmed_reply_result(true, reply, &terminal));
+            assert!(!may_keep_review_failure(false, true, &terminal));
+            assert!(may_keep_review_failure(false, false, &terminal), "ordinary unsent draft rule is unchanged");
+        }
+        assert!(may_keep_review_failure(false, true, &Some(R::Unknown)));
+        assert!(!may_keep_review_failure(true, true, &Some(R::Unknown)));
+    }
+
+    #[test]
+    fn m55a_uncertain_text_requires_same_visit_original_access_and_new_positive_read() {
+        use model::detail_social::{AppUserNewsEvent, AppUserNewsKind};
+        use std::cell::Cell;
+        let make = |viewer: u32, visit, login, post_id| {
+            let viewer=model::account_to_steam_id(viewer);
+            let actor=model::account_to_steam_id(23);
+            let mut state=client::State::default();
+            state.phase=client::state::Phase::LoggedIn;
+            state.steam_id=viewer;
+            state.friends.insert(actor,model::Relationship::Friend);
+            FriendStatusThread::from_native_post(FriendThreadView { viewer, login_generation:login,
+                link_generation:1, access_generation:1, reader_visit:visit, language:"english".into() },
+                &state, &AppUserNewsEvent { app_id:42, actor, time:post_id,
+                    kind:AppUserNewsKind::UserStatus("synthetic post".into()) }).unwrap()
+        };
+        let original=make(21,1,1,101);
+        for (current, original_live, can_post, settled, reading, expected) in [
+            (original.clone(),true,Some(true),true,false,true),
+            (make(22,1,1,101),true,Some(true),true,false,false), // other account
+            (make(21,1,2,101),true,Some(true),true,false,false), // account ABA
+            (make(21,2,1,101),true,Some(true),true,false,false), // exit and re-enter
+            (make(21,1,1,102),true,Some(true),true,false,false), // different post
+            (original.clone(),false,Some(true),true,false,false), // loss then new access
+            (original.clone(),true,Some(false),true,false,false),
+            (original.clone(),true,None,true,false,false),
+            (original.clone(),true,Some(true),false,false,false),
+            (original.clone(),true,Some(true),true,true,false),
+        ] {
+            let old_access=Cell::new(true);
+            let text="synthetic🙂\n<b>literal</b>";
+            let mut card=Actions::default();
+            card.availability.0=Some(true);
+            card.draft=text.into();
+            let held=UnconfirmedReply::capture(&original,Some(&old_access), |a|a.get(), &mut card).unwrap();
+            assert!(card.draft.is_empty());
+            card.cancel();
+            old_access.set(original_live);
+            card.availability.0=can_post;
+            assert_eq!(held.restore(&current, |a|a.get(), settled, reading, &mut card), expected);
+            assert_eq!(card.recovered_reply,expected);
+            assert_eq!(card.draft, if expected {text} else {""});
+            assert!(!card.busy(), "restoring is not review, confirmation, or resubmission");
+            assert!(!may_suspend_draft(&card), "an uncertain reply never enters the Home return cache");
+            if expected {
+                let screen=Id::new("synthetic-recovery");
+                assert_eq!(card.focus(screen),screen.with(("thread-action-card","reply")));
+                let mut intent=Some(ActionIntent::Reply);
+                let focus=cancel_action_state(&mut card,&mut intent,&mut None,&mut vec![],&mut None,
+                    &mut None,&mut Stage::Ready,&mut 0, screen, true);
+                assert_eq!(focus,card.focus(screen));
+                assert!(card.draft.is_empty() && !card.recovered_reply && intent.is_none());
+                settle_read_actions(&mut card,(Some(true),None));
+                assert!(card.draft.is_empty(), "permission refresh cannot resurrect cancelled text");
+            }
         }
     }
 }

@@ -37,6 +37,28 @@ pub(crate) fn osk_cluster_spans(text: &str) -> Vec<(usize, usize)> {
             0xfe00..=0xfe0f | 0xfe20..=0xfe2f | 0x1f3fb..=0x1f3ff |
             0xe0020..=0xe007f | 0xe0100..=0xe01ef)
     }
+
+    // GB6-8: decomposed Korean syllables and precomposed LV/LVT followed
+    // by a combining jamo must be one editing stop. This covers a common
+    // CJK composition without merging independent neighbouring syllables.
+    #[derive(Clone, Copy)]
+    enum Hangul { L, V, T, Lv, Lvt, Other }
+    fn hangul(c: char) -> Hangul {
+        match c as u32 {
+            0x1100..=0x115f | 0xa960..=0xa97c => Hangul::L,
+            0x1160..=0x11a7 | 0xd7b0..=0xd7c6 => Hangul::V,
+            0x11a8..=0x11ff | 0xd7cb..=0xd7fb => Hangul::T,
+            n @ 0xac00..=0xd7a3 if (n - 0xac00) % 28 == 0 => Hangul::Lv,
+            0xac00..=0xd7a3 => Hangul::Lvt,
+            _ => Hangul::Other,
+        }
+    }
+    fn joins_hangul(p: char, c: char) -> bool {
+        use Hangul::*;
+        matches!((hangul(p), hangul(c)),
+            (L, L | V | Lv | Lvt) | (Lv | V, V | T) | (Lvt | T, T))
+    }
+
     fn regional(c: char) -> bool { matches!(c as u32, 0x1f1e6..=0x1f1ff) }
     // Retain the existing common pictograph coverage, including the two
     // newer head-shake sequence arrows (U+2194/U+2195). RI and modifiers
@@ -59,7 +81,7 @@ pub(crate) fn osk_cluster_spans(text: &str) -> Vec<(usize, usize)> {
         let joins = prior.is_some_and(|p| {
             (p == '\r' && c == '\n')
                 || (!p.is_control() && !c.is_control()
-                    && (extend(c) || c == '\u{200d}' || (p == '\u{200d}' && pictograph_zwj && pictographic(c))
+                    && (joins_hangul(p, c) || extend(c) || c == '\u{200d}' || (p == '\u{200d}' && pictograph_zwj && pictographic(c))
                         || (regional(p) && regional(c) && ri % 2 == 1)))
         });
         if i > 0 && !joins {
@@ -525,4 +547,106 @@ mod tests {
         assert_eq!((collapsed.caret, collapsed.anchor), (9, None));
         assert_eq!(launcher_selection_bounds(text, 9..9), None);
     }
+
+    #[test]
+    fn m54y_mixed_cjk_composed_stops_include_decomposed_hangul() {
+        let parts = [
+            "e\u{301}", "\u{5c71}\u{302b}", "\u{1100}\u{1161}\u{11a8}",
+            "\u{ac00}\u{11a8}", "\u{ac01}\u{11a8}",
+            "\u{1f1e8}\u{1f1f3}", "\u{1f1fa}\u{1f1f8}",
+            "\u{1f469}\u{1f3fd}\u{200d}\u{1f4bb}", "1\u{fe0f}\u{20e3}",
+            "\u{fb01}", "f", "i", "Z",
+        ];
+        // Use separators for Hangul clusters that are deliberately distinct.
+        let text = parts.join("|");
+        let mut expected = Vec::new();
+        let mut at = 0;
+        for (i, part) in parts.iter().enumerate() {
+            let end = at + part.chars().count();
+            expected.push((at, end));
+            if i + 1 < parts.len() { expected.push((end, end + 1)); }
+            at = end + 1;
+        }
+        assert_eq!(osk_cluster_spans(&text), expected);
+        for &(start, end) in &expected {
+            assert_eq!(osk_cluster(&text, start, false), Some((start, end)));
+            assert_eq!(osk_cluster(&text, end, true), Some((start, end)));
+            for i in start + 1..end {
+                assert_eq!(osk_snap_caret(&text, i), end);
+                assert_eq!(launcher_selection_bounds(&text, i..start), Some(start..end));
+            }
+        }
+        // Adjacent syllables, explicit Hangul control boundary and compatibility
+        // jamo are not indiscriminately welded together.
+        assert_eq!(osk_cluster_spans("\u{1100}\u{1161}\u{11a8}\u{1102}\u{1161}"), [(0, 3), (3, 5)]);
+        assert_eq!(osk_cluster_spans("\u{1100}\r\u{1161}"), [(0, 1), (1, 2), (2, 3)]);
+        assert_eq!(osk_cluster_spans("\u{3131}\u{314f}"), [(0, 1), (1, 2)]);
+        assert_eq!(osk_cluster_spans("\u{a960}\u{d7b0}\u{d7cb}"), [(0, 3)]);
+    }
+
+    #[test]
+    fn m54y_mixed_direction_and_touch_reuse_real_scrolled_galley_stops() {
+        // Mix every cluster in one text; each individual touch is projected
+        // from the same shaped galley that owns the controller caret location.
+        let tail = ["e\u{301}", "\u{5c71}\u{302b}", "\u{1100}\u{1161}\u{11a8}",
+            "\u{1f1e8}\u{1f1f3}", "\u{1f469}\u{1f3fd}\u{200d}\u{1f4bb}",
+            "\u{fb01}", "Z"];
+        let prefix = "long launcher draft ".repeat(12);
+        let text = format!("{prefix}{}", tail.concat());
+        let mut spans = Vec::new();
+        let mut at = prefix.chars().count();
+        for part in tail {
+            let end = at + part.chars().count();
+            spans.push((at, end));
+            at = end;
+        }
+        for (scale, dpr) in [(1.0, 1.0), (1.25, 1.25), (1.42, 1.42), (1.5, 1.5)] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(dpr);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut samples = Vec::new();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let galley = ui.painter().layout_no_wrap(text.clone(),
+                    egui::FontId::proportional(18.0 * scale), egui::Color32::WHITE);
+                let local_x = |i| galley.pos_from_cursor(egui::text::CCursor::new(i)).min.x;
+                let field = egui::Rect::from_min_size(egui::pos2(90.0, 55.0),
+                    egui::vec2(280.0, 40.0) * scale);
+                for &(start, end) in &spans {
+                    // Right-hand controller movement, then choose a touch
+                    // between boundaries. Repaint at the returned exact stop.
+                    let right = osk_cluster(&text, start, false).unwrap().1;
+                    let origin = egui::pos2(
+                        visible_single_line_origin(field.left() - local_x(start), local_x(right),
+                            field, 2.0 * scale, 4.0 * scale),
+                        field.center().y - galley.size().y * 0.5,
+                    );
+                    for n in 1..8 {
+                        let col = local_x(start) + (local_x(end) - local_x(start)) * n as f32 / 8.0;
+                        for y in [field.top() + 0.25, field.center().y, field.bottom() - 0.25] {
+                            let hit = egui::pos2(origin.x + col, y);
+                            let picked = launcher_caret_from_paint(&text, &galley, origin, hit);
+                            let cursor = ActivityCursor::capture(&text, picked, None, false);
+                            let left = osk_cluster(&text, end, true).unwrap().0;
+                            let painted = egui::Rect::from_min_size(
+                                egui::pos2(origin.x + local_x(cursor.caret), origin.y),
+                                egui::vec2(2.0 * scale, galley.size().y));
+                            samples.push((start, end, right, left, picked, cursor.caret,
+                                field.contains(hit), origin.x < field.left(), painted.min.x.is_finite(),
+                                (painted.min.x - origin.x - local_x(picked)).abs()));
+                        }
+                    }
+                }
+            });
+            textures.finish(&mut output);
+            assert_eq!(samples.len(), spans.len() * 21);
+            for (start, end, right, left, picked, saved, visible, scrolled, finite, delta) in samples {
+                assert_eq!((right, left), (end, start), "controller movement split the glyph cluster");
+                assert!([start, end].contains(&picked), "touch split the glyph cluster");
+                assert_eq!(saved, picked);
+                assert!(visible && scrolled && finite);
+                assert!(delta < 0.01, "painted insertion rectangle shifted from selected galley stop");
+            }
+        }
+    }
+
 }

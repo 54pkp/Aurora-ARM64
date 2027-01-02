@@ -1190,4 +1190,145 @@ mod tests {
             }
         }
     }
+
+    // The quota read and the save-copy status are independent: no quota,
+    // pending, a stacked retry, and a verified quota may each take a different
+    // height while the surrounding controls keep their own coordinate space.
+    #[test]
+    fn m54y_cloud_fold_keeps_readout_growth_below_the_cloud_switch() {
+        use super::super::{properties_cloud_status_band, properties_quota_caption_galley};
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for (width, s) in [(320.0, 1.0), (360.0, 1.42), (480.0, 1.5)] {
+                let form = Fold { left: 30.25, top: -37.125, width, s };
+                let base = form.rect(Band::Quota);
+                let cloud = form.rect(Band::Cloud);
+                let current_launch = form.rect(Band::Launch);
+                let font = w::font(13.0 * s);
+                let measure = |label: &str, wrap: f32| {
+                    let job = egui::text::LayoutJob::simple(
+                        label.into(), font.clone(), Color32::WHITE, wrap,
+                    );
+                    properties_quota_caption_galley(ui.painter(), job, wrap, wrap.is_finite()).size()
+                };
+                let capacity = "Espace utilisé : 123 456,78 Mo / Capacité disponible : 999 999,99 Mo";
+                let busy = "Synchronisation Steam Cloud demandée. Vérification de la copie sélectionnée en cours.";
+                let error = "Impossible de vérifier la capacité. La copie sélectionnée reste non confirmée.";
+                let passive = |r: Rect, label| {
+                    quota_passive_row(r, measure(label, width).y + 4.0 * s)
+                };
+                let full = |label| measure(label, f32::INFINITY).x;
+                let retry = quota_retry_row(
+                    base, 46.0 * s, full(error), measure(error, width).y + 4.0 * s,
+                    full("Confirmer la lecture"), s,
+                );
+                let button = retry.button.expect("enough room for Retry/Confirm");
+                assert!(retry.rect.contains_rect(button) && !retry.info.intersects(button));
+                assert!(button.top() > retry.info.bottom(), "long retry must stack");
+
+                // Replay Idle → Pending → Retry → Idle and require the two
+                // Idle geometries to match, not accumulate historical heights.
+                let idle = Some(passive(base, capacity));
+                let mut first_idle = None;
+                for (stage, quota, summary) in [
+                    (0, idle, "Synchronisation terminée"),
+                    (1, None, busy),
+                    (2, Some(passive(base, "Lecture de la capacité en cours…")), busy),
+                    (3, Some(retry.rect), error),
+                    (4, idle, "Synchronisation terminée"),
+                ] {
+                    let status = properties_cloud_status_band(
+                        base, quota, measure(summary, width).y + 4.0 * s, s,
+                    );
+                    if let Some(quota) = quota {
+                        assert!(quota.top() > cloud.bottom() && quota.bottom() < status.top());
+                    }
+                    let lower = form.after_quota(status);
+                    assert!(lower.rect(Band::LaunchTitle).top() > status.bottom());
+                    let launch = lower.rect(Band::Launch);
+                    let heading = Rect::from_min_size(
+                        pos2(form.left, launch.bottom() + 10.0 * s),
+                        vec2(width, (32.0 * s).max(paint::MIN_HIT_TARGET_PX)),
+                    );
+                    let disclosure = advanced_rect(heading, s);
+                    assert!(heading.contains_rect(disclosure) && !launch.intersects(disclosure));
+                    let viewport_h = 155.0;
+                    let extent = heading.bottom() + 12.0 * s - form.top;
+                    let overflow = (extent - viewport_h).max(0.0);
+                    let bottom_view = Rect::from_min_size(
+                        pos2(form.left, form.top + overflow),
+                        vec2(width, viewport_h),
+                    );
+                    assert!(bottom_view.contains_rect(launch) && bottom_view.contains_rect(disclosure));
+                    if stage == 0 {
+                        first_idle = Some((launch, disclosure));
+                    } else if stage == 3 {
+                        assert!(launch.top() > first_idle.unwrap().0.top());
+                        assert!(launch.top() > current_launch.top());
+                    } else if stage == 4 {
+                        assert_eq!(Some((launch, disclosure)), first_idle);
+                    }
+                }
+            }
+        });
+        crate::test_textures::finish_frame(&ctx, &mut output);
+    }
+
+    #[test]
+    fn m54y_cloud_fold_remeasures_long_language_and_reveals_picker_ends() {
+        use super::super::{PropertyLanguageAccess, properties_cloud_status_band, sized_properties_language_band};
+        use super::super::super::gap5_geometry as picker;
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter();
+            let french = "Chinois traditionnel (Hong Kong) / Mise à jour nécessaire / Langue installée : Portugais (Brésil)";
+            let reason = "Vérification de la copie sélectionnée en cours. Cet état ne confirme pas la synchronisation.";
+            for (w,s) in [(300.0, 1.0), (360.0, 1.42), (460.0, 1.5)] {
+                let form = Fold { left: 30.0, top: -37.0, width: w, s };
+                let (short, short_lower)=sized_properties_language_band(form, PropertyLanguageAccess::Select, painter, "Français", None);
+                let (long, long_lower)=sized_properties_language_band(form, PropertyLanguageAccess::Select, painter, french, None);
+                let (blocked, blocked_lower)=sized_properties_language_band(form, PropertyLanguageAccess::ReadOnly, painter, french, Some(reason));
+                let (short,long,blocked)=(short.unwrap(),long.unwrap(),blocked.unwrap());
+                assert!(long.height() > short.height() && blocked.height() > long.height(), "{w} {s}: language text must truly reflow");
+                for (r, low) in [(short,short_lower), (long,long_lower), (blocked,blocked_lower)] {
+                    assert_eq!(r.top(),short.top());
+                    assert!(form.rect(Band::Overlay).bottom() < r.top());
+                    assert!(r.bottom() < low.rect(Band::ResolutionTitle).top());
+                    assert!(r.bottom() < low.rect(Band::Cloud).top());
+                    let base = low.rect(Band::Quota);
+                    let reason_h = painter.layout(reason.into(),w::font(13.0*s),Color32::WHITE,w).size().y + 4.0*s;
+                    let quota = quota_passive_row(base, reason_h);
+                    let status = properties_cloud_status_band(base, Some(quota), reason_h,s);
+                    assert!(low.rect(Band::Cloud).bottom() < quota.top() && quota.bottom() < status.top());
+                    assert!(low.after_quota(status).rect(Band::LaunchTitle).top() > status.bottom());
+                }
+
+                // Vary real row heights and row counts while the live field is
+                // open. Scroll to both ends and remeasure the closed field.
+                for options in [vec!["Français","Cancel"],vec!["Français",french,"Español de Latinoamérica","Português (Brasil)","Cancel"]] {
+                    let mut y=0.0;
+                    let viewport=155.0;
+                    let bands:Vec<_>=options.iter().enumerate().map(|(i,label)| {
+                        let a=y;
+                        let h=painter.layout((*label).into(),w::font(18.0*s),Color32::WHITE,w-52.0).size().y;
+                        y+=picker::picker_row_height(picker::Menu::Language.height(i,options.len())*s,h,6.0,44.0,viewport);
+                        (a,y)
+                    }).collect();
+                    let last=bands.len()-1;
+                    let (a,b)=bands[last];
+                    let end=picker::scroll(None,last,a,b,viewport,y,0.0);
+                    assert!(a>=end-0.001 && b<=end+viewport+0.001);
+                    let start=picker::scroll(Some((last,end)),0,bands[0].0,bands[0].1,viewport,y,0.0);
+                    assert_eq!(start,0.0);
+                }
+                let (again, after)=sized_properties_language_band(form,PropertyLanguageAccess::Select,painter,french,None);
+                assert_eq!(again.unwrap(),long);
+                assert_eq!(after.rect(Band::Cloud),long_lower.rect(Band::Cloud));
+            }
+        });
+        test_textures::finish_frame(&ctx,&mut output);
+    }
 }

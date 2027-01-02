@@ -1245,6 +1245,100 @@ mod status_wake_tests {
         engine.finish_worker_probe(revision, true);
         assert_eq!(after.load(Ordering::SeqCst), 1);
     }
+
+    #[test]
+    fn m54y_reader_reopened_host_rejects_old_queue_and_duplicate_receipts() {
+        let engine = Engine::default();
+        let en = i18n::Lang::English;
+        let fr = i18n::Lang::French;
+        let now = Instant::now();
+        let old_count = Arc::new(AtomicUsize::new(0));
+        let old_registration = engine.subscribe_status_wake({
+            let count = old_count.clone();
+            move || { count.fetch_add(1, Ordering::SeqCst); }
+        });
+        let old_target = old_registration.target.clone();
+        let old_revision = initial_probe(&engine, now);
+        engine.finish_worker_probe(old_revision, true);
+        let old_generation = {
+            let mut state = engine.lock();
+            assert_eq!(state.admit("Public first", now, en), SpeechAdmission::Claimed);
+            let Work::Speech(first) = state.next_work(now, en) else { panic!("first offer") };
+            state.mark_handoff_at(first.generation, now);
+            for label in ["Public stale A", "Public stale B"] {
+                assert_eq!(state.admit(label, now, en), SpeechAdmission::Claimed);
+            }
+            assert_eq!(state.pending.as_ref().unwrap().text, "Public stale B");
+            assert!(state.resume_boundary(ResumeBoundary::Suspend));
+            assert!(state.pending.is_none(), "suspend must forget queued text");
+            assert!(!state.can_handoff_at(&first, en, now));
+            first.generation
+        };
+        engine.update_readout(true, |state| {
+            assert!(state.configure_at(ReaderSettings::default(), en, now));
+            assert!(state.configure_at(on(), fr, now));
+            state.resume_boundary(ResumeBoundary::Retire);
+            assert!(state.paused, "retire must not unpause the reopened host");
+            assert_eq!(state.admit("Public while paused", now, fr), SpeechAdmission::Unchanged);
+            assert!(matches!(state.next_work(now, fr), Work::Idle));
+        });
+        let new_count = Arc::new(AtomicUsize::new(0));
+        let _new_registration = engine.subscribe_status_wake({
+            let count = new_count.clone();
+            move || { count.fetch_add(1, Ordering::SeqCst); }
+        });
+        old_target.notify();
+        drop(old_registration);
+        assert_eq!(old_count.load(Ordering::SeqCst), 0);
+        engine.finish_worker_probe(old_revision, false);
+        assert!(!engine.lock().readout_failed(true), "old probe cannot poison new voice");
+        {
+            let mut state = engine.lock();
+            assert!(state.resume_boundary(ResumeBoundary::Resume));
+            assert!(matches!(state.next_work(now, fr), Work::Idle), "old handoff still owns drain");
+        }
+        engine.finish_worker_speech(old_generation, en, OutputReceipt::Failed, true, now);
+        let new_revision = {
+            let mut state = engine.lock();
+            let Work::Probe(revision) = state.next_work(now, fr) else { panic!("new voice probe") };
+            assert_ne!(revision, old_revision);
+            revision
+        };
+        engine.finish_worker_probe(new_revision, true);
+        let current_generation = {
+            let mut state = engine.lock();
+            assert!(matches!(state.next_work(now, fr), Work::Idle), "no stale replay");
+            assert_eq!(state.admit("Public fresh", now, fr), SpeechAdmission::Claimed);
+            let Work::Speech(current) = state.next_work(now, fr) else { panic!("fresh offer") };
+            assert_eq!(current.text, "Public fresh");
+            assert_eq!(current.language, fr);
+            state.mark_handoff_at(current.generation, now);
+            current.generation
+        };
+        engine.finish_worker_speech(old_generation, en, OutputReceipt::Success, true, now);
+        assert!(engine.lock().can_output(current_generation, fr), "duplicate drain cannot clear new owner");
+        assert_eq!(new_count.load(Ordering::SeqCst), 0);
+        engine.finish_worker_speech(current_generation, fr, OutputReceipt::NonZeroOrTimedOut, true, now);
+        engine.finish_worker_speech(current_generation, fr, OutputReceipt::Success, true, now);
+        engine.finish_worker_probe(old_revision, true);
+        assert!(engine.lock().readout_failed(true));
+        assert_eq!(new_count.load(Ordering::SeqCst), 1);
+        let retry = now + DRAINED_OUTPUT_RETRY_COOLDOWN;
+        let retried = {
+            let mut state = engine.lock();
+            assert_eq!(state.admit("Public too soon", now, fr), SpeechAdmission::Unchanged);
+            assert!(matches!(state.next_work(retry, fr), Work::Idle), "cooldown must not replay");
+            assert_eq!(state.admit("Public newer", retry, fr), SpeechAdmission::Claimed);
+            let Work::Speech(current) = state.next_work(retry, fr) else { panic!("fresh recovery") };
+            assert_eq!(current.text, "Public newer");
+            current.generation
+        };
+        engine.finish_worker_speech(retried, fr, OutputReceipt::Success, true, retry);
+        assert_eq!(new_count.load(Ordering::SeqCst), 2);
+        assert!(!engine.lock().readout_failed(true));
+        assert!(matches!(engine.lock().next_work(retry, fr), Work::Idle));
+        assert_eq!(old_count.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[cfg(test)]

@@ -4964,6 +4964,107 @@ mod tests {
     }
 
     #[test]
+    fn m55g_same_plugin_reconnect_or_reload_keeps_fresh_native_routes_available() {
+        #[derive(Default)]
+        struct Sink {
+            actions: Vec<extensions::Action>,
+            failed_browser_offers: Vec<String>,
+        }
+        impl UiActionSink for Sink {
+            fn push_action(&mut self, action: extensions::Action) {
+                self.actions.push(action);
+            }
+            fn run_game(&mut self, _: u32) {
+                panic!("this fixture must not launch a game");
+            }
+            fn loopback_env(&mut self) -> (tokio::runtime::Handle, f32) {
+                panic!("this fixture must not open a webview");
+            }
+            fn open_external_browser(&mut self, target: &str) -> bool {
+                self.failed_browser_offers.push(target.to_owned());
+                false
+            }
+        }
+        fn open_fixture(
+            plugin: &Plugin,
+            ctx: &egui::Context,
+        ) -> (Host, mpsc::Sender<HostUiAction>, mpsc::Sender<Notice>) {
+            let (mut host, events, _input) = harness();
+            let (tx, rx) = mpsc::channel(8);
+            host.plugin_name.clone_from(&plugin.name);
+            host.plugin_version.clone_from(&plugin.version);
+            host.ui_actions = rx;
+            host.ctx = ctx.clone();
+            (host, tx, events)
+        }
+        let plugin = |version: &str| Plugin {
+            name: "Fixture".into(),
+            version: Some(version.into()),
+            api_version: Some(1),
+            root: false,
+            status: super::super::inventory::Status::Loaded,
+            loaded_version: Some(version.into()),
+        };
+        let offer = |tx: &mpsc::Sender<HostUiAction>, url: &str| {
+            tx.try_send(HostUiAction::NavigateExternalUrl { url: url.into() }).is_ok()
+        };
+        let ctx = egui::Context::default();
+        for reload in [false, true] {
+            let old_plugin = plugin("1");
+            let next_plugin = plugin(if reload { "2" } else { "1" });
+            let mut sink = Sink::default();
+            let (mut old, old_ui, old_events) = open_fixture(&old_plugin, &ctx);
+            assert!(offer(&old_ui, "https://example.invalid/docs"));
+            assert!(old.drain_queued_ui_actions(&mut sink));
+            assert_eq!(sink.failed_browser_offers, ["https://example.invalid/docs"]);
+            assert!(matches!(sink.actions.as_slice(),
+                [extensions::Action::Toast(msg)] if msg == t!("Not available in Aurora")));
+            assert!(old.failure.is_none());
+            sink.actions.clear();
+
+            // An accepted action may still be queued when the old view retires.
+            assert!(offer(&old_ui, "https://store.steampowered.com/app/11/"));
+            if reload {
+                assert!(matches!(old.take_terminal_navigation(&next_plugin),
+                    Some(Some(Navigation::Back))));
+            } else {
+                assert!(old_events.try_send(Notice::Failure(Fault::Renderer)).is_ok());
+                assert!(matches!(old.take_terminal_navigation(&old_plugin),
+                    Some(Some(Navigation::Focus(super::super::HOST_RECONNECT_FOCUS)))));
+                assert!(matches!(old.explicit_reconnect(true), Some(Navigation::Reconnect)));
+                assert!(old.explicit_reconnect(true).is_none());
+            }
+            assert!(old_ui.is_closed() && old_events.is_closed());
+            assert!(!old.drain_queued_ui_actions(&mut sink));
+            assert!(!offer(&old_ui, "https://store.steampowered.com/app/22/"));
+            assert!(sink.actions.is_empty());
+
+            // A failed external offer must not make the next native route unavailable.
+            let (mut fresh, fresh_ui, _fresh_events) = open_fixture(&next_plugin, &ctx);
+            assert!(fresh.take_terminal_navigation(&next_plugin).is_none());
+            assert!(offer(&fresh_ui, "https://example.invalid/new"));
+            assert!(offer(&fresh_ui, "https://store.steampowered.com/app/570/"));
+            assert!(fresh.drain_queued_ui_actions(&mut sink));
+            assert!(matches!(sink.actions.as_slice(),
+                [extensions::Action::Toast(msg), extensions::Action::Navigate { page, arg }]
+                if msg == t!("Not available in Aurora")
+                    && page == "store" && arg.as_deref() == Some("app:570")));
+            assert_eq!(sink.failed_browser_offers,
+                ["https://example.invalid/docs", "https://example.invalid/new"]);
+            assert!(fresh.failure.is_none());
+            sink.actions.clear();
+
+            assert!(offer(&fresh_ui, "https://steamcommunity.com/market/"));
+            assert!(fresh.drain_queued_ui_actions(&mut sink));
+            assert!(matches!(sink.actions.as_slice(),
+                [extensions::Action::Navigate { page, arg: None }] if page == "market"));
+            sink.actions.clear();
+            assert!(fresh.drain_queued_ui_actions(&mut sink));
+            assert!(sink.actions.is_empty());
+        }
+    }
+
+    #[test]
     fn w52_decky_teardown_detaches_a_busy_frame_mailbox_without_blocking(){
         let (mut h,events,input)=harness();
         let old=h.frames.clone();

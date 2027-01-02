@@ -247,6 +247,18 @@ struct RetiredContact {
     current: u32,
 }
 
+// Selection may commit during a pass that never reaches the display. Keep
+// only its logical owner, never another snapshot or an input event. If the
+// next pass has no valid presented source, it must not capture that
+// intermediate selection as a new outgoing image.
+#[derive(Clone)]
+struct UnpresentedSelection {
+    domain: PaintDomain,
+    frame: u64,
+    pass: u64,
+    to: u32,
+}
+
 fn contact_domain(a: &PaintDomain, b: &PaintDomain) -> bool {
     a.scope == b.scope && a.hidden == b.hidden && a.viewport == b.viewport
         && a.boundary == b.boundary
@@ -307,10 +319,11 @@ impl BodyPaint {
         boundary_blocked: bool,
     ) -> (Option<Self>, bool) {
         let ctx = ui.ctx();
-        let (old, fence, contact) = ctx.data_mut(|d| (
+        let (old, fence, contact, selection) = ctx.data_mut(|d| (
             d.remove_temp::<Option<Pending>>(key).flatten(),
             d.remove_temp::<Option<PointerFence>>(key).flatten(),
             d.remove_temp::<Option<RetiredContact>>(key).flatten(),
+            d.remove_temp::<Option<UnpresentedSelection>>(key).flatten(),
         ));
         let frame = ctx.cumulative_frame_nr();
         let pass = ctx.cumulative_pass_nr();
@@ -346,6 +359,21 @@ impl BodyPaint {
             Some(p) => (None, was_moving && matches!(p.timeline.sample(p.sampled_at), Phase::Exit(..))),
             None => (None, false),
         };
+        let switch = switch.filter(|(to, dir)| *to != current && dir.is_finite() && dir.abs() == 1.0);
+        let unpresented = old.is_none() && selection.is_some_and(|p| {
+            p.frame == frame && p.pass < pass && p.to == current
+                && domain.as_ref().is_some_and(|d| contact_domain(d, &p.domain))
+        });
+        if let Some(domain) = domain.as_ref()
+            && (switch.is_some() || unpresented)
+        {
+            // This is a same-frame receipt only. Carry across another
+            // discarded paint, but a new visit/epoch or frame retires it.
+            ctx.data_mut(|d| d.insert_temp(key, Some(UnpresentedSelection {
+                domain: domain.clone(), frame, pass,
+                to: switch.map_or(current, |(to, _)| to),
+            })));
+        }
         // Scope retirement wins before pointer fencing. Modal, account,
         // viewport, native wake, reduced motion and reflow are independent
         // boundaries. A real pointer addressed to earlier translated ink
@@ -366,8 +394,7 @@ impl BodyPaint {
         if carry_contact && let Some(domain) = domain.as_ref() {
             // A real tab switch changes the current logical destination on
             // the next pass. Preserve the fence only for that known owner.
-            let next = switch.filter(|(to, dir)| *to != current && dir.is_finite() && dir.abs() == 1.0)
-                .map_or(current, |(to, _)| to);
+            let next = switch.map_or(current, |(to, _)| to);
             ctx.data_mut(|d| d.insert_temp(key, Some(RetiredContact {
                 domain: domain.clone(), frame, current: next,
             })));
@@ -379,15 +406,13 @@ impl BodyPaint {
         }
         let transition = (|| {
             let domain = domain?;
-            if lost_exit_source { return None; }
+            if lost_exit_source || unpresented { return None; }
             let make_pending = |to, dir, origin| Pending {
                 domain: domain.clone(), from: current, to,
                 timeline: Timeline::new(now, dir, origin), sampled_at: now, frame, pass,
                 snapshot_frame: None, old: Vec::new(),
             };
-            let (pending, capture, reverse_snapshot) = if let Some((to, dir)) =
-                switch.filter(|(to, dir)| *to != current && dir.is_finite() && dir.abs() == 1.0)
-            {
+            let (pending, capture, reverse_snapshot) = if let Some((to, dir)) = switch {
                 match old {
                     Some(mut p) => match p.timeline.sample(now) {
                         Phase::Exit(off, alpha) if to == p.from => {
@@ -1674,6 +1699,90 @@ mod tests {
         assert_sampled_ink(settled.2, 0.0, 1.0, egui::Color32::GREEN);
         assert!(ctx.data(|d| d.get_temp::<Option<PointerFence>>(key).flatten().is_none()));
         assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_none()));
+    }
+
+    #[test]
+    fn m54y_same_frame_double_switch_late_discard() {
+        m54y_same_frame_double_switch(false);
+    }
+
+    #[test]
+    fn m54y_same_frame_double_switch_early_discard() {
+        m54y_same_frame_double_switch(true);
+    }
+
+    fn m54y_same_frame_double_switch(early_discard: bool) {
+            for destination in [0_u32, 2] {
+                let ctx = Context::default();
+                ctx.options_mut(|opt| opt.max_passes = std::num::NonZeroUsize::new(2).unwrap());
+                let mut textures = FrameTextures::default();
+                let key = Id::unique("m54y-double-switch");
+                let scope = Some(Id::unique("m54y-visit"));
+                let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+                let ink = Rect::from_min_size(egui::pos2(100.0, 200.0), vec2(40.0, 40.0));
+                let colors = [egui::Color32::RED, egui::Color32::GREEN, egui::Color32::BLUE];
+                let (input, notify) = crate::odin_resume::Input::test_pair();
+                ctx.data_mut(|data| data.insert_temp(Id::NULL, input));
+                let mut passes = 0;
+                let mut observed = Vec::new();
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(view), time: Some(1.0), ..Default::default()
+                }, |ui| {
+                    // The real Search body uses is_start to choose outgoing
+                    // paint; otherwise it paints the committed destination.
+                    let current = u32::from(passes != 0);
+                    let to = if passes == 0 { 1 } else { destination };
+                    let dir = if to > current { 1.0 } else { -1.0 };
+                    let (motion, fence) = BodyPaint::begin(ui, key, scope, None,
+                        view, view, 1.0, current, Some((to, dir)), false);
+                    let start = motion.as_ref().is_some_and(BodyPaint::is_start);
+                    let painted = if start { current } else { to };
+                    observed.push((motion.is_some(), fence, painted));
+                    ui.painter().rect_filled(ink, 0.0, colors[painted as usize]);
+                    if passes == 0 && early_discard {
+                        ui.ctx().request_discard("first selection discarded before finish");
+                    }
+                    if let Some(motion) = motion { motion.finish(ui, false); }
+                    if passes == 0 && !early_discard {
+                        ui.ctx().request_discard("first selection discarded after finish");
+                    }
+                    passes += 1;
+                });
+                textures.finish(&mut output);
+                assert_eq!(passes, 2);
+                assert_eq!(observed, [(true, false, 0), (false, false, destination)],
+                    "discarded first pass must not animate the never-presented middle tab: early={early_discard}");
+                let shape = output.shapes.iter().find_map(|c| match &c.shape {
+                    Shape::Rect(r) if r.rect == ink => Some((r.rect, r.fill)),
+                    _ => None,
+                });
+                assert_sampled_ink(shape, 0.0, 1.0, colors[destination as usize]);
+                assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_none()));
+
+                // A subsequent ordinary shoulder edge still captures the
+                // currently presented source. Back/owner exit and an input
+                // epoch reset retire the lease even before EXIT completes.
+                let ordinary = motion_frame(&ctx, &mut textures, key, scope,
+                    1.02, destination, Some((1, if destination == 0 { 1.0 } else { -1.0 })),
+                    colors[destination as usize], vec![]);
+                assert!(ordinary.0 && !ordinary.1);
+                notify(crate::odin_resume::Action::PrepareForSleep);
+                notify(crate::odin_resume::Action::Resume);
+                let back = motion_frame(&ctx, &mut textures, key, None, 1.04, 1,
+                    None, colors[1], vec![]);
+                assert!(!back.0 && !back.1);
+                assert_sampled_ink(back.2, 0.0, 1.0, colors[1]);
+                let direct = motion_frame(&ctx, &mut textures, key, scope, 1.06, 1,
+                    Some((2, 1.0)), colors[1],
+                    vec![egui::Event::PointerButton {
+                        pos: ink.center(), button: egui::PointerButton::Primary,
+                        pressed: true, modifiers: egui::Modifiers::NONE,
+                    }, egui::Event::PointerButton {
+                        pos: ink.center(), button: egui::PointerButton::Primary,
+                        pressed: false, modifiers: egui::Modifiers::NONE,
+                    }]);
+                assert!(direct.0 && !direct.1);
+            }
     }
 
     #[test]

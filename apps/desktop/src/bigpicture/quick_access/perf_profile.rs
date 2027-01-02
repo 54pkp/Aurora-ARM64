@@ -5662,8 +5662,11 @@ impl Panel {
         let scope = self.store.active_scope(active_app);
         let owner = self.armada_owner(state, active_app);
         let wake = super::current_wake_epoch();
-        let observed = self.armada.current_for(owner, Instant::now()).and_then(ArmadaSample::cpu);
+        let sample = self.armada.current_for(owner, Instant::now());
+        let observed = sample.and_then(ArmadaSample::cpu);
         let before = self.store.active_profile(active_app).cpu_lavd;
+        let proof = cpu_row_proof(sample, before);
+        super::qam_perf_cpu_proof(rows.ui.ctx(), proof);
         let (key, label) = cpu_override_row(scope);
         let item = qa_id(key);
         qa_caption(rows, t!("CPU scheduling"));
@@ -5690,8 +5693,10 @@ impl Panel {
         };
         let requested = if (toggle.is_some() || lavd.is_some()) && !scope_transition
             && super::current_wake_epoch() == wake && cpu_edit_frame_is_current(rows, scope) {
-            let fresh = self.armada.current_for(owner, Instant::now()).and_then(ArmadaSample::cpu);
-            cpu_override_after_input(before, toggle, lavd, fresh)
+            let fresh = self.armada.current_for(owner, Instant::now());
+            if proof.is_some() && cpu_row_proof(fresh, before) == proof {
+                cpu_override_after_input(before, toggle, lavd, fresh.and_then(ArmadaSample::cpu))
+            } else { before }
         } else { before };
         let changed = before != requested
             && self.store.update_active(active_app, |p| p.cpu_lavd = requested);
@@ -8011,6 +8016,18 @@ fn gpu_status_note(
     }
 }
 
+// Only the CPU provider and its readback witness the scheduler rows. Repeated
+// polls from that same provider do not change the input identity. With no
+// getter a saved override can still be withdrawn, never created or retargeted.
+fn cpu_row_proof(sample: Option<&ArmadaSample>, saved: Option<bool>) -> Option<egui::Id> {
+    let read = sample.and_then(|s| {
+        let provider = s.cpu.as_ref()?;
+        Some((&provider.bus, &provider.unique, s.ticket.view.login, s.ticket.view.visit,
+            s.ticket.view.wake, s.cpu()?))
+    });
+    (read.is_some() || saved.is_some()).then(|| egui::Id::unique(("cpu-scheduler-row", read, saved)))
+}
+
 fn cpu_override_row(scope: ProfileScope) -> (&'static str, &'static str) {
     match scope {
         ProfileScope::Global => ("perf-cpu-global-override", t!("Global CPU scheduler override")),
@@ -8168,6 +8185,13 @@ mod m42q_cpu_tests {
                 let _ = qa::end_qam_perf_edits(ui.ctx());
             });
             textures.finish(&mut out);
+            if !panel.steam_basic_view && !focus.exists(global) && !focus.exists(game) {
+                let shown: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text()), _ => None,
+                }).collect();
+                assert!(shown.contains(&t!("Readback unavailable")), "missing CPU getter is not an implementation gap");
+                assert!(!shown.contains(&t!("Not implemented")));
+            }
             (changed, [global, game, lavd].map(|id| focus.exists(id)))
         };
         let sample = |panel: &mut Panel, state: &client::State| {
@@ -8201,6 +8225,19 @@ mod m42q_cpu_tests {
         assert_eq!(panel.store.active_profile(Some(a)).cpu_lavd, None);
         assert_eq!(panel.store.global.cpu_lavd, Some(true));
         assert_eq!(panel.store.active_profile(Some(b)).cpu_lavd, Some(true));
+
+        // A fresh getter from another provider can have exactly the same
+        // value, row ID, app and bounds. Only new input on that paint may seed
+        // this game's override. Do not invalidate every same-provider poll.
+        sample(&mut panel, &state);
+        assert!(!frame(&mut panel, &state, 3, game, 0).0);
+        panel.armada.sample.as_mut().unwrap().cpu = Some(armada_fixture_provider(37));
+        assert!(!frame(&mut panel, &state, 3, game, 1).0, "new CPU provider is not the previous painted row");
+        assert_eq!(panel.store.active_profile(Some(a)).cpu_lavd, None);
+        assert!(frame(&mut panel, &state, 3, game, 1).0);
+        assert_eq!(panel.store.active_profile(Some(a)).cpu_lavd, Some(false));
+        assert_eq!(panel.store.active_profile(Some(b)).cpu_lavd, Some(true));
+        assert_eq!(panel.store.global.cpu_lavd, Some(true));
     }
 }
 

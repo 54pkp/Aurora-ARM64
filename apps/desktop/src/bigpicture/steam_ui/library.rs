@@ -5880,8 +5880,8 @@ fn draw_capsule_grid(
     }
     let jump = if let Some(packed) = shelves {
         if input.lt == input.rt || model.search_open { None } else {
-            let page_rows = (clip.height() / row_h).floor().max(1.0) as usize;
-            packed.page(focused.map(|(_, i)| i), input.rt, page_rows).and_then(|i| ids.get(i)).copied()
+            packed.page_visible(focused.map(|(_, i)| i), input.rt, paint_clip)
+                .and_then(|i| ids.get(i)).copied()
         }
     } else { trigger_page_target(bp, input, model.search_open, cols, row_h, ids, |id| plan.index_of(id)) };
     let row_of = |index: usize| shelves.map_or(index / cols, |p| p.cells()[index].row);
@@ -5903,7 +5903,8 @@ fn draw_capsule_grid(
     // offset. An off-screen returned card reveals only after motion settles.
     let (recovering, manual_owner) = if interactive {
         recover_repacked_game_focus(bp, ui, old.as_ref(), focused, tile, top,
-            clip.intersect(input.view), manual_scroll, jump.is_some(), replaced || returning)
+            if shelves.is_some() { paint_clip } else { clip.intersect(input.view) },
+            manual_scroll, jump.is_some(), replaced || returning)
     } else {
         (None, None)
     };
@@ -5997,7 +5998,9 @@ fn draw_capsule_grid(
     {
         if !manual_scroll && !bp.focus.by_pointer {
             let sc = bp.scroller("page");
-            if let Some(next) = scene.grid.reveal(sc.target, sc.pos, card(index).top(), clip.top(), clip.bottom()) {
+            if paint_clip.is_finite() && paint_clip.is_positive()
+                && let Some(next) = scene.grid.reveal(sc.target, sc.pos, card(index).top(), paint_clip.top(), paint_clip.bottom())
+            {
                 sc.target = next;
                 if (sc.target - sc.pos).abs() >= 0.5 { ui.ctx().request_repaint(); }
             }

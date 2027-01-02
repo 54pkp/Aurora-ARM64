@@ -34,6 +34,15 @@ pub(crate) fn disambiguate_drive_labels(options: &mut [(String, String)]) {
             *caption = format!("{} · {caption}", i + 1);
         }
     }
+    // An authored volume name can itself start with an ordinal. If the
+    // decorated list still collides, give every original caption its own
+    // positional discriminator. Keys and ordering remain untouched.
+    let mut visible = std::collections::BTreeSet::new();
+    if options.iter().any(|(_, caption)| !visible.insert(caption.clone())) {
+        for (i, ((_, caption), original)) in options.iter_mut().zip(captions).enumerate() {
+            *caption = format!("{} · {original}", i + 1);
+        }
+    }
 }
 
 pub(crate) fn move_drive_labels<'a>(paths: impl Iterator<Item = &'a std::path::Path>) -> Vec<String> {
@@ -124,6 +133,41 @@ mod w39a_installed_files {
         let captions = move_drive_labels(dirs.iter().map(std::path::Path::new));
         assert_eq!(captions.len(), dirs.len());
         assert_ne!(captions[1], captions[2]);
+    }
+
+
+    #[test]
+    fn m54y_generated_ordinals_cannot_collide_with_another_volume_name() {
+        let long_name = "同名储存装置非常长的游戏资料标签";
+        let roots = [
+            PathBuf::from(format!("/run/media/fixture/{long_name}/Library")),
+            PathBuf::from(format!("/run/media/other/{long_name}/Library")),
+            PathBuf::from(format!("/run/media/third/2 · {long_name}/Library")),
+        ];
+        for locale in [hardware_info::DisplayLocale::En, hardware_info::DisplayLocale::ZhCn] {
+            let mut options = roots.iter().map(|p| drive_option(p, None,
+                hardware_info::classify_storage_kind(p), locale)).collect::<Vec<_>>();
+            let original = options.clone();
+            assert_eq!(original[0].1, original[1].1);
+            assert_eq!(original[2].1, format!("2 · {}", original[1].1));
+            disambiguate_drive_labels(&mut options);
+            let unique = options.iter().map(|(_, caption)| caption).collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(unique.len(), roots.len(), "a generated ordinal must not create a new ambiguous row");
+            for (i, ((key, caption), (old_key, old_caption))) in options.iter().zip(&original).enumerate() {
+                assert_eq!(key, old_key, "decoration must not retarget a preference or action");
+                assert_eq!(caption, &format!("{} · {old_caption}", i + 1));
+                assert!(caption.contains(long_name) && !caption.contains("/run/media/"));
+            }
+        }
+        let source = inventory_drive_caption(&roots, &roots[0]).unwrap();
+        let targets = inventory_move_drive_labels(&roots, &roots[0], &roots[1..]);
+        assert!(source.starts_with("1/3 · ") && targets[0].starts_with("2/3 · "));
+        assert_ne!(source, targets[0]); assert_ne!(targets[0], targets[1]);
+        let reordered = vec![roots[2].clone(), roots[1].clone()];
+        assert!(inventory_drive_caption(&reordered, &roots[0]).is_none());
+        assert!(inventory_drive_caption(&[roots[0].clone(), roots[0].clone()], &roots[0]).is_none());
+        let retained = inventory_move_drive_labels(&reordered, &roots[1], std::slice::from_ref(&roots[0]));
+        assert!(retained[0].starts_with("3/3 · "));
     }
 
     #[test]

@@ -5918,4 +5918,103 @@ mod w21_hud_tests {
         assert_eq!(sample.sanitized_native_fps(), None);
         assert_eq!(sample.sanitized_framegen_fps(), None);
     }
+
+    #[test]
+    fn m55e_digit_transition_keeps_order_and_ink() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        for size in [vec2(1920.0, 1080.0), vec2(1280.0, 720.0)] {
+        let viewport = Rect::from_min_size(pos2(9.375, 7.625), size);
+        let corner = HudCorner::TopRight;
+        for ppp in [1.0_f32, 1.42, 1.5] {
+            for factor in [1.0_f32, 1.25, 1.5] {
+                for level in PerfOverlayLevel::ALL.into_iter().filter(|l| l.is_visible()) {
+                    let mut first_panel = None;
+                    for (sample_index, (fps, fps_text, interval, ft_text)) in [
+                        (Some(9.0), "9", Some(9.94), "9.9 ms"),
+                        (Some(99.0), "99", Some(99.96), "100.0 ms"),
+                        (Some(9999.0), "9999", Some(10_000.0), "10000.0 ms"),
+                        (None, "--", None, "--"),
+                        (Some(0.0005), "<0.001", Some(0.04), "<0.1 ms"),
+                        (Some(9.0), "9", Some(9.94), "9.9 ms"),
+                    ].into_iter().enumerate() {
+                        let mut sample = sample_snapshot();
+                        sample.native_fps = fps;
+                        sample.framegen_output_fps = Some(123.0);
+                        sample.generated_frames = Some(1234);
+                        sample.direct_scanout = Some(true);
+                        sample.frametime_ms = interval;
+                        // A missing current interval is not a missing history.
+                        // Keep actual prior samples in the ring without relabeling them.
+                        let mut raw = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
+                        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+                        let mut expected = Vec::<String>::new();
+                        let mut panel = Rect::NOTHING;
+                        let mut text_rect = Rect::NOTHING;
+                        let mut out = ctx.run_ui(raw, |ui| {
+                            let mut layout = compute_perf_hud_layout(level, &sample, viewport, corner, HudLocale::En).unwrap();
+                            apply_hud_text_factor(&mut layout, viewport, corner, factor);
+                            assert!((layout.text_factor - factor).abs() < 0.001);
+                            reflow_hud_rows(ui.ctx(), &mut layout, viewport, corner);
+                            assert!(fit_short_hud_rows(ui.ctx(), &mut layout));
+                            let safe = hud_safe_viewport(viewport, (14.0 * layout.scale).round());
+                            assert!(safe.expand(0.002).contains_rect(layout.panel_rect));
+                            if level != PerfOverlayLevel::HorizontalBar {
+                                assert!((layout.panel_rect.right() - safe.right()).abs() <= 0.002,
+                                    "{level:?}: right edge drift");
+                            }
+                            panel = layout.panel_rect;
+                            text_rect = hud_text_rect(&layout);
+                            assert!(panel.contains_rect(text_rect));
+                            if let Some(plot) = layout.sparkline_rect {
+                                assert!(!plot.intersect(text_rect).is_positive());
+                            }
+                            for row in &layout.rows {
+                                for seg in &row.segments {
+                                    if !seg.label.is_empty() { expected.push(seg.label.clone()); }
+                                    expected.push(seg.value.clone());
+                                }
+                            }
+                            assert!(expected.windows(2).any(|p| p[0] == "Native FPS" && p[1] == fps_text));
+                            assert!(expected.windows(2).any(|p| p[0] == "FrameGen Out" && p[1] == "123 FPS"));
+                            let index = |label: &str| expected.iter().position(|v| v == label).unwrap();
+                            assert!(index("Native FPS") < index("FrameGen Out"));
+                            if level != PerfOverlayLevel::FpsOnly {
+                                assert!(expected.windows(2).any(|p| p[0] == "FT" && p[1] == ft_text));
+                                assert!(index("Native FPS") < index("FT") && index("FT") < index("CPU") && index("CPU") < index("GPU"));
+                                if level == PerfOverlayLevel::HorizontalBar { assert!(index("FrameGen Out") < index("FT")); }
+                                else { assert!(index("FT") < index("FrameGen Out")); }
+                            }
+                            assert!(paint_layout_contents(&ui.painter().with_clip_rect(panel), &layout, &sample));
+                        });
+                        textures.finish(&mut out);
+                        if sample_index == 0 { first_panel = Some(panel); }
+                        if sample_index == 5 { assert_eq!(first_panel, Some(panel), "restored reading restores exact geometry"); }
+                        assert!((out.pixels_per_point - ppp).abs() < 0.001);
+                        let mut actual = Vec::new();
+                        let mut painted = Vec::<Rect>::new();
+                        for shape in &out.shapes {
+                            let Shape::Text(t) = &shape.shape else { continue };
+                            let origin = vec2((t.pos.x * ppp).round(), (t.pos.y * ppp).round()) / ppp;
+                            let ink = t.galley.mesh_bounds.translate(origin);
+                            if ink.is_positive() {
+                                assert!(shape.clip_rect.expand(0.002).contains_rect(ink)
+                                    && text_rect.expand(0.002).contains_rect(ink)
+                                    && panel.expand(0.002).contains_rect(ink),
+                                    "{level:?} {ppp} {factor}: {:?} {ink:?}", t.galley.text());
+                                assert!(painted.iter().all(|prev| !prev.shrink(0.002).intersect(ink).is_positive()),
+                                    "{level:?} {ppp} {factor}: overlapping {:?}", t.galley.text());
+                                painted.push(ink);
+                            }
+                            assert!(!t.galley.elided, "complete numeric reading");
+                            if t.galley.text() != "|" { actual.push(t.galley.text().to_owned()); }
+                        }
+                        assert_eq!(actual, expected, "{level:?} {ppp} {factor} {fps_text} {ft_text}");
+                    }
+                }
+            }
+        }
+        }
+    }
+
 }

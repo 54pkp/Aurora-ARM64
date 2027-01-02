@@ -333,6 +333,8 @@ pub(crate) mod wake_readback {
         generation: u64,
         running: bool,
         requested: bool,
+        followup_used: bool,
+        churn_backoff_at: Option<Instant>,
         completed_at: Option<Instant>,
         started_at: Option<Instant>,
         snapshot: Option<(bool, String)>,
@@ -356,10 +358,22 @@ pub(crate) mod wake_readback {
             let due = self
                 .completed_at
                 .is_none_or(|at| now.saturating_duration_since(at) >= REFRESH_AFTER);
-            if self.running || !(invalidated || requested && due) {
+            if self.running {
+                return None;
+            }
+            // Do not let invalidations bypass backoff after repeated retirement.
+            // They still advance generation, so no pre-wake proof survives.
+            if self.churn_backoff_at.is_some_and(|at| {
+                now.saturating_duration_since(at) < REFRESH_AFTER
+            }) {
+                return None;
+            }
+            self.churn_backoff_at = None;
+            if !(invalidated || requested && due) {
                 return None;
             }
             self.running = true;
+            self.followup_used = false;
             self.started_at = Some(now);
             Some(self.generation)
         }
@@ -394,8 +408,21 @@ pub(crate) mod wake_readback {
             now: Instant,
         ) -> Option<u64> {
             if ticket != self.generation {
-                self.started_at = Some(now);
-                return Some(self.generation);
+                if !self.followup_used {
+                    self.followup_used = true;
+                    self.started_at = Some(now);
+                    return Some(self.generation);
+                }
+                // A second retirement exhausts this worker's immediate retry.
+                // Release it without publishing a stale result. The next read
+                // requires a fresh request or invalidation after backoff.
+                self.running = false;
+                self.requested = false;
+                self.started_at = None;
+                self.snapshot = None;
+                self.completed_at = Some(now);
+                self.churn_backoff_at = Some(now);
+                return None;
             }
             self.running = false;
             let started = self.started_at.take().filter(|at| {
@@ -677,6 +704,97 @@ pub(crate) mod wake_readback {
             assert!(after.fresh_at(t1 + MAX_AGE - std::time::Duration::from_millis(1)));
             assert!(!after.fresh_at(t1 + MAX_AGE));
             assert_eq!(c.request_witness(8, t1 + MAX_AGE), None);
+        }
+
+
+        #[test]
+        fn m55e_unsynced_wake_and_source_churn_limits_worker_followup() {
+            use super::super::super::net_diag::{ClockSyncReport, TimedatectlInfo};
+            let t = Instant::now();
+            let wall = 1_800_000_000;
+            let mut c = Cache::default();
+            let first = c.poll(1, false, t).unwrap();
+            assert_eq!(c.finish(first, Some((false, "UTC".into())), t), None);
+            let waiting = c.request_witness(1, t).unwrap();
+            assert!(ClockSyncReport::evaluate(Some(&TimedatectlInfo {
+                ntp_synchronized: Some(waiting.value.0),
+                ..Default::default()
+            }), None, Some(wall)).is_waiting_for_ntp());
+
+            // Resume while waiting; a clock correction and newer wake compete
+            // with the old read before its worker can return.
+            let resume = t + Duration::from_secs(1);
+            let old = c.poll(2, false, resume).unwrap();
+            assert_eq!(c.request_witness(2, resume), None);
+            assert_eq!(c.poll(2, true, resume), None);
+            assert_eq!(c.poll(3, false, resume), None);
+            let followup = c.finish(old, Some((true, "UTC".into())), resume).unwrap();
+            assert_ne!(followup, old);
+            assert_eq!(c.request_witness(3, resume), None);
+
+            // A second discontinuity during the follow-up cancels the in-flight
+            // generation. A delayed positive reply cannot prove sync or keep
+            // a worker issuing local read commands indefinitely.
+            let canceled = resume + Duration::from_secs(1);
+            assert_eq!(c.poll(4, false, canceled), None);
+            assert_eq!(c.finish(followup, Some((true, "Old".into())), canceled), None,
+                "at most one immediate coalesced follow-up per worker");
+            assert_eq!(c.request_witness(4, canceled), None);
+            assert_eq!(c.poll(4, false, canceled), None);
+
+            // Even fresh wake/step churn cannot bypass the existing refresh
+            // interval after exhausting that budget; no stale request survives.
+            for second in 1..REFRESH_AFTER.as_secs() {
+                let now = canceled + Duration::from_secs(second);
+                let wake = 4 + second;
+                assert_eq!(c.request_witness(wake, now), None);
+                assert_eq!(c.poll(wake, true, now), None);
+            }
+            let retry_at = canceled + REFRESH_AFTER;
+            let wake = 3 + REFRESH_AFTER.as_secs();
+            assert_eq!(c.poll(wake, false, retry_at), None,
+                "no background retry after the retired requests");
+            assert_eq!(c.request_witness(wake, retry_at), None);
+            let newest = c.poll(wake, false, retry_at).unwrap();
+            assert_ne!(newest, followup);
+            assert_eq!(c.finish(newest, Some((true, "Asia/Kolkata".into())), retry_at), None);
+            let synced = c.request_witness(wake, retry_at).unwrap();
+            assert_eq!(synced.value, (true, "Asia/Kolkata".into()));
+            assert!(ClockSyncReport::evaluate(Some(&TimedatectlInfo {
+                ntp_synchronized: Some(synced.value.0),
+                ..Default::default()
+            }), None, Some(wall)).is_synced());
+            assert_eq!(c.request_witness(4, retry_at), None);
+            assert_eq!(c.poll(wake, false, retry_at), None);
+        }
+
+        #[test]
+        fn m55e_unsynced_disconnect_and_late_read_stays_unknown_until_new_proof() {
+            let t = Instant::now();
+            let mut c = Cache::default();
+            let ticket = c.poll(1, false, t).unwrap();
+            assert_eq!(c.finish(ticket, Some((false, "UTC".into())), t), None);
+            let due = t + REFRESH_AFTER;
+            assert_eq!(c.request_snapshot(1, due), Some((false, "UTC".into())));
+            let disconnected = c.poll(1, false, due).unwrap();
+            assert_eq!(c.poll(2, false, due), None);
+            let followup = c.finish(disconnected, None, due).unwrap();
+            let late = due + READ_WINDOW;
+            // Even the newest worker cannot publish a service reply measured
+            // outside the read window, after the reconnection.
+            assert_eq!(c.finish(followup, Some((true, "UTC".into())), late), None);
+            assert_eq!(c.request_witness(2, late), None);
+            assert_eq!(c.poll(2, false, late), None);
+            for second in 1..REFRESH_AFTER.as_secs() {
+                let now = late + Duration::from_secs(second);
+                assert_eq!(c.request_witness(2, now), None);
+                assert_eq!(c.poll(2, false, now), None);
+            }
+            let next = late + REFRESH_AFTER;
+            assert_eq!(c.request_witness(2, next), None);
+            let refreshed = c.poll(2, false, next).unwrap();
+            assert_eq!(c.finish(refreshed, Some((true, "UTC".into())), next), None);
+            assert_eq!(c.request_witness(2, next).unwrap().sampled_at, next);
         }
 
         #[test]

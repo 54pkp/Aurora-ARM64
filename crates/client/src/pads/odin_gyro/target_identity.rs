@@ -298,6 +298,76 @@ mod tests {
     }
 
     #[test]
+    fn m55e_recycled_native_handle_cannot_take_replacement_packet_after_interruption() {
+        use super::super::{analog_consumer::{allow_native_right, finish_read}, evidence::SameReportFields};
+        use crate::pads::gyro::{GyroActivation, GyroBehavior, GyroTriggerState};
+
+        let origin = Instant::now();
+        let at = |ms| origin + Duration::from_millis(ms);
+        let binding = binding();
+        let old = ReaderSource::new(1, binding.raw.clone(), target(":1.7", "Deck0"));
+        let replacement = ReaderSource::new(1, binding.raw.clone(), target(":1.8", "Deck0"));
+        let old_tag = Arc::new(());
+        let new_tag = Arc::new(());
+        let before = old.match_consumer(1, &binding, &target(":1.7", "Deck0"), 31,
+            Arc::downgrade(&old_tag), at(0), at(20)).unwrap();
+        let after = replacement.match_consumer(1, &binding, &target(":1.8", "Deck0"), 31,
+            Arc::downgrade(&new_tag), at(2), at(500)).unwrap();
+        assert!(before != after);
+        let scope = GameReportScope {
+            launch: (1, 2, 42, 10), reader_generation: 1, source_grant_epoch: 5, source_revision: 1,
+            config: GyroConfig { behavior: GyroBehavior::AsRightStick,
+                activation: GyroActivation::ButtonHold, activation_button_mask: 0x1000,
+                ..Default::default() },
+        };
+        let report = |seq, ms, button_hold| StampedSameReport {
+            generation: 1, received_at: at(ms), host_event_ns: seq * 1_000_000,
+            delivery_sequence: seq, expires: at(ms + 20),
+            fields: SameReportFields { transport_sequence: seq as u32, right: [0; 2],
+                raw_degrees_per_second: [1., 2., 3.], motion_changed: true,
+                trigger: GyroTriggerState { button_hold, observed_button_mask: 0x1000,
+                    ..Default::default() } },
+        };
+
+        old.publish_game_report(scope, report(1, 1, true), at(20), at(1));
+        replacement.publish_game_report(scope, report(2, 2, false), at(500), at(2));
+        // The numeric handle, reader generation, pad generation and scope are
+        // identical; only the actual independent allocation/owner changed.
+        // A stale consumer must not consume the replacement's release packet.
+        assert!(before.take_same_game_report_with(&replacement, scope, at(2), || at(2)).is_none());
+        assert!(before.take_same_game_report_with(&old, scope, at(2), || {
+            old.retire(); // prior owner disappears while a packet is in flight
+            at(3)
+        }).is_none());
+        let release = after.take_same_game_report_with(&replacement, scope, at(3), || at(3)).unwrap();
+        assert_eq!(release.delivery_sequence, 2);
+        assert!(!scope.config.activation_active(release.fields.trigger));
+        let mut floor = None;
+        let mut released = true;
+        assert!(!allow_native_right(&mut floor, &mut released, [0; 2], [0; 2], None, at(3)));
+        assert!(!allow_native_right(&mut floor, &mut released, [0; 2], [0; 2],
+            Some(release.received_at), at(4)));
+
+        // A delayed read completing beyond the packet lifetime supplies no
+        // current projection. The actual physical pair is still independent.
+        replacement.publish_game_report(scope, report(3, 5, true), at(500), at(5));
+        assert!(after.take_same_game_report_with(&replacement, scope, at(5), || at(250)).is_none());
+        assert_eq!(finish_read([0; 2], at(5), at(250), Duration::from_millis(20), None), None);
+        assert!(!allow_native_right(&mut floor, &mut released, [0; 2], [0; 2], None, at(250)));
+        assert!(!allow_native_right(&mut floor, &mut released, [0; 2], [0; 2],
+            Some(at(250)), at(251)));
+        // Recovery is a new independently matched release observation; it
+        // must never replay a cached packet or replace the real manual axes.
+        replacement.publish_game_report(scope, report(4, 252, false), at(500), at(252));
+        let fresh = after.take_same_game_report_with(&replacement, scope, at(252), || at(253)).unwrap();
+        assert_eq!(fresh.delivery_sequence, 4);
+        assert!(!scope.config.activation_active(fresh.fields.trigger));
+        assert!(after.take_same_game_report_with(&replacement, scope, at(253), || at(253)).is_none());
+        assert_eq!(finish_read([0, -17], at(253), at(253), Duration::from_millis(20), None), Some([0, -17]));
+        assert!(!before.current(&replacement, 1, at(253)));
+    }
+
+    #[test]
     fn m29d_same_report_handoff_rejects_game_switch_time_regression_and_revocation() {
         use super::super::evidence::SameReportFields;
         use crate::pads::gyro::{GyroBehavior, GyroTriggerState};

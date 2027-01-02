@@ -1553,6 +1553,36 @@ impl SampleClock {
         self.commit_packet(epoch, now_ns, pcm, false)
     }
 
+
+    fn check_rejoin_read(
+        &mut self, generation: u64, observed_ns: u64, rejoin: Option<ProvedRejoinBlock>,
+    ) -> io::Result<()> {
+        if let Some(proof) = rejoin {
+            if !self.first || generation != proof.generation || self.next_pts_ns != proof.anchor_ns {
+                return Err(invalid("stale PCM rejoin window"));
+            }
+            if observed_ns >= proof.deadline_ns {
+                self.retired = true;
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Called while the existing source generation lock is held. An obsolete
+    /// first-block proof cannot consume any bytes of a later receiver episode.
+    /// Expiry of the proof itself is terminal, not EAGAIN/stall recovery.
+    fn read_live_step(
+        &mut self, epoch: u64, generation: u64, observed_ns: u64,
+        rejoin: Option<ProvedRejoinBlock>, read: impl FnOnce() -> io::Result<PcmRead>,
+    ) -> io::Result<PcmRead> {
+        self.check_rejoin_read(generation, observed_ns, rejoin)?;
+        match self.observe_read(epoch, observed_ns, read) {
+            Err(error) if error.kind()==io::ErrorKind::TimedOut && self.retired=>Ok(PcmRead::Stalled),
+            result=>result,
+        }
+    }
+
     // Sampled by delivery_time AFTER read_step, while the caller still has
     // to prove this generation is current. A read started before the cutoff
     // can finish on its far side. Later video backpressure is unrelated.
@@ -1560,17 +1590,8 @@ impl SampleClock {
         &mut self, epoch: u64, generation: u64, observed_ns: u64,
         rejoin: Option<ProvedRejoinBlock>, pcm: &mut Vec<u8>,
     ) -> io::Result<TimestampedPcm> {
-        if let Some(proof) = rejoin {
-            if !self.first || generation != proof.generation || self.next_pts_ns != proof.anchor_ns {
-                pcm.fill(0);
-                return Err(invalid("stale PCM rejoin window"));
-            }
-            if observed_ns >= proof.deadline_ns {
-                self.retired = true;
-                pcm.fill(0);
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-        }
+        self.check_rejoin_read(generation, observed_ns, rejoin)
+            .inspect_err(|_| pcm.fill(0))?;
         let mut packet = self.packet(epoch, observed_ns, std::mem::take(pcm))?;
         packet.source_generation = generation;
         Ok(packet)
@@ -3083,13 +3104,10 @@ mod linux {
                 let before_read=delivery_time(grant)?;
                 let step=grant.source_fence.observe_generation(Some(generation),||{
                     if grant.stopped.load(Ordering::Acquire)||grant.route_evidence.is_retired(){return Err(io::ErrorKind::Interrupted.into());}
-                    match self.clock.observe_read(grant.epoch,before_read,||{
+                    self.clock.read_live_step(grant.epoch,generation,before_read,rejoin,||{
                         let read=||grant.pcm.lock().map_err(|_|denied("receiver buffer unavailable"))?.read_step();
                         if let Some(gate)=&grant.manual_pcm{gate.read_live(read)}else{read()}
-                    }){
-                        Err(error) if error.kind()==io::ErrorKind::TimedOut&&self.clock.retired=>Ok(PcmRead::Stalled),
-                        result=>result,
-                    }
+                    })
                 })?;
                 match step {
                     PcmRead::Packet(mut pcm) => {
@@ -6036,6 +6054,123 @@ mod tests {
                     "expired"=>Ok(M30Q_ORIGIN+650_000_001),_=>Ok(M30Q_ORIGIN+21_000_000)}));
             assert!(result.is_err(),"{fault}");
             assert!(pcm.iter().all(|&b|b==0),"{fault} left PCM");
+        }
+    }
+
+
+    #[test]
+    fn m55g_stale_rejoin_never_consumes_raw_bytes_of_another_episode() {
+        let epoch = 7;
+        let pause = 5_000_000_000;
+        let anchor = pause + 20_000_000;
+        for layout in [InputLayout::Mono, InputLayout::Stereo] {
+            for case in ["generation", "anchor", "deadline", "already-used"] {
+                let fence = PcmSourceFence::default();
+                fence.pause(pause, true, Some(0), || true).unwrap();
+                fence.resume(anchor).unwrap();
+                let proof = fence.proved_rejoin_block(0, anchor, || true).unwrap();
+                let (generation, clock_anchor) = match case {
+                    "generation" => {
+                        fence.pause(anchor + 1, true, Some(1), || true).unwrap();
+                        fence.resume(anchor + 2).unwrap();
+                        (2, anchor + 2)
+                    }
+                    "anchor" => (1, anchor + 1),
+                    _ => (1, anchor),
+                };
+                let mut clock = SampleClock::after_drain(epoch, clock_anchor).unwrap();
+                if case == "already-used" {
+                    let mut full = vec![0; CHUNK_BYTES];
+                    clock.finish_live_read(epoch, generation, anchor + 20_000_000,
+                        Some(proof), &mut full).unwrap();
+                }
+                let now = match case {
+                    "deadline" => proof.deadline_ns,
+                    "already-used" => anchor + 20_000_001,
+                    _ => clock_anchor + 1,
+                };
+                let mut chunks = PcmChunks::for_layout(layout);
+                let raw = [0x73, 0x22, 0x19];
+                let mut remaining = raw.as_slice();
+                let mut reads = 0;
+                let result = fence.observe_generation(Some(generation), || {
+                    clock.read_live_step(epoch, generation, now, Some(proof), || {
+                        reads += 1;
+                        chunks.read_from(&mut remaining)
+                    })
+                });
+                assert_eq!(reads, 0, "{case}/{layout:?}: proof must fail before any raw read");
+                assert_eq!(remaining, raw);
+                assert!(chunks.0.is_empty());
+                assert_eq!(result.err().unwrap().kind(), if case == "deadline" {
+                    io::ErrorKind::TimedOut
+                } else { io::ErrorKind::InvalidData });
+                assert!(fence.lost());
+                assert!(fence.submit_generation::<()>(generation, true,
+                    || panic!("failed proof may not submit a tail")).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn m55g_valid_rejoin_short_reads_idle_and_tail_preserve_byte_order() {
+        let epoch = 7;
+        let pause = 6_000_000_000;
+        let anchor = pause + 20_000_000;
+        for layout in [InputLayout::Mono, InputLayout::Stereo] {
+            let fence = PcmSourceFence::default();
+            fence.pause(pause, true, Some(0), || true).unwrap();
+            fence.resume(anchor).unwrap();
+            let proof = fence.proved_rejoin_block(0, anchor, || true).unwrap();
+            let mut clock = SampleClock::after_drain(epoch, anchor).unwrap();
+            let mut chunks = PcmChunks::for_layout(layout);
+            let raw: Vec<u8> = (0..layout.chunk_bytes()).map(|i| (i % 251) as u8).collect();
+            let normalized = |raw: &[u8]| -> Vec<u8> {
+                if layout == InputLayout::Stereo { raw.to_vec() }
+                else { raw.chunks_exact(2).flat_map(|pair| [pair[0],pair[1],pair[0],pair[1]]).collect() }
+            };
+            let mut step = |ns, reader: &mut dyn io::Read| {
+                // Production receiver's concrete Read is represented by an
+                // ordinary &mut dyn Read behind a sized reference here.
+                let mut reader = reader;
+                fence.observe_generation(Some(1), || clock.read_live_step(
+                    epoch, 1, ns, Some(proof), || chunks.read_from(&mut reader)))
+            };
+            assert!(matches!(step(anchor+1,&mut PipeSignal(io::ErrorKind::WouldBlock)).unwrap(),PcmRead::Empty(0)));
+            assert!(matches!(step(anchor+2,&mut &raw[..3]).unwrap(),PcmRead::Partial));
+            assert!(matches!(step(anchor+3,&mut PipeSignal(io::ErrorKind::Interrupted)).unwrap(),PcmRead::Interrupted));
+            assert!(matches!(step(anchor+4,&mut PipeSignal(io::ErrorKind::WouldBlock)).unwrap(),
+                PcmRead::Empty(n) if n/FRAME_BYTES==3/layout.frame_bytes()));
+            let PcmRead::Packet(mut bytes) = step(anchor+20_000_000,&mut &raw[3..]).unwrap()
+                else { panic!("entire first resumed block") };
+            assert!(chunks.0.is_empty());
+            assert_eq!(bytes, normalized(&raw));
+            let packet = fence.observe_generation(Some(1), || clock.finish_live_read(
+                epoch, 1, anchor+20_000_000,Some(proof),&mut bytes)).unwrap();
+            assert_eq!((packet.pts_ns,packet.end_ns(),packet.source_generation),
+                (anchor,Some(anchor+20_000_000),1));
+            assert_eq!(packet.pcm,normalized(&raw));
+
+            // Once this first packet completed, ordinary ongoing reads do
+            // not carry a first-block proof. A partial next block + odd byte
+            // may be drained only upon the existing ordinary stop fence.
+            let tail_raw = &raw[..layout.frame_bytes()*3+1];
+            let mut input = tail_raw;
+            assert!(matches!(fence.observe_generation(Some(1), || clock.read_live_step(
+                epoch,1,anchor+21_000_000,None,||chunks.read_from(&mut input))).unwrap(),
+                PcmRead::Partial));
+            let gate = ManualPcmFence::default();
+            let now = Instant::now();
+            assert!(gate.begin_tail(now,now+std::time::Duration::from_secs(1)));
+            assert!(gate.read_live::<()>(||panic!("stop cannot issue a fresh read")).is_err());
+            let tail = fence.finish_ordinary_stop(1, || {
+                let pcm=chunks.take_stop_tail().expect("exact complete frames only");
+                clock.finish_tail(epoch,anchor+22_000_000,pcm)
+            }).unwrap();
+            assert_eq!(tail.pcm,normalized(&tail_raw[..layout.frame_bytes()*3]));
+            assert_eq!(tail.pts_ns,anchor+20_000_000);
+            assert!(chunks.0.is_empty() && clock.retired);
+            assert!(fence.finish_ordinary_stop::<()>(1,||panic!("duplicate stop")).is_err());
         }
     }
 

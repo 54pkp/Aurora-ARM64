@@ -12953,6 +12953,7 @@ struct QamPerfEditFrame {
     // Painted mode and filter track, including the exact selected and admissible stops.
     profile_rails: [Option<(Id, Rect, Rect, usize, u8)>; 2],
     half_rate_proof: Option<Id>,
+    cpu_proof: Option<Id>,
     reset_contact: Option<super::RecordingContactDown>,
     boundary: Option<QamPerfBoundary>,
 }
@@ -12983,7 +12984,7 @@ fn begin_qam_perf_edits(ctx: &egui::Context, owner: Id, viewport: Rect, input: Q
             color_rails: [None; 2], gpu_proof: None, gpu_rail: None,
             gpu_pad_scope: None, gpu_pad_hold: None, gpu_keys_owned: false, gpu_expected_proof: None,
             profile_rails: [None; 2],
-            half_rate_proof: None, reset_contact: None, boundary: None,
+            half_rate_proof: None, cpu_proof: None, reset_contact: None, boundary: None,
         });
     });
 }
@@ -13021,6 +13022,7 @@ fn fence_qam_perf_boundary(rows: &mut DrawerRows<'_>, boundary: QamPerfBoundary)
         frame.gpu_expected_proof = None;
         frame.profile_rails = [None; 2];
         frame.half_rate_proof = None;
+        frame.cpu_proof = None;
         frame.reset_contact = None;
         gate.reveal = None;
         true
@@ -13080,6 +13082,7 @@ fn qam_perf_edit_profile(
                 frame.gpu_expected_proof = None;
                 frame.profile_rails = [None; 2];
                 frame.half_rate_proof = None;
+                frame.cpu_proof = None;
                 frame.reset_contact = None;
                 frame.profile = profile;
             }
@@ -13102,6 +13105,21 @@ fn qam_perf_half_rate_proof(ctx: &egui::Context, proof: Option<Id>) {
                 frame.rows.retain(|(item, _)| !is_half_rate_perf_edit(*item));
             }
             frame.half_rate_proof = proof;
+        }
+    });
+}
+
+fn is_cpu_perf_edit(item: Id) -> bool {
+    ["perf-cpu-global-override", "perf-cpu-scheduler-override", "perf-cpu-lavd"]
+        .into_iter().any(|key| item == qa_id(key))
+}
+
+fn qam_perf_cpu_proof(ctx: &egui::Context, proof: Option<Id>) {
+    ctx.data_mut(|d| {
+        let gate = d.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
+        if let Some(frame) = &mut gate.current {
+            if frame.cpu_proof != proof { frame.rows.retain(|(item, _)| !is_cpu_perf_edit(*item)); }
+            frame.cpu_proof = proof;
         }
     });
 }
@@ -13236,9 +13254,11 @@ fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hi
         let is_color = item == qa_id("display-color-preset");
         let is_gpu = is_gpu_perf_edit(item);
         let is_half_rate = is_half_rate_perf_edit(item);
+        let is_cpu = is_cpu_perf_edit(item);
         let stock_row_tap = frame.input.stock_row_tap && is_stock_performance_switch(item);
         let eligible = full && (frame.input.eligible || stock_row_tap) && !discard && reset_surface
             && (!reset || (frame.number == now && frame.profile.is_some_and(|(_, basic, _)| !basic)))
+            && (!is_cpu || frame.cpu_proof.is_some())
             && (!is_half_rate || frame.half_rate_proof.is_some())
             && (!is_color || frame.color_revision.is_some())
             && (!is_gpu || frame.gpu_proof.as_ref().is_some_and(|proof|
@@ -13249,6 +13269,7 @@ fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hi
                 && before.viewport == frame.viewport && before.rows.contains(&(item, field))
                 && (!is_color || before.color_revision == frame.color_revision)
                 && (!is_gpu || before.gpu_proof == frame.gpu_proof)
+                && (!is_cpu || before.cpu_proof == frame.cpu_proof)
                 && (!is_half_rate || before.half_rate_proof == frame.half_rate_proof)
         });
         if eligible {
@@ -13266,6 +13287,7 @@ fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hi
         let owner = frame.owner.with((frame.profile, item));
         let owner = if is_color { owner.with(frame.color_revision) } else { owner };
         let owner = if is_half_rate { owner.with(frame.half_rate_proof) } else { owner };
+        let owner = if is_cpu { owner.with(frame.cpu_proof) } else { owner };
         Some((frame.number, owner, field, stable,
             frame.input.touch, wake, frame.input.eligible, a, delta,
             gate.previous.as_ref().and_then(|f| f.reset_contact)))
@@ -13518,7 +13540,7 @@ fn qam_perf_fps_edit<T>(
 
 fn qa_value_step(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hit: &Hit) -> i32 {
     qam_perf_row_edit(rows, step, item, rect, hit).unwrap_or_else(|| {
-        if is_steam_skin(rows.ui.ctx()) && (is_gpu_perf_edit(item) || is_half_rate_perf_edit(item)
+        if is_steam_skin(rows.ui.ctx()) && (is_gpu_perf_edit(item) || is_half_rate_perf_edit(item) || is_cpu_perf_edit(item)
             || item == qa_id("display-color-preset")) {
             return 0; // no current scoped edit witness, no input authority
         }

@@ -489,3 +489,194 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod m54y_collection_collage {
+    use super::*;
+    use egui::load::{
+        LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll,
+    };
+    use std::sync::{Arc, Mutex};
+
+    struct CacheFixture {
+        slots: Vec<(String, Option<egui::TextureId>)>,
+        requests: Mutex<Vec<String>>,
+    }
+
+    impl TextureLoader for CacheFixture {
+        fn id(&self) -> &str {
+            concat!(module_path!(), "::CacheFixture")
+        }
+
+        fn load(
+            &self,
+            _: &egui::Context,
+            uri: &str,
+            _: egui::TextureOptions,
+            _: SizeHint,
+        ) -> TextureLoadResult {
+            self.requests.lock().unwrap().push(uri.to_owned());
+            for (key, texture) in &self.slots {
+                if uri == key {
+                    return match texture {
+                        Some(id) => Ok(TexturePoll::Ready {
+                            texture: SizedTexture::new(*id, vec2(2.0, 3.0)),
+                        }),
+                        None => Ok(TexturePoll::Pending { size: None }),
+                    };
+                }
+            }
+            Err(LoadError::NotSupported)
+        }
+
+        fn forget(&self, _: &str) {}
+
+        fn forget_all(&self) {}
+
+        fn byte_size(&self) -> usize {
+            0
+        }
+    }
+
+    fn check_collage(apps: &[AppId], present: &[bool]) {
+        for (width, user, ppp, ppi) in [
+            (1280., 1.0, 1.0, None),
+            (1340., 1.5, 1.42, None),
+            (900., 1.0, 1.42, Some(260.)),
+        ] {
+            let ctx = egui::Context::default();
+            let view = Rect::from_min_size(pos2(9., 14.), vec2(width, 720.));
+            let scale = crate::bigpicture::picture_scale(view, ppp, 1.0, ppi, user, false);
+            let flow = Rect::from_min_size(pos2(view.left(), view.top() - 52.), vec2(width, 96.));
+            let (rail, body) = strip(flow, view, view, Some(1.));
+            let layout = CollectionLayout::new(view, rail.bottom() - 31., scale);
+            let card = layout.cell(0);
+            let parent_clip = body.intersect(Rect::from_min_max(
+                pos2(card.left() - 11., rail.bottom()),
+                pos2(card.right() + 11., card.bottom() - 1.),
+            ));
+            let card_clip = parent_clip.intersect(card);
+            assert!(card_clip.is_positive());
+            assert_ne!(parent_clip, card_clip);
+            assert!(!card_clip.intersects(layout.cell(1)));
+            let u = layout.side / 351.;
+            let mut raw = egui::RawInput {
+                screen_rect: Some(view),
+                ..Default::default()
+            };
+            raw.viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(ppp);
+            let mut handles = Vec::new();
+            let slots: Vec<_> = apps
+                .iter()
+                .copied()
+                .filter(|id| *id != 0)
+                .take(4)
+                .zip(present.iter().copied())
+                .enumerate()
+                .map(|(slot, (id, available))| {
+                    let uri = format!(
+                        "{}{}",
+                        crate::image_cache::CACHED_ART_PREFIX,
+                        w::sized_url(&art::capsule(id), vec2(162., 244.) * u * ppp, true),
+                    );
+                    let texture = available.then(|| {
+                        let pixel = Color32::from_rgb(190, 20 + slot as u8 * 43, 10);
+                        let handle = ctx.load_texture(
+                            format!("m54y synthetic tile {slot}"),
+                            egui::ColorImage::filled([2, 3], pixel),
+                            egui::TextureOptions::LINEAR,
+                        );
+                        let id = handle.id();
+                        handles.push(handle);
+                        id
+                    });
+                    (uri, texture)
+                })
+                .collect();
+            let fixture = Arc::new(CacheFixture {
+                slots,
+                requests: Mutex::new(Vec::new()),
+            });
+            ctx.add_texture_loader(fixture.clone());
+            let mut output = ctx.run_ui(raw, |ui| {
+                assert_eq!(ui.ctx().pixels_per_point(), ppp);
+                let painter = ui.painter().with_clip_rect(parent_clip);
+                collage(ui, &painter, card, apps, u);
+            });
+            let mut texture_state = crate::test_textures::FrameTextures::default();
+            texture_state.with_frame(&mut output, |resident, frame| {
+                let mut textured = Vec::new();
+                let mut outside_vertex = false;
+                for clipped in &frame.shapes {
+                    let egui::Shape::Mesh(mesh) = &clipped.shape else {
+                        continue;
+                    };
+                    if mesh.texture_id == egui::TextureId::default() {
+                        continue;
+                    }
+                    assert_eq!(clipped.clip_rect, card_clip);
+                    assert!(mesh.is_valid());
+                    assert_eq!(mesh.indices.len(), 6);
+                    assert_eq!(mesh.vertices.len(), 4);
+                    assert_eq!(
+                        mesh.vertices.iter().map(|v| v.uv).collect::<Vec<_>>(),
+                        [pos2(0., 0.), pos2(1., 0.), pos2(1., 1.), pos2(0., 1.)]
+                    );
+                    outside_vertex |= mesh.vertices.iter().any(|v| !card_clip.contains(v.pos));
+                    textured.push(mesh.texture_id);
+                }
+                let mut expected = 0;
+                for (slot, (_, texture)) in fixture.slots.iter().enumerate() {
+                    if let Some(id) = texture {
+                        expected += 1;
+                        assert!(textured.iter().filter(|&&used| used == *id).count() >= 2);
+                        let image = resident.image(*id).unwrap();
+                        assert_eq!(image.size, [2, 3]);
+                        assert_eq!(image.pixels[0], Color32::from_rgb(190, 20 + slot as u8 * 43, 10));
+                    }
+                }
+                textured.sort_unstable();
+                textured.dedup();
+                assert_eq!(textured.len(), expected);
+                assert!(outside_vertex, "test must exercise a tile crossing the clip");
+                if let Some(missing) = present.iter().position(|available| !available) {
+                    assert!(frame.shapes.iter().any(|shape| {
+                        shape.clip_rect == card_clip
+                            && matches!(&shape.shape, egui::Shape::Path(path)
+                                if path.closed && path.fill == Color32::from_gray(51 + 5 * missing as u8))
+                    }));
+                }
+            });
+            let requests = fixture.requests.lock().unwrap();
+            assert_eq!(
+                requests.as_slice(),
+                fixture
+                    .slots
+                    .iter()
+                    .map(|(uri, _)| uri.as_str())
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+            );
+            drop(requests);
+            drop(handles);
+            let mut cleanup = ctx.run_ui(Default::default(), |_| {});
+            texture_state.finish(&mut cleanup);
+        }
+    }
+
+    #[test]
+    fn missing_middle_portrait_keeps_the_other_tile_ids_and_card_scissor() {
+        check_collage(
+            &[0, 910_001, 910_002, 910_003, 910_004, 910_005],
+            &[true, false, true, true],
+        );
+    }
+
+    #[test]
+    fn single_portrait_repeats_without_registering_a_sibling_or_leaking_into_rail() {
+        check_collage(&[910_021], &[true]);
+    }
+}

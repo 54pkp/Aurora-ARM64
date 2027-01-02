@@ -586,4 +586,94 @@ mod tests {
             assert!(replies.take_ready(42, "fixture", 10).is_empty());
         }
     }
+
+    #[test]
+    fn m54w_reopened_modal_retires_unpolled_cancel_and_keeps_the_current_multiline_reply() {
+        use crate::ingame::{TextInputRequest, TextInputSession};
+        use crate::ipc::protocol::GameEvent;
+
+        let old = key(42, "fixture-launch", 10, 1);
+        let active = key(42, "fixture-launch", 10, 2);
+        // The same app, PID and request number can occur in a new launch.
+        let other = key(42, "fixture-other-launch", 10, 2);
+        let make_session = |owner: &TextRequestKey, original: &str| {
+            TextInputSession::begin(TextInputRequest {
+                app_id: owner.app_id,
+                floating: false,
+                password: false,
+                multiline: true,
+                description: String::new(),
+                max_chars: Some(4),
+                original_text: original.into(),
+            })
+        };
+        let mut queue = TextRequests::default();
+        assert!(queue.begin(old.clone(), false));
+        let original = "\u{5143}\n\u{1f331}\u{00e9}\u{4e59}";
+        let mut editor = make_session(&old, original);
+        *editor.draft_mut() = "discard".into();
+        let cancelled = editor.cancel();
+        assert_eq!(cancelled.text, original); // not truncated to the new edit limit
+        assert_eq!(cancelled.utf8_len_with_nul(), 0);
+        assert!(queue.complete(&old, false, cancelled.into_ipc_event(old.request_id)));
+
+        // Reopen before the game polls the cancelled editor's reply.
+        assert!(queue.begin(active.clone(), false));
+        assert!(queue.begin(other.clone(), false));
+        assert!(!queue.complete(
+            &old,
+            false,
+            make_session(&old, "late").submit().into_ipc_event(old.request_id),
+        ));
+        assert!(queue.take_ready(42, "fixture-launch", 10).is_empty());
+        assert!(!queue.dismiss(&old));
+
+        let expected = "\u{4e2d}\n\u{1f331}\u{00e9}";
+        let mut editor = make_session(&active, "new original");
+        *editor.draft_mut() = "\u{4e2d}\0\n\u{1f331}\u{00e9}\u{4e59}".into();
+        let confirmed = editor.submit();
+        assert_eq!(confirmed.text, expected);
+        assert_eq!(confirmed.text.chars().count(), 4);
+        assert_eq!(confirmed.utf8_len_with_nul(), 11);
+        assert!(queue.complete(&active, false, confirmed.into_ipc_event(active.request_id)));
+        assert!(!queue.complete(
+            &active,
+            false,
+            make_session(&active, "duplicate").cancel().into_ipc_event(active.request_id),
+        ));
+
+        // Poll an otherwise identical request first. It has no reply yet and
+        // must not consume the active launch's byte-for-byte multiline result.
+        assert!(queue.take_ready(42, "fixture-other-launch", 10).is_empty());
+        assert!(queue.take_ready(42, "fixture-launch", 11).is_empty());
+        assert!(matches!(
+            queue.take_ready(42, "fixture-launch", 10).as_slice(),
+            [GameEvent::GamepadTextInputDismissed {
+                request_id: 2, app_id: 42, submitted: true, text,
+            }] if text == expected
+        ));
+        assert!(queue.take_ready(42, "fixture-launch", 10).is_empty());
+        assert!(queue.complete(
+            &other,
+            false,
+            make_session(&other, "other").cancel().into_ipc_event(other.request_id),
+        ));
+        assert!(matches!(
+            queue.take_ready(42, "fixture-other-launch", 10).as_slice(),
+            [GameEvent::GamepadTextInputDismissed {
+                request_id: 2, app_id: 42, submitted: false, text,
+            }] if text.is_empty()
+        ));
+    }
+
+    #[test]
+    fn m54w_fallback_multiline_utf8_uses_its_own_wire_limit() {
+        // One 4-byte scalar and one LF, together with the ASCII prefix, sit
+        // exactly on the fallback byte cap, not the modal character budget.
+        let text = "x".repeat(3995) + "\u{1f331}\n";
+        assert_eq!(text.len(), 4000);
+        assert!(game_keyboard_wire_text(&text, true));
+        assert!(!game_keyboard_wire_text(&text, false));
+        assert!(!game_keyboard_wire_text(&(text + "y"), true));
+    }
 }

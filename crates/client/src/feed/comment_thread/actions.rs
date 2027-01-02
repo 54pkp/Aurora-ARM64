@@ -1140,4 +1140,174 @@ mod tests {
             assert!(matches!(offer_b.intent(), FriendThreadIntent::Reply(text) if text == "new B draft"));
         }
     }
+
+    #[tokio::test]
+    async fn m54s_repeat_same_literal_requires_current_comment_id_and_author() {
+        let a = target();
+        let mut b = a.clone();
+        b.view.viewer = model::account_to_steam_id(23);
+        b.view.login_generation += 1;
+        b.view.reader_visit += 1;
+        let text = "synthetic reply\n第二行 <b>literal</b>";
+        let intent = || FriendThreadIntent::Reply(text.into());
+        let rows = |rows: &[(u64, SteamId)]| {
+            let count = rows.len() as i32;
+            Witness::from_wire(
+                &b,
+                WirePage {
+                    actor: Some(b.actor),
+                    thread_id: Some(55),
+                    start: Some(0),
+                    count: Some(count),
+                    total: Some(count),
+                    kind: Some(STATUS_THREAD),
+                    feature: Some(u64::from(b.post_id)),
+                    can_post: Some(true),
+                    comments: rows
+                        .iter()
+                        .map(|&(id, author)| WireComment {
+                            id: Some(id),
+                            author: Some(author),
+                            timestamp: Some(7),
+                            text: Some(text.into()),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+
+        for (comment_id, after, verified) in [
+            (66, rows(&[(66, a.view.viewer)]), false),
+            (67, rows(&[(67, a.view.viewer), (66, a.view.viewer)]), false),
+            (67, rows(&[(68, b.view.viewer), (66, a.view.viewer)]), false),
+            (67, rows(&[(67, b.view.viewer), (66, a.view.viewer)]), true),
+        ] {
+            let before = || rows(&[(66, a.view.viewer)]);
+            let ActionResult::Review(offer) = run(
+                &b,
+                ActionPhase::Prepare(intent()),
+                || true,
+                || ready(Ok(before())),
+                |_| -> std::future::Ready<Result<MutationReceipt, Error>> {
+                    panic!("review must be read-only")
+                },
+            )
+            .await
+            .unwrap() else {
+                panic!("a new account requires its own review")
+            };
+            assert!(offer.matches(&b));
+            assert!(!offer.matches(&a));
+            let writes = Cell::new(0);
+            let mut reads = VecDeque::from([before(), after]);
+            let result = run(
+                &b,
+                ActionPhase::Confirm(offer),
+                || true,
+                || ready(Ok(reads.pop_front().expect("never retry a write"))),
+                |request| {
+                    assert!(matches!(request, Mutation::Reply(req)
+                        if req.text.as_deref() == Some(text)
+                            && req.actor == Some(a.actor)
+                            && req.feature == Some(u64::from(a.post_id))));
+                    writes.set(writes.get() + 1);
+                    ready(Ok(MutationReceipt::Reply(PostReply {
+                        comment: Some(comment_id),
+                        thread: Some(55),
+                        count: Some(2),
+                        upvotes: Some(0),
+                    })))
+                },
+            )
+            .await;
+            if verified {
+                assert!(matches!(
+                    result,
+                    Ok(ActionResult::Confirmed(FriendThreadActionEffect::ReplyPosted {
+                        comment_id: 67,
+                        total: 2,
+                    }))
+                ));
+            } else {
+                assert!(matches!(result, Err(Error::Unverified)));
+            }
+            assert_eq!(writes.get(), 1);
+            assert_eq!(reads.len(), usize::from(comment_id == 66));
+        }
+    }
+
+    #[test]
+    fn m54s_verified_old_readback_is_retired_after_account_aba() {
+        use std::{
+            future::{Future, poll_fn},
+            task::{Context, Poll, Waker},
+        };
+
+        let a = target();
+        let mut b = a.clone();
+        b.view.viewer = model::account_to_steam_id(23);
+        b.view.login_generation += 1;
+        let mut returned = a.clone();
+        returned.view.login_generation += 2;
+        // Keep the exact post/thread and even reuse the reader_visit. A new
+        // login generation alone must retire the in-flight old account work.
+        let active = Cell::new(&a);
+        let release = Cell::new(false);
+        let reads = Cell::new(0);
+        let writes = Cell::new(0);
+        let before = witness(&a, Some(true), None, None, false);
+        let offer = PreparedAction::new(&a, reply(), &before).unwrap();
+        let mut old = std::pin::pin!(run(
+            &a,
+            ActionPhase::Confirm(offer),
+            || *active.get() == a,
+            || {
+                let n = reads.get() + 1;
+                reads.set(n);
+                let (a, release) = (&a, &release);
+                poll_fn(move |_| match n {
+                    1 => Poll::Ready(Ok(witness(a, Some(true), None, None, false))),
+                    2 if release.get() => {
+                        Poll::Ready(Ok(witness(a, Some(true), None, None, true)))
+                    }
+                    2 => Poll::Pending,
+                    _ => panic!("never retry a write"),
+                })
+            },
+            |_| {
+                writes.set(writes.get() + 1);
+                ready(Ok(post_ack()))
+            },
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(old.as_mut().poll(&mut cx).is_pending());
+        assert_eq!((writes.get(), reads.get()), (1, 2));
+
+        active.set(&b);
+        let mut review = std::pin::pin!(run(
+            &b,
+            ActionPhase::Prepare(reply()),
+            || *active.get() == b,
+            || ready(Ok(witness(&b, Some(true), None, None, false))),
+            |_| -> std::future::Ready<Result<MutationReceipt, Error>> {
+                panic!("review must be read-only")
+            },
+        ));
+        let Poll::Ready(Ok(ActionResult::Review(offer_b))) = review.as_mut().poll(&mut cx) else {
+            panic!("same literal needs a fresh review in the new account")
+        };
+        assert!(offer_b.matches(&b));
+        assert!(!offer_b.matches(&returned));
+
+        active.set(&returned);
+        release.set(true);
+        assert!(matches!(
+            old.as_mut().poll(&mut cx),
+            Poll::Ready(Err(Error::Retired))
+        ));
+        assert_eq!((writes.get(), reads.get()), (1, 2));
+    }
 }
