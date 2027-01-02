@@ -940,6 +940,32 @@ mod tests {
         assert!(matches!(c.adaptive_sample(rec2), Some((A, s, true))
             if s.source_generation == 3 && s.suggested_percent == Some(44)));
     }
+    #[test]
+    fn m56t_capture_budget_and_expiry_use_capture_not_delivery() {
+        for (delay,accepted) in [(PROBE_BUDGET-Duration::from_millis(1),true),(PROBE_BUDGET,false)] {
+            let mut c=Cache::default();
+            let at=Instant::now();
+            let id=c.request(at).unwrap();
+            c.complete(id,at,at+delay,Ok(Sample{source:A,lux:0.0}));
+            if accepted {
+                let (src,snap,stable)=c.adaptive_sample(at+delay).unwrap();
+                assert_eq!((src,snap.sampled_at,stable),(A,at,false));
+                assert!(c.adaptive_sample(at+VALID-Duration::from_millis(1)).is_some());
+                assert!(c.adaptive_sample(at+VALID).is_none());
+                let next=at+PERIOD;
+                let follow=c.request(next).unwrap();
+                c.complete(follow,next,next+delay,Ok(Sample{source:A,lux:0.0}));
+                let (src,snap,stable)=c.adaptive_sample(next+delay).unwrap();
+                assert_eq!((src,snap.sampled_at,snap.suggested_percent,stable),(A,next,Some(12),true));
+                assert!(c.adaptive_sample(next+VALID).is_none());
+            }else{
+                assert_eq!(c.view(at+delay),AmbientLightView::Unavailable(AmbientIssue::Stale));
+                assert!(c.request(at+delay+BACKOFF-Duration::from_millis(1)).is_none());
+                assert!(c.request(at+delay+BACKOFF).is_some());
+            }
+        }
+    }
+
 }
 
 #[cfg(test)]

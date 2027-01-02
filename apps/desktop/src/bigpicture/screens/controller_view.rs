@@ -3276,4 +3276,92 @@ mod tests {
         assert!(!out.shapes.iter().any(|shape| contains(&shape.shape, "Current test controller")));
     }
 
+
+    #[test]
+    fn m56t_view_layout_activators_follow_selected_set_before_and_after_switch() {
+        // Same button and same visible set title are deliberate: neither can
+        // identify the selected authored preset. All bindings are synthetic.
+        let vdf = r#""controller_mappings" {
+            "controller_type" "controller_xboxone"
+            "actions" { "one" { "title" "Same title" } "two" { "title" "Same title" } }
+            "group" { "id" "1" "mode" "four_buttons" "inputs" {
+                "button_a" { "activators" {
+                    "Full_Press" { "bindings" {
+                        "binding" "game_action one FIRST_CHORD"
+                        "binding" "key_press VK_11"
+                        "binding" "key_press VK_4B"
+                    } }
+                    "Long_Press" { "bindings" { "binding" "game_action one FIRST_HOLD" } }
+                    "Double_Press" { "bindings" { "binding" "game_action one FIRST_DOUBLE" } }
+                    "Release_Press" { "bindings" { "binding" "game_action one FIRST_RELEASE" } }
+                } }
+            } }
+            "group" { "id" "2" "mode" "four_buttons" "inputs" {
+                "button_a" { "activators" {
+                    "Full_Press" { "bindings" { "binding" "game_action two SECOND_ONLY" } }
+                } }
+            } }
+            "preset" { "id" "0" "name" "one" "group_source_bindings" { "1" "button_diamond active" } }
+            "preset" { "id" "1" "name" "two" "group_source_bindings" { "2" "button_diamond active" } }
+            "preset" { "id" "2" "name" "empty" "group_source_bindings" {} }
+        }"#;
+        let doc = LayoutDocument::parse(vdf).unwrap();
+        let original = doc.write();
+        for lang in i18n::Lang::ALL {
+            crate::builtin::with_language(lang, || {
+                let ctx = Context::default();
+                ui::install_fonts(&ctx);
+                let (mut bp, origin) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
+                let choice = BindingChoice::Auto;
+                let input = || RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 2400.0))),
+                    ..RawInput::default()
+                };
+                run_fixture_frame(&ctx, input(), |ui| {
+                    assert!(begin(&mut bp, ui.ctx(), origin.clone(), &choice, "Fixture", Some(&doc)));
+                    bp.settings.layout_view.active.as_mut().unwrap().read = Some(ReadState::Ready);
+                });
+                let first = [
+                    format!("{} · one · FIRST_CHORD + Key: Ctrl + Key: K", t!("Regular press")),
+                    format!("{} · one · FIRST_HOLD", t!("Button Hold")),
+                    format!("{} · one · FIRST_DOUBLE", t!("Double press")),
+                    format!("{} · one · FIRST_RELEASE", t!("Release press")),
+                ];
+                // Use the real host's capture and draw, not just a list of captions.
+                for (group, step) in [(0, None), (1, Some(Press::Rb)), (2, Some(Press::Rb)),
+                    (1, Some(Press::Lb)), (0, Some(Press::Lb))] {
+                    if let Some(press) = step {
+                        run_fixture_frame(&ctx, input(), |ui| {
+                            let mut batch = vec![(press, false)];
+                            assert!(capture(&mut bp, ui.ctx(), &mut batch, true));
+                            assert!(batch.is_empty());
+                        });
+                    }
+                    let view = bp.settings.layout_view.active.as_ref().unwrap();
+                    assert_eq!(view.selection, ViewSelection { surface: ViewSurface::Gamepad, group });
+                    let mut output = ctx.run_ui(input(), |ui| {
+                        bp.focus.begin(ui, None, false);
+                        assert!(draw_active_with(&mut bp, ui, Some(&origin), &choice,
+                            10.0, 12.0, 1130.0, 1.0, |_, _| true).unwrap_or(0.0) > 0.0);
+                    });
+                    finish_frame(&ctx, &mut output);
+                    let painted = |label: &str| output.shapes.iter().any(|s| contains(&s.shape, label));
+                    for label in &first {
+                        assert_eq!(painted(label), group == 0, "{lang:?}, group {group}: {label}");
+                    }
+                    // Check raw markers as well, so a stale or folded row cannot
+                    // evade the negative controls by losing its activator prefix.
+                    for marker in ["FIRST_CHORD", "FIRST_HOLD", "FIRST_DOUBLE", "FIRST_RELEASE"] {
+                        assert_eq!(painted(marker), group == 0, "{lang:?}, group {group}: {marker}");
+                    }
+                    assert_eq!(painted("SECOND_ONLY"), group == 1);
+                    if group == 2 {
+                        assert!(painted(t!("Unassigned")) || painted(t!("No binding")));
+                    }
+                }
+                assert!(is_open(&bp));
+            });
+        }
+        assert_eq!(doc.write(), original, "inspection must not mutate the authored layout");
+    }
 }

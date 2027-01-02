@@ -1384,4 +1384,115 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn m56t_covered_osk_retirement_returns_to_live_drawer_not_replaced_side() {
+        use ForegroundLayer::*;
+        use InputRoutingTarget::{AuroraUi, OskCapture, RunningGame};
+        use InterceptDesired::{InterceptUi2, Passthrough0};
+
+        // The root can restore focus to either surviving drawer. The ordinary
+        // game->left->OSK handoff replaces left; with a settled modal between
+        // them it is the modal's text request, not the left drawer handoff.
+        for (first, open, live, osk_owns) in [
+            (FocusEvent::OpenLeftMenu, FocusEvent::OpenRightQam, RightQam, false),
+            (FocusEvent::OpenLeftMenu, FocusEvent::OpenRightQam, RightQam, true),
+            (FocusEvent::OpenRightQam, FocusEvent::OpenLeftMenu, LeftSteamMenu, false),
+            (FocusEvent::OpenRightQam, FocusEvent::OpenLeftMenu, LeftSteamMenu, true),
+        ] {
+            let mut state = FocusArbitratorState::new();
+            let game = InGameActive { app_id: 730 };
+            state.apply_event(FocusEvent::GameStarted { app_id: 730 });
+            state.apply_event(first);
+            state.apply_event(open);
+            state.reconcile_modal_owner(true, false);
+            state.apply_event(FocusEvent::OpenOsk);
+            state.reconcile_modal_owner(true, osk_owns);
+            assert_eq!(
+                (state.active_layer(), state.routing_target(), state.intercept_desired()),
+                if osk_owns { (OnScreenKeyboard, OskCapture, InterceptUi2) }
+                else { (ModalDialog, AuroraUi, InterceptUi2) },
+            );
+
+            let retired = state.apply_event(FocusEvent::CloseNativeDrawer(OnScreenKeyboard));
+            assert_eq!(state.layer_stack(), &[LauncherBase, game, live, ModalDialog]);
+            assert_eq!((retired.active_layer, retired.routing_target, retired.intercept_desired),
+                (ModalDialog, AuroraUi, InterceptUi2));
+            assert_eq!(retired.layer_changed, osk_owns);
+            assert_eq!(retired.routing_changed, osk_owns);
+            assert!(!retired.intercept_changed && !retired.refocus_launcher_window);
+            let replay = state.apply_event(FocusEvent::CloseNativeDrawer(OnScreenKeyboard));
+            assert!(!replay.layer_changed && !replay.routing_changed && !replay.intercept_changed);
+
+            // One accepted modal Back reveals the live drawer. Only a separate
+            // accepted drawer Back may release capture to the still-live game.
+            let back = state.apply_event(FocusEvent::CloseTopOverlay);
+            assert_eq!(state.layer_stack(), &[LauncherBase, game, live]);
+            assert_eq!((back.active_layer, back.routing_target, back.intercept_desired),
+                (live, AuroraUi, InterceptUi2));
+            assert_eq!(state.active_game_for_focus_restore(), None);
+            let next_back = state.apply_event(FocusEvent::CloseTopOverlay);
+            assert_eq!((next_back.active_layer, next_back.routing_target, next_back.intercept_desired),
+                (game, RunningGame, Passthrough0));
+            assert_eq!(state.active_game_for_focus_restore(), Some(730));
+        }
+    }
+
+    #[test]
+    fn m56t_game_exit_before_back_leaves_no_retired_parent_and_fresh_root_back_works() {
+        use super::super::isolate_root_return_batch;
+        use crate::bigpicture::input::Press;
+        use ForegroundLayer::*;
+        use InputRoutingTarget::AuroraUi;
+        use InterceptDesired::{InterceptUi2, Passthrough0};
+
+        // Race the current game's end against the covered OSK's retirement;
+        // an older game's end may not affect either ordering.
+        for osk_first in [false, true] {
+            let mut state = FocusArbitratorState::new();
+            let game = InGameActive { app_id: 730 };
+            state.apply_event(FocusEvent::GameStarted { app_id: 17 });
+            state.apply_event(FocusEvent::GameStarted { app_id: 730 });
+            state.apply_event(FocusEvent::OpenLeftMenu);
+            state.apply_event(FocusEvent::OpenRightQam);
+            state.apply_event(FocusEvent::OpenOsk);
+            state.reconcile_modal_owner(true, false);
+            let stale = state.apply_event(FocusEvent::GameExited { app_id: 17 });
+            assert!(!stale.refocus_launcher_window && !stale.layer_changed);
+            assert_eq!(state.layer_stack(), &[LauncherBase, game, RightQam, OnScreenKeyboard, ModalDialog]);
+            assert_eq!(stale.intercept_desired, InterceptUi2);
+            if osk_first {
+                state.apply_event(FocusEvent::CloseNativeDrawer(OnScreenKeyboard));
+            }
+            let exit = state.apply_event(FocusEvent::GameExited { app_id: 730 });
+            assert_eq!((exit.active_layer, exit.routing_target, exit.intercept_desired),
+                (LauncherBase, AuroraUi, Passthrough0));
+            assert!(exit.refocus_launcher_window && exit.intercept_changed);
+            for retired in [
+                FocusEvent::CloseNativeDrawer(OnScreenKeyboard),
+                FocusEvent::CloseNativeDrawer(RightQam),
+                FocusEvent::CloseTopOverlay,
+                FocusEvent::GameExited { app_id: 730 },
+            ] {
+                let late = state.apply_event(retired);
+                assert!(!late.layer_changed && !late.routing_changed && !late.intercept_changed
+                    && !late.refocus_launcher_window, "{retired:?}");
+                assert_eq!(state.layer_stack(), &[LauncherBase]);
+                assert_eq!(state.active_game_for_focus_restore(), None);
+            }
+
+            // This separate drain belongs to the new launcher visit, not
+            // the retired native drawer. The root helper admits one Back,
+            // drops Esc/A and does not reroute them on another logical pass.
+            state.apply_event(FocusEvent::OpenLeftMenu);
+            let mut presses = vec![(Press::A, false), (Press::B, true), (Press::B, false)];
+            assert!(isolate_root_return_batch(&mut presses, true, false, true, false, false));
+            assert_eq!(presses, vec![(Press::B, true)]);
+            let back = state.apply_event(FocusEvent::CloseTopOverlay);
+            assert_eq!((back.active_layer, back.routing_target, back.intercept_desired),
+                (LauncherBase, AuroraUi, Passthrough0));
+            assert!(!isolate_root_return_batch(&mut presses, true, true, false, true, false));
+            assert!(presses.is_empty());
+        }
+    }
 }

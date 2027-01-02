@@ -462,6 +462,112 @@ mod tests {
     }
 
 
+
+    // The backend can expire and reattest the same route between two UI
+    // frames. A recovered checked switch must not reuse the old held edge.
+    pub(super) fn m56w_hidden_receipt_expiry_and_recovery(states: [Observed; 8]) {
+        use std::sync::{Arc, atomic::AtomicBool};
+        use std::time::Instant;
+        use crate::bigpicture::system::audio_mixer::{SettingsAudioKind, SettingsAudioServer, SettingsAudioTarget};
+        use egui::{Event, Modifiers, PointerButton, TouchPhase};
+        let at = Instant::now();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let epoch = crate::bigpicture::system::Controls::settings_output_epoch();
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let epoch = 0;
+        let replacement = PhysicalOutput {
+            target: SettingsAudioTarget {
+                server: SettingsAudioServer { cookie: 51, socket_device: 52, socket_inode: 53 },
+                kind: SettingsAudioKind::Output, index: 4, serial: 89, name: "fixture-returned".into(),
+            },
+            port: Some("fixture-output".into()), epoch,
+            lease: Arc::new(AtomicBool::new(true)), sampled_at: at,
+        };
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut gate = EdgeFence::default();
+        let p = egui::pos2(150., 80.);
+        let ptr = |pressed| Event::PointerButton { pos:p, button:PointerButton::Primary,
+            pressed, modifiers:Modifiers::NONE };
+        let touch = |phase| Event::Touch { device_id:egui::TouchDeviceId(3),
+            id:egui::TouchId(13), phase, pos:p, force:None };
+        let mut draw = |gate:&mut EdgeFence, state:Observed,
+                        output:Option<&PhysicalOutput>, events:Vec<Event>| {
+            let known=gate.observe_output(state,output,at);
+            let mut result=None;
+            let mut frame=ctx.run_ui(egui::RawInput { focused:true, events, ..Default::default() }, |ui| {
+                result=gate.present_frame(known.then(||Visit::for_frame(ui.ctx(),1,2)),state,ui.ctx()).0;
+            });
+            textures.finish(&mut frame);
+            result.unwrap()
+        };
+        let submit = |gate:&mut EdgeFence, shown:Presented, actual:Observed, output:Option<&PhysicalOutput>| {
+            let valid=gate.output_current(actual,output,at);
+            gate.accept(shown,actual,valid)
+        };
+        let [on,expired,renewed,off_pending,cleanup_failed,new_pending,new_on,late] = states;
+        assert!(on.enabled && !on.pending && !expired.enabled && expired.pending);
+        assert!(renewed.enabled && !renewed.pending);
+        assert_ne!(on.input_epoch,renewed.input_epoch);
+        draw(&mut gate,on,None,vec![]);
+        let held=draw(&mut gate,on,None,vec![touch(TouchPhase::Start),Event::PointerMoved(p),ptr(true)]);
+        assert!(!held.blocked);
+        // Callback reads an expired receipt even though the busy frame was
+        // never painted. A background refresh can then yield another On.
+        assert_eq!(submit(&mut gate,held,expired,None),None);
+        assert_eq!(submit(&mut gate,held,renewed,None),None);
+        let old_release=draw(&mut gate,renewed,None,vec![touch(TouchPhase::End),ptr(false)]);
+        assert!(old_release.blocked);
+        assert_eq!(submit(&mut gate,old_release,renewed,None),None);
+        let neutral=draw(&mut gate,renewed,None,vec![]);
+        assert!(!neutral.blocked);
+        let controller=draw(&mut gate,renewed,None,vec![]);
+        // The real row click closure may be reached by both controller and
+        // pointer in one frame. No actual command is sent in this fixture.
+        assert_eq!(submit(&mut gate,controller,renewed,None),Some(false));
+        assert_eq!(submit(&mut gate,controller,renewed,None),None);
+        let same=gate.present(Some(controller.visit),controller.frame,renewed,false,false).unwrap();
+        assert_eq!(submit(&mut gate,same,renewed,None),None);
+        let pending=draw(&mut gate,off_pending,None,vec![]);
+        assert!(pending.actual.enabled && pending.blocked);
+        assert_eq!(submit(&mut gate,controller,off_pending,None),None);
+        let failed=draw(&mut gate,cleanup_failed,Some(&replacement),vec![]);
+        assert!(failed.blocked && !failed.actual.enabled);
+        assert!(description(cleanup_failed,true,true).contains(t!("Readback unavailable")));
+        assert_eq!(submit(&mut gate,failed,cleanup_failed,Some(&replacement)),None);
+        draw(&mut gate,cleanup_failed,Some(&replacement),vec![]);
+        draw(&mut gate,cleanup_failed,Some(&replacement),vec![touch(TouchPhase::Start),ptr(true)]);
+        let fresh=draw(&mut gate,cleanup_failed,Some(&replacement),vec![touch(TouchPhase::End),ptr(false)]);
+        assert_eq!(submit(&mut gate,fresh,cleanup_failed,Some(&replacement)),Some(true));
+        assert_eq!(submit(&mut gate,fresh,cleanup_failed,Some(&replacement)),None);
+        let pending=draw(&mut gate,new_pending,None,vec![]);
+        assert!(pending.blocked && !pending.actual.enabled);
+        assert_eq!(submit(&mut gate,fresh,new_pending,None),None);
+        assert_eq!(new_on,late,"old worker's late completion cannot invalidate new receipt");
+        draw(&mut gate,new_on,None,vec![]);
+        let confirmed=draw(&mut gate,late,None,vec![]);
+        assert!(confirmed.actual.enabled && !confirmed.blocked);
+        assert_eq!(submit(&mut gate,controller,late,None),None);
+        assert_eq!(submit(&mut gate,confirmed,late,None),Some(false));
+        assert_eq!(submit(&mut gate,confirmed,late,None),None);
+    }
+
+    #[test]
+    fn m56w_mono_ui_hidden_receipt_expiry_and_same_frame_duplicate() {
+        let off=Observed::default();
+        m56w_hidden_receipt_expiry_and_recovery([
+            Observed{enabled:true,input_epoch:1,..off},
+            Observed{pending:true,input_epoch:1,..off},
+            Observed{enabled:true,input_epoch:2,..off},
+            Observed{enabled:true,pending:true,input_epoch:3,..off},
+            Observed{failure:Some(MonoFailure::Cleanup),input_epoch:4,..off},
+            Observed{pending:true,input_epoch:5,..off},
+            Observed{enabled:true,input_epoch:5,..off},
+            Observed{enabled:true,input_epoch:5,..off},
+        ]);
+    }
+
     #[test]
     fn w53_m34k_mono_off_held_release_requires_current_physical_output() {
         use std::sync::{Arc, atomic::AtomicBool};

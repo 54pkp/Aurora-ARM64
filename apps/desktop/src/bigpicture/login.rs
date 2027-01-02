@@ -3714,7 +3714,11 @@ fn login_form_measure(p: &egui::Painter, width: f32, height: f32, requested: f32
 fn login_error_galley(p: &egui::Painter, error: &str, width: f32, s: f32,
     color: Color32) -> (String, std::sync::Arc<egui::Galley>, f32) {
     let message = format!("{}  {}", icons::WARNING, recovery_reason(&crate::login::login_error_text(error)));
-    let mut job = egui::text::LayoutJob::simple(message.clone(), w::font(16.0 * s), color, width.max(1.0));
+    // Native text T is independent of responsive form scale. Shape the
+    // actual larger diagnostic during every fitter pass, not after placing
+    // the sign-in and secondary actions.
+    let factor = settings_paint::text_scale_factor(settings_paint::native_text_scale_pct(p.ctx()));
+    let mut job = egui::text::LayoutJob::simple(message.clone(), w::font(16.0 * s * factor), color, width.max(1.0));
     job.wrap.break_anywhere = true;
     job.wrap.max_rows = 3;
     job.wrap.overflow_character = Some('…');
@@ -3792,6 +3796,62 @@ fn w47_long_login_error_is_measured_before_short_form_actions() {
         }
     });
     crate::test_textures::finish_frame(&ctx, &mut output);
+}
+
+
+#[cfg(test)]
+#[test]
+fn m56w_form_error_text_scale_remeasures_ink_before_actions() {
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let mut checks = Vec::new();
+    // Synthetic multilingual feedback; never use an actor/account payload.
+    for text in [
+        "Bitte versuchen Sie es erneut. Die Verbindung konnte nicht hergestellt werden. ".repeat(4),
+        "接続に失敗しました。もう一度お試しください。通信が途切れています。".repeat(5),
+        "当前连接暂时不可用。请稍后重新尝试，所有本地设置均保持不变。".repeat(5),
+    ] {
+        for pct in [100_u8, 125, 150, 100] {
+            settings_paint::publish_native_text_scale(&ctx, pct);
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let painter = ui.painter();
+                for steam in [false, true] {
+                    for osk in [false, true] {
+                        for (width, height) in [(640.0, 320.0), (772.0, 364.0), (1184.0, 648.0)] {
+                            let m = login_form_measure(painter, width, height, 1.5, steam, osk, Some(&text), Color32::WHITE);
+                            let s = m.scale;
+                            let (_, g, error_h) = m.error.as_ref().unwrap();
+                            // The measured galley is the actual draw_form paint input.
+                            let error_top = m.top + 232.0*s + m.remember_h;
+                            let sign_top = error_top + *error_h;
+                            let sign = Rect::from_min_size(pos2(0.0, sign_top), vec2(m.form_w, m.sign_h));
+                            let secondary = Rect::from_min_size(pos2(0.0, sign.bottom()+12.0*s), vec2(m.form_w, m.secondary_h));
+                            let error_ink = Rect::from_min_size(pos2(0.0, error_top),g.size());
+                            painter.galley(error_ink.min - g.rect.min.to_vec2(), g.clone(), Color32::WHITE);
+                            checks.push((pct, steam, osk, width, height,
+                                g.job.sections[0].format.font_id.size / s,
+                                g.rows.len(), error_ink.right(), m.form_w,
+                                error_ink.bottom(), sign.top(),
+                                secondary.bottom(), m.top+m.content_h,
+                                m.top+m.content_h+m.pad_y,
+                                m.sign_h, m.secondary_h));
+                        }
+                    }
+                }
+            });
+            crate::test_textures::finish_frame(&ctx, &mut output);
+        }
+    }
+    assert_eq!(checks.len(), 144);
+    for (pct, steam, osk, width, height, nominal, rows, ink_right, form_w, ink_bottom,
+        sign_top, sec_bottom, content_bottom, outer_bottom, sign_h, sec_h) in checks {
+        assert!((nominal-16.0*f32::from(pct)/100.0).abs() < 0.001,
+            "native text scale lost: {pct}% nominal {nominal}, skin {steam}, keyboard {osk}, {width}x{height}");
+        assert!(rows > 1 && rows <= 3);
+        assert!(ink_right <= form_w+1.0 && ink_bottom <= sign_top);
+        assert!(sec_bottom <= content_bottom && outer_bottom <= height);
+        assert!(sign_h >= 42.0 && sec_h >= 42.0);
+    }
 }
 
 #[cfg(test)]

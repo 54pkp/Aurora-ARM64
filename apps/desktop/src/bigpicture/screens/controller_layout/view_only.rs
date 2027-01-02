@@ -185,6 +185,10 @@ fn binding_label(command: &str) -> String {
         // its authored text happens to match a typed output's display label.
         return format!("{}: {raw}", t!("Unknown"));
     };
+    // Localize only the typed empty output; raw identity and other machine captions stay intact.
+    if matches!(output, Output::Unassigned) {
+        return t!("Unassigned").to_owned();
+    }
     let machine = binding_caption(&output.display_label());
     if matches!(output, Output::Native(..))
         && let Some(caption) = command.split(',').nth(1).and_then(metadata_caption)
@@ -364,7 +368,7 @@ impl DocumentView {
         let overrides: Vec<_> = doc.overrides().map(|(control, output)| {
             let (source, input) = control.steam();
             DocumentBinding { pad_icon: None, focus_key: Some(Id::new(("override", source, input, output.display_label()))),
-                source: source.into(), input: input.into(), label: output.display_label(), control: Some(control) }
+                source: source.into(), input: input.into(), label: if matches!(output, Output::Unassigned) { t!("Unassigned").to_owned() } else { output.display_label() }, control: Some(control) }
         }).collect();
         if !overrides.is_empty() {
             gamepad_groups.push(groups.len());
@@ -5358,13 +5362,16 @@ fn document() -> LayoutDocument {
 "#).unwrap()
 }
 #[test] fn real_protocol_unknown_is_not_bound() {
+    crate::builtin::with_language(i18n::Lang::English, || {
  assert_eq!(Output::parse("Pad: A"),None);
  assert_eq!(Output::parse("pad A"),Some(Output::Pad(Control::A)));
  assert_ne!(binding_label("Pad: A"),binding_label("pad A"),"unknown raw collides with typed output");
  assert_eq!(binding_label("Pad: A"),format!("{}: Pad: A",t!("Unknown")));
  assert_eq!(binding_label(""),"");
+    });
 }
 #[test] fn real_projection_keeps_timing_layer_unassigned_and_distinct_outputs() {
+    crate::builtin::with_language(i18n::Lang::English, || {
  let doc=document();let before=doc.write();
  let view=DocumentView::from_document(&doc);
  assert_eq!(view.groups.len(),2);
@@ -5372,16 +5379,18 @@ fn document() -> LayoutDocument {
  assert_eq!(base.is_layer,Some(false));assert_eq!(layer.is_layer,Some(true));
  let labels:Vec<_>=base.bindings.iter().map(|row|row.label.as_str()).collect();
  eprintln!("base={labels:?}; layer={:?}",layer.bindings);
- assert!(labels.contains(&"Unassigned"));
+ assert!(labels.contains(&t!("Unassigned")));
  assert!(labels.contains(&format!("{} · game · Hold",t!("Button Hold")).as_str()));
  assert!(labels.contains(&format!("{} · {}: Pad: A",t!("Double press"),t!("Unknown")).as_str()));
  assert_eq!(layer.bindings[0].label,"Pad: X");
  assert_eq!(doc.write(),before);
  assert_eq!(labels[0],format!("{} · Pad: A + Key: K",t!("Regular press")),"same typed output repeats within one activator");
+    });
 }
 
 #[test]
 fn m50p_chord_display_deduplicates_only_within_each_activator() {
+    crate::builtin::with_language(i18n::Lang::English, || {
     let source = document().write()
         .replace("\"Pad: A\"", "\"pad A\"")
         .replace("\"game_action game Hold\"", "\"game_action game Hold, Native caption\"");
@@ -5399,7 +5408,58 @@ fn m50p_chord_display_deduplicates_only_within_each_activator() {
     assert_eq!(other.groups[0].bindings[0].label, base.bindings[0].label);
     assert_ne!(other.groups[0].bindings[0].focus_key, base.bindings[0].focus_key,
         "same display must not erase distinct raw authored sequences");
+    });
 }
+
+  #[test]
+  fn m56z_explicit_unassigned_localized_without_changing_raw_identity() {
+      // Same physical control and same output in different activators; only
+      // repeated equivalent outputs inside one chord may collapse.
+      let mut doc = LayoutDocument::parse(r#""controller_mappings" {
+ "controller_type" "controller_xboxone"
+ "actions" {"game" {"title" "Same"} "other" {"title" "Same"}}
+ "group" {"id" "1" "mode" "four_buttons" "inputs" {
+ "button_a" {"activators" {"Full_Press" {"bindings" {"binding" "key_press K"}}}}
+ "button_b" {"activators" {
+ "Full_Press" {"bindings" {"binding" "unassigned" "binding" "unassigned"}}
+ "Release_Press" {"bindings" {"binding" "unassigned"}}
+ }} }}
+ "group" {"id" "2" "mode" "four_buttons" "inputs" {"button_x" {"activators" {"Full_Press" {"bindings" {"binding" "pad X"}}}}}}
+ "preset" {"name" "game" "group_source_bindings" {"1" "button_diamond active"}}
+ "preset" {"name" "other" "group_source_bindings" {"2" "button_diamond active"}}
+ }"#).unwrap();
+      doc.set_binding(Control::Y, &Output::Unassigned);
+      let mut original = None;
+      let before = doc.write();
+      for lang in i18n::Lang::ALL {
+          crate::builtin::with_language(lang, || {
+              assert_eq!(Output::parse("unassigned"), Some(Output::Unassigned));
+              assert_eq!(Output::Unassigned.display_label(), "Unassigned");
+              let expected = t!("Unassigned");
+              if lang == i18n::Lang::English { assert_eq!(expected, "Unassigned"); }
+              if lang == i18n::Lang::SimplifiedChinese { assert_eq!(expected, "未分配"); }
+              assert_eq!(binding_label("unassigned"), expected);
+              assert_eq!(binding_label("Pad: A"), format!("{}: Pad: A", t!("Unknown")));
+              assert_eq!(binding_label("pad A"), "Pad: A");
+              assert_eq!(binding_label("key_press K"), "Key: K");
+              let view = DocumentView::from_document(&doc);
+              let base = view.group(ViewSelection { surface: ViewSurface::Gamepad, group: 0 }).unwrap();
+              let labels: Vec<_> = base.bindings.iter().filter(|b| b.input == "button_b").map(|b| b.label.as_str()).collect();
+              assert_eq!(labels, vec![format!("{} · {expected}",t!("Regular press")), format!("{} · {expected}",t!("Release press"))], "explicit empty rows, not absence or collapsed activator");
+              let overrides = view.group(ViewSelection { surface: ViewSurface::Gamepad, group: 2 }).unwrap();
+              assert_eq!(overrides.bindings.len(), 1);
+              assert_eq!(overrides.bindings[0].label, expected, "explicit saved override localizes too");
+              assert_eq!(doc.overrides().collect::<Vec<_>>(), vec![(Control::Y, Output::Unassigned)]);
+              let keys: Vec<_> = base.bindings.iter().chain(&overrides.bindings).map(|b| b.focus_key).collect();
+              assert_eq!(keys.iter().collect::<std::collections::HashSet<_>>().len(), keys.len());
+              if let Some(ref old) = original { assert_eq!(&keys, old, "locale changes display only"); }
+              else { original = Some(keys); }
+              assert_eq!(view.group(ViewSelection { surface: ViewSurface::Gamepad, group: 1 }).unwrap().bindings[0].label, "Pad: X");
+              assert_eq!(doc.write(), before);
+          });
+      }
+  }
+
 }
 
 #[cfg(test)]

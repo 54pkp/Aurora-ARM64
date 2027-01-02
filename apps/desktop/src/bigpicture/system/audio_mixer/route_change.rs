@@ -18,7 +18,7 @@ pub(in crate::bigpicture) fn superseded_output_observation(
 
 /// Per-track continuity loss report for a Pulse publication transition.
 /// `lost_ids` records each previously proved numeric sink-input ID that
-/// disappeared, was replaced, duplicated, changed sink/identity, or lost
+/// disappeared, was replaced, duplicated, changed sink/identity/channel layout, or lost
 /// an observed gain/mute control. `unparseable` forces a fail-closed
 /// global cutover if any lost proven row lacked a valid numeric ID.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -42,6 +42,7 @@ fn proven_track_lost(old: &AppAudioStream, current: &[AppAudioStream]) -> bool {
     rows.next().is_some()
         || current.iter().filter(|s| s.pulse_receipt.is_some_and(|r| r.serial == receipt.serial)).count() != 1
         || row.app_identity != old.app_identity
+        || old.app_identity.lost_channel_layout(&row.app_identity)
         || row.app_id != old.app_id || row.app_name != old.app_name || row.binary_name != old.binary_name
         || !row.pulse_receipt.is_some_and(|now| {
             // Loss of a previously readable control is a gap, even if
@@ -54,7 +55,7 @@ fn proven_track_lost(old: &AppAudioStream, current: &[AppAudioStream]) -> bool {
 }
 
 /// Which previously proved tracks were lost/replaced in this publication?
-/// Changes of volume, mute, order, or new unrelated tracks are not cutovers,
+/// Changes of volume values, mute values, row order, or new unrelated tracks are not cutovers,
 /// and the loss of an unrelated track does not mark untouched peers as lost.
 pub(in crate::bigpicture) fn lost_proven_tracks(
     prior: &[AppAudioStream],
@@ -78,7 +79,7 @@ pub(in crate::bigpicture) fn lost_proven_tracks(
 }
 
 /// Was any previously proved track lost/replaced in this publication?
-/// Changes of volume, mute, order, or new unrelated tracks are not cutovers.
+/// Changes of volume values, mute values, row order, or new unrelated tracks are not cutovers.
 /// Keep the newly read inventory; this only retires old gesture authority.
 #[cfg(test)]
 pub(in crate::bigpicture) fn lost_proven_track(prior: &[AppAudioStream], current: &[AppAudioStream]) -> bool {
@@ -420,5 +421,90 @@ mod tests {
             assert_eq!(snapshot(current, "42"), (Some(50), Some(true)));
             assert_eq!(current.gains["42"], before.gains["42"]);
         }
+    }
+
+    #[test]
+    fn m56t_same_node_profile_reconfig_retires_only_the_changed_channel_route() {
+        use super::super::{parse_pulse_stream_sample, set_stream_mute};
+        use std::time::Duration;
+        let raw = |id, serial, pid, sink, map: &str, volume: &str, mute: &str| format!(
+            r#"Sink Input #{id}
+Sink: {sink}
+Mute: {mute}
+Channel Map: {map}
+Volume: {volume}
+Properties:
+		application.name = "Same title"
+		application.process.binary = "player"
+		application.id = "org.fixture.Game"
+		steam.app_id = "42"
+		pipewire.sec.pid = "{pid}"
+		object.serial = "{serial}"
+"#
+        );
+        let stereo = "front-left,front-right";
+        let balance = "front-left: 16384 / 25% / 0 dB, front-right: 49152 / 75% / 0 dB";
+        let plain = "mono: 32768 / 50% / 0 dB";
+        let partner = raw(42, 74, 19, 11, stereo, balance, "yes");
+        let unrelated = raw(43, 75, 29, 12, "mono", plain, "no");
+        let capture = |id, serial, pid, map, volume, mute, born, sink_serial| {
+            let mut s = parse_pulse_stream_sample(&format!("{}{}{}", raw(id,serial,pid,9,map,volume,mute),partner,unrelated));
+            for row in &mut s.streams {
+                let receipt=row.pulse_receipt.as_mut().unwrap();
+                receipt.track_owner=Some(PulseTrackOwner {
+                    daemon_cookie:7,
+                    process_start: if row.stream_id=="41" {born} else if row.stream_id=="42"{99}else{201},
+                    sink_serial: if receipt.sink==9 {sink_serial}else if receipt.sink==11 {502}else{503},
+                });
+            }
+            s
+        };
+        let before=capture(41,73,19,stereo,balance,"no",99,501);
+        let changed=capture(41,73,19,"mono",plain,"no",99,501);
+        let a=&before.streams[0];
+        let b=&changed.streams[0];
+        assert_eq!(a.pulse_receipt.unwrap().focus_identity(),b.pulse_receipt.unwrap().focus_identity());
+        assert!(a.pulse_receipt.unwrap().same_track(b.pulse_receipt.unwrap()));
+        assert_eq!(a.app_identity,b.app_identity);
+        assert_eq!(format!("{:?}",a.app_identity),format!("{:?}",b.app_identity));
+        assert_eq!((a.observed_pulse_volume(),a.observed_pulse_mute()),(b.observed_pulse_volume(),b.observed_pulse_mute()));
+        // Hardware can rebuild a channel map on the same playback node and
+        // sink incarnation. A same-average level read is not the old route.
+        let loss=lost_proven_tracks(&before.streams,&changed.streams);
+        assert_eq!(loss.lost_ids,BTreeSet::from([41]));
+        assert!(!loss.unparseable);
+        assert_eq!(before.gains["42"],changed.gains["42"]);
+        assert_eq!(before.gains["43"],changed.gains["43"]);
+        assert_eq!(changed.streams[1].observed_pulse_mute(),Some(true));
+        assert_eq!(changed.streams[2].observed_pulse_volume(),Some(50));
+
+        let reordered=capture(41,73,19,"front-right,front-left",
+            "front-right: 49152 / 75% / 0 dB, front-left: 16384 / 25% / 0 dB","no",99,501);
+        assert_eq!(before.streams[0].observed_pulse_volume(),reordered.streams[0].observed_pulse_volume());
+        assert_eq!(lost_proven_tracks(&before.streams,&reordered.streams).lost_ids,BTreeSet::from([41]));
+        assert_eq!(before.gains["42"],reordered.gains["42"]);
+        assert_eq!(before.gains["43"],reordered.gains["43"]);
+
+        // The same layout but changed levels are not a route cutover.
+        let lower=capture(41,73,19,"mono","mono: 16384 / 25% / 0 dB","yes",99,501);
+        assert!(!lost_proven_tracks(&changed.streams,&lower.streams).any());
+        // A newly observed channel layout can reappear, but must not erase
+        // the intervening loss of route authority or resurrect old shape.
+        let torn=capture(41,73,19,"mono","front-left: 16384 / 25% / 0 dB","yes",99,501);
+        assert_eq!(torn.streams[0].observed_pulse_volume(),None);
+        assert_eq!(torn.streams[0].observed_pulse_mute(),Some(true));
+        assert_eq!(lost_proven_tracks(&lower.streams,&torn.streams).lost_ids,BTreeSet::from([41]));
+        assert!(!lost_proven_tracks(&torn.streams,&lower.streams).any());
+
+        let recreated=capture(41,87,31,stereo,balance,"yes",251,901);
+        assert_eq!(lost_proven_tracks(&lower.streams,&recreated.streams).lost_ids,BTreeSet::from([41]));
+        assert_eq!(recreated.streams[0].observed_pulse_volume(),Some(50));
+        assert_eq!(recreated.streams[0].observed_pulse_mute(),Some(true));
+        let (argv,_)=recreated.gains["41"].command("41",25,100).unwrap();
+        assert_eq!(argv.args,["set-sink-input-volume","41","8192","24576"]);
+        assert_eq!(set_stream_mute("41",false).unwrap().args,["set-sink-input-mute","41","0"]);
+        let prior=Instant::now();let fresh=prior+Duration::from_millis(1);
+        assert!(superseded_output_observation(Some(fresh),Some(prior)));
+        assert!(!superseded_output_observation(Some(prior),Some(fresh)));
     }
 }

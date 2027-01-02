@@ -601,4 +601,134 @@ mod tests {
         let following = Scope { frame: 32, ..new };
         assert_eq!(current_night_receipt(&ctx, |_| Some(following)).unwrap().1.unwrap().applied, Some(grade));
     }
+
+    #[test]
+    fn m56n_midnight_hdr_and_confirmed_day_regrade_never_reuse_old_base() {
+        use crate::bigpicture::system::display_ergonomics::{
+            NightModeConfig, NightModeSchedule, NightModeStatus, NightWallTime,
+        };
+        use super::super::{ColorPreset, DisplayColorEngine, HdrColorGuard};
+        let _guard = super::super::tests::CTM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tint = NightTint { hue_deg: 32, peak_pct: 85, shadow_pct: -40 };
+        let mut cfg = NightModeConfig {
+            enabled: true, use_schedule: true, schedule: NightModeSchedule::from_hm(22, 0, 5, 0),
+            color_temp_kelvin: 3400, advanced: Some(tint),
+        };
+        let at = |second, minute| NightWallTime::from_parts(second, minute).unwrap();
+        // Keep an independent timed override one hour past the scheduled end.
+        let start = at(32 * 86400 + 23 * 3600, 23 * 60);
+        let midnight = at(33 * 86400, 0);
+        let after_schedule = at(33 * 86400 + 5 * 3600, 5 * 60);
+        let deadline = 33 * 86400 + 6 * 3600;
+        assert_eq!(cfg.set_manual_until_morning_at(true, Some((start, deadline))), Ok(true));
+        let original = cfg;
+        let mut engine = DisplayColorEngine::default();
+        engine.settings.set_temperature_k(5200);
+        engine.settings.set_vibrancy(1.2);
+        let strength = 3100.0_f32 / 3800.0; // 3400 K target, D65-to-2700 range.
+        let input = |engine: &DisplayColorEngine, active| {
+            engine.to_pass_params(active, if active { strength } else { 0.0 })
+                .with_colorblind(ColorblindFilterMode::Protanopia, 0.5)
+        };
+        let plan = |engine: &DisplayColorEngine, active, hdr| {
+            let curve = input(engine, active);
+            let basic = curve.with_confirmed_night_target(cfg.clamped_kelvin());
+            let fallback = evaluate(&basic, hdr, false, false);
+            attach(fallback, tint, if active { strength } else { 0.0 }, &curve)
+        };
+        let expected_base = |engine: &DisplayColorEngine| {
+            let ColorPassPlan::Tier2ViewportOverlay { tint_rgba, night: None, .. }
+                = evaluate(&input(engine, false), false, false, false) else { panic!() };
+            tint_rgba
+        };
+        let check_active = |engine: &DisplayColorEngine| {
+            let grade = plan(engine, true, false);
+            let ColorPassPlan::Tier2ViewportOverlay { night: Some(night), .. } = grade else { panic!() };
+            assert_eq!(night.base, expected_base(engine));
+            assert_eq!(night.strength, strength);
+            assert_eq!(attach(grade, tint, strength, &input(engine, true)), grade);
+            grade
+        };
+        for now in [start, midnight, after_schedule] {
+            assert_eq!(cfg.evaluate_at(Some(now), false, false).status, NightModeStatus::Active);
+            assert_eq!(cfg.evaluate_at(Some(now), false, true).status, NightModeStatus::BypassedForHdr);
+        }
+        let original_grade = check_active(&engine);
+        let ctx = Context::default();
+        let scope = Scope { frame: 20, screen: Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(120., 80.)),
+            ppp: 1., output: (17, Some(ColorOutputIdentity { node: 6, activation: 1 })) };
+        let old = scope.offer(&ctx);
+        scope.prepare(&ctx, original_grade);
+        assert!(old.admits_draw(&ctx, Some(Scope { frame: 21, ..scope })));
+        // HDR handoff revokes the old prepared curve and receipt. Preference
+        // changes while protected are not an excuse to restore an old day plan.
+        assert_eq!(plan(&engine, true, true), ColorPassPlan::BypassedForHdr);
+        retire_root_night(&ctx);
+        assert!(!old.is_offered(&ctx));
+        assert!(!admits_prepared_night(&ctx, Some(scope), &original_grade));
+        engine.hdr_guard = HdrColorGuard::HDR_ACTIVE;
+        engine.settings.set_temperature_k(7900);
+        engine.settings.set_vibrancy(1.35);
+        assert_eq!(engine.to_pass_params(true, strength), DisplayColorParams::default());
+        engine.hdr_guard = HdrColorGuard::SDR;
+        assert_eq!(engine.settings.preset, ColorPreset::Custom);
+        let current_grade = check_active(&engine);
+        assert_ne!(current_grade, original_grade);
+        assert_ne!(expected_base(&engine), expected_base(&DisplayColorEngine::default()));
+        let fresh = scope.offer(&ctx);
+        scope.prepare(&ctx, current_grade);
+        assert!(!old.is_offered(&ctx));
+        assert!(fresh.admits_output(&ctx, Some(scope), 1.));
+        assert!(admits_prepared_night(&ctx, Some(scope), &current_grade));
+        assert!(!admits_prepared_night(&ctx, Some(scope), &current_grade));
+        // Crossing the timed deadline retires the manual lease; a late
+        // clock rollback cannot resuscitate it. Daytime color remains current.
+        assert_eq!(cfg.evaluate_at(Some(at(deadline, 6 * 60)), false, false).status,
+            NightModeStatus::ScheduledInactive);
+        assert_eq!(cfg.evaluate_at(Some(after_schedule), false, false).status,
+            NightModeStatus::ScheduledInactive);
+        assert_eq!(cfg, original);
+        assert_eq!(plan(&engine, false, false), evaluate(&input(&engine, false), false, false, false));
+        retire_root_night(&ctx);
+        assert!(!fresh.is_offered(&ctx));
+    }
+
+    #[test]
+    fn m56n_strength_sweep_is_linear_light_and_rejects_invalid_samples() {
+        let tint = NightTint { hue_deg: 32, peak_pct: 85, shadow_pct: -40 };
+        for rgb in [[24, 95, 192], [180, 180, 180], [230, 100, 17]] {
+            let end = advanced_night_sample(rgb, tint, 1.0);
+            let mut previous = rgb;
+            // The transfer is linear light, not byte-space. Quantization
+            // permits roughly two byte steps after encoding and rounding.
+            for i in 0..=16 {
+                let s = i as f32 / 16.0;
+                let sample = advanced_night_sample(rgb, tint, s);
+                for channel in 0..3 {
+                    let a = linear(f32::from(rgb[channel]) / 255.0);
+                    let b = linear(f32::from(end[channel]) / 255.0);
+                    let observed = linear(f32::from(sample[channel]) / 255.0);
+                    assert!((observed - (a + (b - a) * s)).abs() <= 0.013);
+                    if end[channel] >= rgb[channel] {
+                        assert!(sample[channel] >= previous[channel] && sample[channel] <= end[channel]);
+                    } else {
+                        assert!(sample[channel] <= previous[channel] && sample[channel] >= end[channel]);
+                    }
+                }
+                previous = sample;
+            }
+            for s in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.25, 1.01, -0.0] {
+                assert_eq!(advanced_night_sample(rgb, tint, s), rgb);
+            }
+            for invalid in [NightTint { hue_deg: 61, ..tint }, NightTint { peak_pct: 49, ..tint },
+                NightTint { peak_pct: 101, ..tint }, NightTint { shadow_pct: -101, ..tint },
+                NightTint { shadow_pct: 101, ..tint }] {
+                assert_eq!(advanced_night_sample(rgb, invalid, 1.0), rgb);
+                let params = DisplayColorParams { night_mode_enabled: true, night_mode_strength: 1.0,
+                    temperature_k: 5200, ..Default::default() };
+                let fallback = evaluate(&params, false, false, false);
+                assert_eq!(attach(fallback, invalid, 1.0, &params), fallback);
+            }
+        }
+    }
 }

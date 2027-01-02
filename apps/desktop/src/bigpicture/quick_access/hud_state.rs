@@ -26,7 +26,7 @@ impl CoveredHudVisit {
             .then_some(Self { session, paint, configure, frame })
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     pub(super) fn from_context(
         session: ManagedHudSession, paint: NativeQamPaintScope, ctx: &egui::Context,
     ) -> Option<Self> {
@@ -795,5 +795,167 @@ mod tests {
                 }
             });
         }
+    }
+
+
+    #[test]
+    fn m56t_retained_qam_pass_never_reuses_a_previous_game_hud_preview() {
+        use super::super::super::publish_qam_configure_generation;
+        use PerfOverlayLevel::{DetailVertical, FpsOnly, FullVertical, HorizontalBar, Off};
+
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.max_passes = 2.try_into().unwrap());
+        let a = session();
+        let b = ManagedHudSession {
+            app: a.app + 1,
+            playing_revision: a.playing_revision + 1,
+            game_instance: a.game_instance + 1,
+            ..a
+        };
+        let relaunched_a = ManagedHudSession {
+            playing_revision: b.playing_revision + 1,
+            game_instance: b.game_instance + 1,
+            ..a
+        };
+        let pane = |ctx: &egui::Context, visit| NativeQamPaintScope {
+            viewport: ctx.viewport_id(),
+            pass: ctx.cumulative_pass_nr(),
+            visit,
+            ..paint()
+        };
+
+        publish_qam_configure_generation(&ctx, Some(6));
+        let mut retired_pass = None;
+        let mut a_witness = None;
+        let mut passes = 0;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            passes += 1;
+            let now = pane(ctx, 3);
+            let current = CoveredHudVisit::from_context(a, now, ctx).unwrap();
+            if passes == 1 {
+                retired_pass = Some((now, current));
+                ctx.request_discard("M56T: re-layout the already visible preview");
+                assert!(ctx.will_discard());
+                assert!(
+                    CoveredHudVisit::from_context(a, now, ctx).is_none(),
+                    "discarded pass is not a current preview witness"
+                );
+            } else {
+                let (old_paint, old_witness) = retired_pass.unwrap();
+                assert_eq!(current.frame, old_witness.frame, "same visual frame");
+                assert!(
+                    CoveredHudVisit::from_context(a, old_paint, ctx).is_none(),
+                    "retained pass must not reconstruct the old paint stamp"
+                );
+                assert_eq!(
+                    preview_level(Some(current), Some(old_witness), Some(FullVertical)),
+                    None
+                );
+                for level in [FpsOnly, HorizontalBar, DetailVertical, FullVertical] {
+                    assert_eq!(
+                        preview_level(Some(current), Some(current), Some(level)),
+                        Some(level)
+                    );
+                }
+                a_witness = Some(current);
+            }
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        assert_eq!(passes, 2);
+
+        // Retire the native Configure while the game is still the same, then
+        // reuse the same egui Context throughout background, switch and reopen.
+        let step = |name,
+                    scope: Option<ManagedHudSession>,
+                    configure,
+                    visit,
+                    saved: Option<CoveredHudVisit>,
+                    level,
+                    expected| {
+            publish_qam_configure_generation(&ctx, configure);
+            let mut witness = None;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let ctx = ui.ctx();
+                witness = scope
+                    .and_then(|scope| CoveredHudVisit::from_context(scope, pane(ctx, visit), ctx));
+                let input = if saved.is_some() { saved } else { witness };
+                assert_eq!(preview_level(witness, input, level), expected, "{name}");
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            witness
+        };
+        let full = Some(FullVertical);
+        assert!(step("cover closed", Some(a), None, 3, a_witness, full, None).is_none());
+        assert!(
+            step(
+                "background / no managed game",
+                None,
+                Some(7),
+                4,
+                a_witness,
+                full,
+                None
+            )
+            .is_none()
+        );
+        assert!(
+            step(
+                "A to B, delayed A result",
+                Some(b),
+                Some(7),
+                4,
+                a_witness,
+                full,
+                None
+            )
+            .is_some()
+        );
+        let b_witness = step(
+            "B selects level 2",
+            Some(b),
+            Some(7),
+            4,
+            None,
+            Some(HorizontalBar),
+            Some(HorizontalBar),
+        );
+
+        // Do not let frame/configure/visit mismatch alone make the game
+        // lifetime assertion pass. In the first new frame, try each old
+        // lifetime with this frame's *current* identical paint witness.
+        publish_qam_configure_generation(&ctx, Some(8));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            let now = pane(ctx, 5);
+            let current = CoveredHudVisit::from_context(relaunched_a, now, ctx);
+            assert!(current.is_some());
+            for (scope, old_level) in [(a, FullVertical), (b, HorizontalBar)] {
+                let old_scope = CoveredHudVisit::from_context(scope, now, ctx);
+                assert!(old_scope.is_some());
+                assert_eq!(
+                    preview_level(current, old_scope, Some(old_level)),
+                    None,
+                    "relaunch rejects the earlier lifetime even with the same retained paint"
+                );
+            }
+            assert_eq!(preview_level(current, b_witness, Some(HorizontalBar)), None);
+            assert_eq!(
+                preview_level(current, current, None),
+                None,
+                "waiting for the new profile"
+            );
+            assert_eq!(
+                preview_level(current, current, Some(Off)),
+                None,
+                "explicitly Off"
+            );
+            assert_eq!(
+                preview_level(current, current, Some(FpsOnly)),
+                Some(FpsOnly),
+                "fresh level 1"
+            );
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 }

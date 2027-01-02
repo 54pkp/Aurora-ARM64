@@ -1496,4 +1496,133 @@ mod tests {
             &mut admitted_a, &mut admitted_b, &mut total_admitted);
         assert_eq!((admitted_a, admitted_b, total_admitted), (1, 1, 2));
     }
+
+    #[test]
+    fn w56w_guard_shot_fifo_release_switch_and_failed_retry() {
+        use super::super::gate::{Gate, Step};
+        use crate::bigpicture::quick_access::chord_bridge::CHORD_DEBOUNCE;
+        use crate::overlay::shot_route::{Identity, PadStamp, TestRoute};
+
+        let (socket, _guard) = UnixStream::pair().unwrap();
+        let (tx, events) = mpsc::channel();
+        let mut bridge = Bridge {
+            socket,
+            events,
+            reset: Reset::default(),
+            lost: Arc::default(),
+            pause_sync: None,
+        };
+        tx.send(Event::Ready).unwrap();
+        assert_eq!(bridge.next_press(false), Ok(None));
+
+        let original = Identity {
+            owner: 11,
+            login: 12,
+            app: 42,
+            revision: 14,
+            login_generation: 15,
+            game_instance: 16,
+            include_ui: false,
+        };
+        let reopened = Identity { game_instance: 17, ..original };
+        let mut route = TestRoute::new();
+        let mut capture = None;
+        let mut hold = ShotGuardHold::default();
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+
+        let feed = |route: &mut TestRoute,
+                    capture: &mut Option<CaptureEpoch>,
+                    hold: &mut ShotGuardHold,
+                    byte,
+                    now| {
+            let publication = (byte == plumber::TAKING).then(|| route.guard_hold(now)).flatten();
+            if let Some(event) = step_guard_screenshot_byte(capture, hold, byte, || publication,
+                |binding| route.stamp_guard_hold(binding, now))
+            {
+                tx.send(event).unwrap();
+            }
+        };
+        let read_shot = |bridge: &mut Bridge| -> (CaptureEpoch, Option<PadStamp>) {
+            let (press, epoch, replay, shot) = bridge.next_scoped_press(false).unwrap().unwrap();
+            assert_eq!(press, Press::Screenshot);
+            assert!(replay.is_none());
+            (epoch.unwrap(), shot)
+        };
+
+        route.publish(Some(original), t);
+        let mut gate = Gate::default();
+        assert_eq!(gate.event("ui_guide", 1.0, t), Step::Acquire);
+        feed(&mut route, &mut capture, &mut hold, plumber::TAKING, t);
+        let Step::Key(key) = gate.event("ui_r1", 1.0, at(10)) else { panic!("first chord missing") };
+        assert_eq!(key, Key::Screenshot);
+        feed(&mut route, &mut capture, &mut hold, key as u8, at(10));
+        assert_eq!(gate.event("ui_r1", 1.0, t + CHORD_DEBOUNCE + Duration::from_millis(20)), Step::Ignore);
+        // Also cover a duplicate already on the transport, independent of Gate.
+        feed(&mut route, &mut capture, &mut hold, key as u8, at(205));
+        assert_eq!(gate.event("ui_r1", 0.0, at(210)), Step::Ignore);
+        assert_eq!(gate.event("ui_guide", 0.0, at(215)), Step::Release);
+        feed(&mut route, &mut capture, &mut hold, plumber::RELEASED, at(215));
+        feed(&mut route, &mut capture, &mut hold, plumber::TAKING, at(220));
+        let (released, previously_stamped) = read_shot(&mut bridge);
+        assert!(previously_stamped.is_some(), "edge had been stamped before release");
+        assert!(!bridge.accepts_capture(&released), "a new take cannot authenticate the queued old edge");
+        let (repeated, duplicate) = read_shot(&mut bridge);
+        assert!(!bridge.accepts_capture(&repeated));
+        assert!(duplicate.is_none());
+        assert!(route.pending(at(220)).is_none());
+
+        // While the capture is live, ROOT itself rejects a stamped edge after
+        // foreground/QAM retired the route and the same AppID started again.
+        feed(&mut route, &mut capture, &mut hold, key as u8, at(225));
+        route.publish(None, at(226));
+        route.publish(Some(reopened), at(227));
+        let (live, old_session_stamp) = read_shot(&mut bridge);
+        assert!(bridge.accepts_capture(&live));
+        assert!(!route.admit(old_session_stamp.unwrap(), at(228)));
+        assert!(route.pending(at(228)).is_none());
+
+        // An ordinary right-shoulder tap and the QAM/OSK/replay edges retain
+        // their distinct Press kinds; none can be mistaken for a screenshot.
+        for (code, expected) in [(Key::R1, Press::Rb), (Key::Guide, Press::Guide),
+            (Key::Quick, Press::QuickAccess), (Key::Keyboard, Press::ToggleOsk)]
+        {
+            tx.send(Event::Press(code as u8, capture.clone())).unwrap();
+            let (press, epoch, replay, shot) = bridge.next_scoped_press(false).unwrap().unwrap();
+            assert_eq!(press, expected);
+            assert!(bridge.accepts_capture(&epoch.unwrap()));
+            assert!(replay.is_none() && shot.is_none());
+        }
+        tx.send(Event::Replay(None, capture.clone())).unwrap();
+        let (press, _, replay, shot) = bridge.next_scoped_press(false).unwrap().unwrap();
+        assert_eq!(press, Press::SaveClip);
+        assert!(replay.is_none() && shot.is_none());
+
+        let mut fresh_edge = |route: &mut TestRoute, bridge: &mut Bridge, capture: &mut Option<CaptureEpoch>,
+                              hold: &mut ShotGuardHold, ms| {
+            feed(route, capture, hold, plumber::RELEASED, at(ms));
+            assert_eq!(gate.event("ui_guide", 1.0, at(ms + 1)), Step::Acquire);
+            feed(route, capture, hold, plumber::TAKING, at(ms + 1));
+            let Step::Key(key) = gate.event("ui_r1", 1.0, at(ms + 2)) else { panic!("fresh chord missing") };
+            assert_eq!(key, Key::Screenshot);
+            feed(route, capture, hold, key as u8, at(ms + 2));
+            let (epoch, stamp) = read_shot(bridge);
+            assert!(bridge.accepts_capture(&epoch));
+            assert_eq!(gate.event("ui_r1", 0.0, at(ms + 3)), Step::Ignore);
+            assert_eq!(gate.event("ui_guide", 0.0, at(ms + 4)), Step::Release);
+            // At this point the producer edge has already reached the consumer.
+            feed(route, capture, hold, plumber::RELEASED, at(ms + 4));
+            stamp.unwrap()
+        };
+        let first = fresh_edge(&mut route, &mut bridge, &mut capture, &mut hold, 250);
+        assert!(route.admit(first, at(253)));
+        let stamped_while_pending = fresh_edge(&mut route, &mut bridge, &mut capture, &mut hold, 450);
+        assert_eq!(route.pending(at(453)), Some(reopened));
+        route.finish_pending(at(454)); // exact request terminal; no capture worker or file
+        assert!(!route.admit(stamped_while_pending, at(455)), "ending the failed request cannot replay a busy press");
+        let retry = fresh_edge(&mut route, &mut bridge, &mut capture, &mut hold, 650);
+        assert!(route.admit(retry, at(653)));
+        assert_eq!(route.pending(at(653)), Some(reopened));
+        assert_eq!(bridge.next_press(false), Ok(None));
+    }
 }
