@@ -4138,6 +4138,18 @@ async fn run_inner(
     result
 }
 
+fn http_stream_command(
+    streams: &mut LoopbackHttpStreams, ev: LoopbackStreamEvent, generation: u64,
+) -> Option<Value> {
+    match streams.take_event(ev, generation)? {
+        LoopbackStreamEvent::Chunk { key, data } =>
+            Some(renderer::http_stream_chunk_command(key.stream_id, data)),
+        LoopbackStreamEvent::Closed { key, error } =>
+            Some(renderer::http_stream_close_command(key.stream_id, error)),
+        LoopbackStreamEvent::OpenFailed { .. } => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn teardown_view<'a>(
     fence: &mut ContextFence,
@@ -4471,6 +4483,11 @@ async fn serve<'a>(
                             // grant ops, and in-flight RPC futures before
                             // forwarding the sanitized context update to the page.
                             view_gen.advance();
+                            // Any application/account context transition retires
+                            // its streams before the update can be observed.
+                            // Internal instance receipts still deliver their
+                            // terminal, but never forward old context chunks.
+                            http_streams.close_all();
                             session_grants.clear();
                             native_collection_replies.clear();
                             if transition.account_changed {
@@ -4495,7 +4512,6 @@ async fn serve<'a>(
                                     if npu_locked { data["readOnly"] = Value::Bool(true); }
                                 }
                                 if npu_locked { client.view_read_only.store(true, Ordering::Relaxed); }
-                                http_streams.close_all();
                                 if let Some(hub) = client.modal_hub.clone() {
                                     hub.cancel_for_view(view_token);
                                 }
@@ -5227,6 +5243,7 @@ async fn serve<'a>(
                             let ready_rx = match http_streams.spawn_open_stream(
                                 plugin_name,
                                 stream_id,
+                                fence.generation(),
                                 req,
                                 http_stream_tx.clone(),
                             ) {
@@ -6443,15 +6460,9 @@ async fn serve<'a>(
                     http_streams.close_all();
                     return Ok(());
                 }
-                let cmd = match ev {
-                    LoopbackStreamEvent::Chunk { stream_id, data } => {
-                        renderer::http_stream_chunk_command(stream_id, data)
-                    }
-                    LoopbackStreamEvent::Closed { stream_id, error } => {
-                        renderer::http_stream_close_command(stream_id, error)
-                    }
-                };
-                send(write, cmd).await?;
+                if let Some(cmd) = http_stream_command(&mut http_streams, ev, fence.generation()) {
+                    send(write, cmd).await?;
+                }
             }
             tick_done = live_sync_tick.next() => {
                 projection.expire_native();
@@ -9035,6 +9046,41 @@ mod tests {
         assert!(hub.request(99, native_modal::NativeModalKind::CollectionSync {
             plugin_name: "Synthetic stale".into(), name: "Fixture".into(), appid_count: 1,
         }).is_none());
+    }
+
+    #[tokio::test]
+    async fn m57s_same_account_context_transition_retires_http_and_preserves_new_wire_stream() {
+        let mut fence = ContextFence::with_owner(&json!({"viewedAppId":100}), Some(9));
+        let previous = fence.generation();
+        assert_eq!(fence.subscribe(77), Some(previous));
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut streams = LoopbackHttpStreams::new();
+        let task = tokio::spawn(std::future::pending::<()>());
+        let old = streams.register_test_stream_for(12, previous, task.abort_handle(), tx.clone()).unwrap();
+        tx.try_send(LoopbackStreamEvent::Chunk { key: old, data: "old".into() }).unwrap();
+        let transition = fence.apply_page_transition(&json!({"action":"update","data":{"viewedAppId":200}})).unwrap();
+        assert!(!transition.account_changed);
+        assert_eq!(transition.dropped_subs, [77]);
+        assert!(!fence.is_live(previous));
+        // The Action::Page branch applies this retirement to every transition,
+        // not only account changes. Exact wire formatting runs below.
+        streams.close_all();
+        assert_eq!(streams.active_count(), 0);
+        assert!(http_stream_command(&mut streams, rx.try_recv().unwrap(), fence.generation()).is_none());
+        assert_eq!(http_stream_command(&mut streams, rx.try_recv().unwrap(), fence.generation()),
+            Some(json!({"action":"bridge","data":{"kind":"http_close","id":12}})));
+        assert!(task.await.unwrap_err().is_cancelled());
+        let new_task = tokio::spawn(std::future::pending::<()>());
+        let new = streams.register_test_stream_for(12, fence.generation(), new_task.abort_handle(), tx.clone()).unwrap();
+        assert!(http_stream_command(&mut streams, LoopbackStreamEvent::Chunk { key: old, data: "late".into() }, fence.generation()).is_none());
+        assert!(http_stream_command(&mut streams, LoopbackStreamEvent::Closed { key: old, error: None }, fence.generation()).is_none());
+        assert_eq!(http_stream_command(&mut streams, LoopbackStreamEvent::Chunk { key: new, data: "new".into() }, fence.generation()),
+            Some(json!({"action":"bridge","data":{"kind":"http_chunk","id":12,"data":"new"}})));
+        streams.close_all();
+        assert_eq!(http_stream_command(&mut streams, rx.try_recv().unwrap(), fence.generation()),
+            Some(json!({"action":"bridge","data":{"kind":"http_close","id":12}})));
+        assert!(new_task.await.unwrap_err().is_cancelled());
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

@@ -3415,6 +3415,111 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn w53_m57m_preedit_back_replays_only_the_committed_matching_draft() {
+        use egui::{Event, ImeEvent, Key, Modifiers};
+
+        native_quick_chat_replay::with_native_fixture(BigPicture::default, |bp| {
+            let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 600.0));
+            crate::bigpicture::steam_skin_switch::publish_active_skin(
+                &ctx, crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
+            );
+            bp.active = true;
+            bp.sync_skin_with_ctx(&ctx);
+            bp.open_settings_at(KEYBOARD, 1.0);
+            let scope = Scope {
+                owner: 17, epoch: 3, visit: bp.page_focus_epoch,
+                viewport: egui::ViewportId::ROOT,
+            };
+            let before = prefs::synthetic_snapshot(scope.owner, 41, "saved");
+            let changed = prefs::synthetic_snapshot(scope.owner, 42, "new revision");
+            let text = "\u{51c6}\u{5907}\u{597d}";
+            let retired = "\u{4f60}";
+            let origin = (13.0, 29.0);
+            let save_attempts = prefs::denied_save_attempts();
+            let commit = || Event::Ime(ImeEvent::Commit(retired.into()));
+            let echo = || Event::Text(retired.into());
+            let enter = |repeat| Event::Key {
+                key: Key::Enter, physical_key: Some(Key::Enter), pressed: true,
+                repeat, modifiers: Modifiers::NONE,
+            };
+            let mut now = 1.0;
+            let mut frame = |events: Vec<Event>, run: &mut dyn FnMut(&egui::Context)| {
+                now += 0.15;
+                let mut first = true;
+                let mut output = ctx.run_ui(egui::RawInput {
+                    focused: true, screen_rect: Some(screen), time: Some(now), events,
+                    ..Default::default()
+                }, |ui| {
+                    if std::mem::take(&mut first) { run(ui.ctx()); }
+                });
+                textures.finish(&mut output);
+            };
+
+            frame(vec![], &mut |ctx| {
+                let pass = Pass::read(ctx);
+                let mut visit = refresh_visit(scope, pass, Some(before.clone()), None);
+                visit.draft = Some(Draft {
+                    slot: 7, return_scroll: origin, before: before.clone(), text: text.into(),
+                    keyboard: Arc::new(Mutex::new(osk::OskState::local_draft())),
+                    opened_frame: pass.frame, preedit_back_frame: None,
+                    native_ime: Default::default(), ime_offered: Some(pass.frame),
+                    pending_save: None, failed: false, swap: None,
+                });
+                write(ctx, visit);
+            });
+
+            let mut first = (false, false, false, false);
+            frame(vec![
+                Event::Ime(ImeEvent::Preedit { text: "ni".into(), active_range_chars: None }),
+                commit(), echo(), enter(false),
+            ], &mut |ctx| {
+                write(ctx, refresh_visit(scope, Pass::read(ctx), Some(before.clone()), read(ctx)));
+                first.0 = consume_back(bp, ctx);
+                first.1 = preedit_back_this_frame(bp, ctx);
+                first.2 = consume_back(bp, ctx); // editor and ROOT observe the same B
+                first.3 = !ctx.input(|input| input.events.iter().any(
+                    |event| matches!(event, Event::Text(_) | Event::Ime(_))
+                ));
+            });
+            assert_eq!(first, (true, true, true, true));
+            let kept = read(&ctx).unwrap();
+            assert!(kept.parked.is_none(), "the first edge must not close or park");
+            let draft = kept.draft.expect("same-frame duplicate must retain the editor");
+            assert_eq!((draft.slot, draft.text.as_str(), draft.return_scroll), (7, text, origin));
+            assert!(!draft.native_ime.composing() && draft.pending_save.is_none());
+
+            let mut second = (false, false);
+            frame(vec![echo(), commit(), enter(true)], &mut |ctx| {
+                write(ctx, refresh_visit(scope, Pass::read(ctx), Some(before.clone()), read(ctx)));
+                second.0 = consume_back(bp, ctx); // independent second edge; old terminal arrives late
+                second.1 = !ctx.input(|input| input.events.iter().any(
+                    |event| matches!(event, Event::Text(_) | Event::Ime(_))
+                ));
+            });
+            assert_eq!(second, (true, true));
+            let closed = read(&ctx).unwrap();
+            assert!(closed.draft.is_none());
+            assert_eq!(bp.focus.current, Some(field_id(7)));
+            assert_eq!(bp.preferred, Some(field_id(7)));
+            assert_eq!(bp.settings.last_focus, Some(field_id(7)));
+            let rows = bp.scroller("rows");
+            assert_eq!((rows.pos, rows.target), origin);
+            let next_pass = Pass { frame: closed.pass.frame + 1, pass: closed.pass.pass + 1 };
+            let mut revised = refresh_visit(scope, next_pass, Some(changed.clone()), Some(closed.clone()));
+            assert!(revised.parked.is_none(), "a superseded snapshot must be retired");
+            assert!(revised.take_parked(7, false, &changed).is_none(), "old readback cannot reopen");
+            let mut next = refresh_visit(scope, next_pass, Some(before.clone()), Some(closed));
+            assert!(next.take_parked(6, false, &before).is_none(), "other numbered field stays clean");
+            assert_eq!(next.take_parked(7, false, &before).unwrap().text, text);
+            assert!(next.take_parked(7, false, &before).is_none(), "no second use");
+            assert_eq!(prefs::denied_save_attempts(), save_attempts);
+        });
+    }
+
     #[test]
     fn w52_fixed_quick_chat_swap_same_snapshot_only() {
         let scope=Scope{owner:7,epoch:3,visit:8,viewport:egui::ViewportId::ROOT};

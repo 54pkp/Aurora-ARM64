@@ -40,6 +40,18 @@ use std::time::Duration;
 use std::time::Instant;
 use ui::{Theme, icons, widgets as w};
 
+// The system QAM close owns the producer batch of a live Decky subpage.
+#[cfg(any(test, target_os = "linux"))]
+pub(super) fn decky_qam_close_edge(
+    owns_subpage: bool,
+    presses: &[(Press, bool)],
+) -> Option<(Press, bool)> {
+    if !owns_subpage {
+        return None;
+    }
+    presses.iter().copied().find(|&(press, _)| press == Press::QuickAccess)
+}
+
 #[path = "steam_ui/qam/voice.rs"]
 mod voice;
 
@@ -6863,7 +6875,7 @@ impl QuickAccess {
         });
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(target_os = "linux")]
     pub(super) fn native_decky_back_scope(&self) -> bool {
         self.section == Section::Decky && !self.help_active && self.closing.is_none()
             && self.decky.in_subpage()
@@ -7212,6 +7224,13 @@ impl QuickAccess {
                 self.queue_help_back();
                 return;
             }
+        }
+        // Retire the old page before either its draft or its normal route
+        // can consume an earlier edge in this batch.
+        #[cfg(target_os = "linux")]
+        if decky_qam_close_edge(self.native_decky_back_scope(), presses).is_some() {
+            self.close(now);
+            return;
         }
         #[cfg(target_os = "linux")]
         if self.receipt_text_shield || self.decky.has_receipt_text() {
@@ -27073,6 +27092,45 @@ mod tests {
         assert_eq!(drawer.section, Section::System);
         drawer.input(&[(Press::Rb, false)], 3.0);
         assert_eq!(drawer.section, Section::Performance);
+    }
+
+    #[test]
+    fn decky_close_edge_preserves_the_first_system_stamp_in_either_source_order() {
+        for keyboard in [false, true] {
+            let batch = [
+                (Press::A, !keyboard),
+                (Press::QuickAccess, keyboard),
+                (Press::QuickAccess, !keyboard),
+                (Press::X, keyboard),
+            ];
+            assert_eq!(decky_qam_close_edge(true, &batch), Some((Press::QuickAccess, keyboard)));
+            assert_eq!(decky_qam_close_edge(false, &batch), None);
+        }
+        assert_eq!(decky_qam_close_edge(true, &[(Press::B, true)]), None);
+        assert_eq!(decky_qam_close_edge(true, &[]), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn decky_subpage_qam_close_wins_over_back_and_repeat_in_the_same_batch() {
+        let mut drawer = QuickAccess::new(0.0, Section::System);
+        drawer.steam_mode = false;
+        drawer.tabs = SECTIONS;
+        drawer.input(&[(Press::Lb, false)], 1.0);
+        assert_eq!(drawer.section, Section::Decky);
+        drawer.decky.navigate(
+            decky::Navigation::Open(8),
+            &mut drawer.sections[Section::Decky.index()],
+        );
+        assert!(drawer.native_decky_back_scope());
+        drawer.input(
+            &[(Press::B, true), (Press::QuickAccess, false), (Press::QuickAccess, true)],
+            2.0,
+        );
+        assert!(drawer.closing.is_some());
+        drawer.input(&[(Press::A, false), (Press::X, true)], 2.0);
+        assert!(drawer.closing.is_some());
+        assert!(!drawer.pending.press);
     }
 
     #[cfg(target_os = "linux")]

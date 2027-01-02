@@ -3337,6 +3337,13 @@ impl Drawer {
                 }
             }
             presses.retain(|&(press, keyboard)| self.native_decky_input.permits(press, keyboard, shield_now));
+            // The native producer delivers singleton calls below. Give an
+            // authenticated system close the whole old Decky batch, once.
+            let decky_close = quick_access::decky_qam_close_edge(decky_back_scope, &presses);
+            if let Some(close) = decky_close {
+                presses.clear();
+                presses.push(close);
+            }
             // The controller drain alone cannot see the stamped seat Escape.
             // Snapshot the ordinary owner's eligibility after both shields, not
             // after another edge has switched the panel or retired the visit.
@@ -3450,6 +3457,11 @@ impl Drawer {
                         if let Some(qa) = &mut bp.quick_access {
                             let before = qa.section;
                             qa.input(&[(press, keyboard)], now);
+                            if decky_close == Some((press, keyboard)) && qa.is_closing() {
+                                // Keep the existing raw/bridge neutral fence at
+                                // the actual page departure, not a later paint.
+                                self.native_decky_input.arm(shield_now);
+                            }
                             if fresh_direction == Some(press) && !keyboard
                                 && before == quick_access::Section::System && qa.section == before
                             {

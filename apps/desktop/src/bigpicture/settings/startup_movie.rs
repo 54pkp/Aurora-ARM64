@@ -3384,4 +3384,64 @@ mod tests {
         assert!(!preview_admitted(switched, reset, &returned, &other));
     }
 
+    #[test]
+    fn m57m_preview_return_projection_cannot_overwrite_new_selection_or_new_scope() {
+        let scope = Scope { owner: 11, epoch: 2, visit: 5, since: 0 };
+        let a = entry(9, 42, "items/42/a.mp4");
+        let b = entry(18, 42, "items/42/b.mp4");
+        let original = Catalog::from_inventory(Some(&[a.clone(), b.clone()]));
+        let source = original.identity(9).unwrap().clone();
+        let saved = Selection { owner: 11, id: 9, shuffle: false, resume: true };
+        let opener = Id::unique(("bp-set-row", APPEARANCE, original.rows[0].key(scope, "preview").as_str()));
+        let project = |catalog: &Catalog, view: Scope, selection: Selection, failed: bool| {
+            let mut rows = Vec::new();
+            append_online_movie_rows(&mut rows, "Synthetic".into(), view, catalog,
+                catalog.stamp(), LoadGate::default(), selection, 1.0,
+                failed.then_some(std::time::Duration::from_secs(3)), false, true, &HashMap::new());
+            let checked = rows.iter().filter_map(|row| match row {
+                Row::Button { key, checked: true, .. } => Some(key.clone()), _ => None,
+            }).collect::<Vec<_>>();
+            let keys = rows.iter().filter_map(|row| match row {
+                Row::Button { key, .. } => Some(Id::unique(("bp-set-row", APPEARANCE, key.as_str()))), _ => None,
+            }).collect::<Vec<_>>();
+            (checked, keys)
+        };
+        assert!(preview_admitted(saved, saved, &original, &source));
+        let (checked, keys) = project(&original, scope, saved, true);
+        assert_eq!(checked, vec![original.rows[0].key(scope, "select")]);
+        assert!(keys.contains(&opener));
+        // No selection change on failed preview; user explicitly picks B.
+        let selected = saved.next(scope.owner, &original, &Change::Choose(original.identity(18).cloned())).unwrap();
+        assert_eq!(selected, Selection { id: 18, ..saved });
+        // An old preview confirmation must not reopen the previous choice.
+        assert!(!preview_admitted(saved, selected, &original, &source));
+        let (checked, keys) = project(&original, scope, selected, true);
+        assert_eq!(checked, vec![original.rows[1].key(scope, "select")]);
+        assert!(keys.contains(&opener), "unchanged source may still restore its own focus without selecting it");
+        // Catalog generation changes by replacement, not just row order.
+        let removed = Catalog::from_inventory(Some(&[b.clone()]));
+        assert!(!preview_admitted(selected, selected, &removed, &source));
+        assert!(!project(&removed, scope, selected, true).1.contains(&opener));
+        let replaced = Catalog::from_inventory(Some(&[
+            entry(9, 42, "items/42/new_a.mp4"), b.clone()]));
+        assert!(!preview_admitted(selected, selected, &replaced, &source));
+        assert!(!project(&replaced, scope, selected, false).1.contains(&opener));
+        // Same raw item ID on the next account/relogin/visit is not the
+        // semantic opener. A foreign saved choice is never displayed checked.
+        for view in [Scope { owner: 12, ..scope }, Scope { epoch: 3, ..scope },
+            Scope { visit: 6, ..scope }, Scope { since: 1, ..scope }] {
+            let (checked, keys) = project(&original, view, selected, false);
+            assert!(!keys.contains(&opener));
+            if view.owner != scope.owner {
+                assert_eq!(checked, vec![fixed_movie_control_key(view, "default")]);
+                let next = selected.next(view.owner, &original,
+                    &Change::Choose(original.identity(9).cloned())).unwrap();
+                assert_eq!(next, Selection { owner: view.owner, id: 9, shuffle: false, resume: false });
+                assert!(!preview_admitted(selected, next, &original, &source));
+            } else {
+                assert_eq!(checked, vec![original.rows[1].key(view, "select")]);
+            }
+        }
+    }
+
 }

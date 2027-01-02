@@ -1276,6 +1276,183 @@ mod tests {
         crate::test_textures::finish_frame(&ctx, &mut output);
     }
 
+    // A quota observation may change without moving either target (for example,
+    // two failures with equivalent wording). The old contact still belongs to
+    // the old observation, while a fresh contact can use the new paint.
+    #[test]
+    fn m57q_long_quota_reflow_tracks_real_launch_and_retry_hit_targets() {
+        use super::super::{
+            guarded_complete_property_row, paint_properties_cloud_caption,
+            paint_properties_quota_retry, properties_cloud_status_band,
+            properties_quota_caption_galley, properties_quota_layout_key,
+        };
+        use client::cloud::{PropertiesQuotaOutcome, PropertiesQuotaReadStatus};
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut focus = Focus::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 1200.0));
+        let visit = Id::unique("m57q-synthetic-properties");
+        let launch_id = visit.with("launch");
+        let retry_id = visit.with("retry");
+        let caption = "La capacité disponible pour les sauvegardes de ce jeu ne peut pas être vérifiée pour le moment. L’espace affiché ne confirme pas que la copie choisie est synchronisée.";
+        let retry_label = "Confirmer la lecture";
+        let launch_preview = "fixture --local";
+        let mut original_launch = None;
+        let mut retry_layout: Option<(Rect, Rect)> = None;
+
+        // 0=no quota, 1=pending, 2=retryable failure, 3=another retryable
+        // failure with identical dimensions. Keep the exact same stable IDs.
+        for (frame, (stage, contact, clipped, expect_launch, expect_retry)) in [
+            (0, 0, false, false, false),
+            (1, 0, false, false, false),
+            (2, 0, false, false, false),
+            (2, 1, false, false, false), // down on the original Launch
+            (3, 2, false, false, false), // same rect, retired observation
+            (3, 0, false, false, false),
+            (3, 3, false, false, false), // a fresh Retry succeeds
+            (3, 4, false, false, true),
+            (3, 0, false, false, false),
+            (3, 1, false, false, false),
+            (3, 2, false, true, false), // fresh Launch on the shifted row
+            (3, 1, false, false, false),
+            (3, 2, true, false, false), // still under the pointer, now clipped
+            (0, 0, false, false, false), // disappearing quota restores origin
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut events = Vec::new();
+            if contact != 0 {
+                let (edit, retry) = retry_layout.unwrap();
+                let pos = if contact <= 2 { edit.center() } else { retry.center() };
+                if contact % 2 == 1 {
+                    events.push(egui::Event::PointerMoved(pos));
+                }
+                events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: contact % 2 == 1,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut expected = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(frame as f64 / 60.0),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    focus.begin(ui, None, false);
+                    let form = Fold { left: 29.25, top: -37.125, width: 286.0, s: 1.5 };
+                    let base = form.rect(Band::Quota);
+                    let status = match stage {
+                        0 => None,
+                        1 => Some(PropertiesQuotaReadStatus::Pending),
+                        _ => Some(PropertiesQuotaReadStatus::Finished(if stage == 2 {
+                            PropertiesQuotaOutcome::TimedOut
+                        } else {
+                            PropertiesQuotaOutcome::ServerUnavailable
+                        })),
+                    };
+                    let copy = if stage == 1 { "Lecture de la capacité en cours…" } else { caption };
+                    let job = |text: &str| egui::text::LayoutJob::simple(
+                        text.into(), w::font(13.0 * form.s), Color32::WHITE, f32::INFINITY,
+                    );
+                    let measure = |text, width, wrap| {
+                        properties_quota_caption_galley(ui.painter(), job(text), width, wrap).size()
+                    };
+                    let mut retry = None;
+                    let quota = status.map(|st| {
+                        let wrapped = measure(copy, base.width(), true);
+                        let height = wrapped.y + 4.0 * form.s;
+                        if st.can_retry() {
+                            let label_width = paint::text_width(
+                                ui.painter(), retry_label,
+                                w::font_bold(SpTypography::FIELD_LABEL * form.s),
+                            );
+                            let row = quota_retry_row(
+                                base, 46.0 * form.s, measure(copy, f32::INFINITY, false).x,
+                                height, label_width, form.s,
+                            );
+                            let button = row.button.expect("Retry remains reachable");
+                            assert!(wrapped.y > base.height(), "translation must really wrap");
+                            assert!(button.top() > row.info.bottom() && row.rect.contains_rect(button));
+                            retry = Some(button);
+                            (row.rect, row.info)
+                        } else {
+                            let rect = quota_passive_row(base, height);
+                            (rect, rect)
+                        }
+                    });
+                    let status_copy = "État de la copie sélectionnée";
+                    let status_rect = properties_cloud_status_band(
+                        base, quota.map(|row| row.0), measure(status_copy, base.width(), true).y + 4.0 * form.s,
+                        form.s,
+                    );
+                    let lower = form.after_quota(status_rect);
+                    let edit = lower.rect(Band::Launch);
+                    assert!(status_rect.bottom() < lower.rect(Band::LaunchTitle).top());
+                    assert!((edit.top() - form.rect(Band::Launch).top()
+                        - (status_rect.bottom() - base.bottom()).max(0.0)).abs() < 0.001);
+                    if frame == 0 {
+                        original_launch = Some(edit);
+                    } else if stage == 0 {
+                        assert_eq!(Some(edit), original_launch);
+                    } else {
+                        assert!(edit.top() > original_launch.unwrap().top());
+                    }
+                    let clip = if clipped {
+                        Rect::from_min_max(screen.min, pos2(screen.right(), edit.bottom() - 5.0))
+                    } else {
+                        screen
+                    };
+                    if let Some((_, info)) = quota {
+                        paint_properties_cloud_caption(ui, info, clip, job(copy), true);
+                    }
+                    paint_properties_cloud_caption(ui, status_rect, clip, job(status_copy), true);
+                    let scope = properties_quota_layout_key(visit, status);
+                    let retried = retry.is_some_and(|button| {
+                        if let Some(previous) = retry_layout {
+                            assert_eq!(previous, (edit, button), "the two retry layouts must be identical");
+                        }
+                        retry_layout = Some((edit, button));
+                        paint_properties_quota_retry(ui, &mut focus, retry_id, button, clip,
+                            scope.with(false), retry_label, form.s)
+                    });
+                    let launched = guarded_complete_property_row(
+                        ui, &mut focus, launch_id, edit, clip, Some(scope.with(("launch", true, true))),
+                        |ui, focus| launch(ui, focus, launch_id, edit, clip, launch_preview, false, form.s),
+                    );
+                    expected = Some((launched, retried, edit, retry, clip, quota.map(|r| r.1)));
+                },
+            );
+            crate::test_textures::finish_frame(&ctx, &mut output);
+            let (launched, retried, edit, retry, clip, info) = expected.unwrap();
+            assert_eq!((launched, retried), (expect_launch, expect_retry), "frame {frame}");
+            let hit = |id| crate::test_textures::last_pass_widget(&ctx, id)
+                .expect("painted input must register a target").interact_rect;
+            assert_eq!(hit(launch_id), edit.intersect(clip));
+            if let Some(button) = retry {
+                assert_eq!(hit(retry_id), button);
+            } else {
+                assert!(crate::test_textures::last_pass_widget(&ctx, retry_id).is_none());
+            }
+            if stage >= 2 {
+                let galley = output.shapes.iter().find_map(|entry| match &entry.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == caption => Some((entry.clip_rect, text)),
+                    _ => None,
+                }).expect("full translated quota description must paint");
+                assert_eq!(Some(galley.0), info);
+                assert!(!galley.1.galley.elided && galley.1.galley.rows.len() > 1);
+                let ink = Rect::from_min_size(galley.1.pos, galley.1.galley.size());
+                assert!(galley.0.expand(0.001).contains_rect(ink));
+            }
+        }
+    }
+
     #[test]
     fn m54y_cloud_fold_remeasures_long_language_and_reveals_picker_ends() {
         use super::super::{PropertyLanguageAccess, properties_cloud_status_band, sized_properties_language_band};
