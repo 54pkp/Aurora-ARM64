@@ -2815,4 +2815,113 @@ mod tests {
         });
     }
 
+
+    #[test]
+    fn m56k_recording_conflict_clears_before_confirmed_ownership_transfer() {
+        use egui::{Context, Key, Modifiers};
+        use crate::bigpicture::system::recording::RecordingMode;
+
+        let ctx = Context::default();
+        let mods = m54i_recording_modifiers();
+        let bare_tap = |key| {
+            vec![
+                m54i_key(key, true, Modifiers::NONE),
+                m54i_key(key, false, Modifiers::NONE),
+            ]
+        };
+        let open = |which, pair| {
+            let mut scope = synthetic_draft().scope;
+            scope.visit = ctx.cumulative_frame_nr() + 1;
+            let mut draft = Draft::new(scope, which, pair, 0);
+            m54i_frame(&ctx, vec![], |ctx| draft.frame = ctx.cumulative_frame_nr());
+            draft
+        };
+        let confirm = |draft: &mut Draft, reviewed: &ConfirmationView| {
+            let mut result = None;
+            m54i_frame(&ctx, bare_tap(Key::Enter), |ctx| {
+                let (keys, edge, waiting, _) = capture_edge(ctx, draft);
+                assert_eq!((keys, edge, waiting), (CaptureKeys::Enter, DraftEdge::Confirm, false));
+                result = reviewed.confirmed(draft, true, false, true);
+            });
+            result
+        };
+        let check_saved = |pair: &menu_chords::MenuChords, expected| {
+            let view = MenuChordView { pair: pair.clone(), pending: false, failed: false };
+            assert_eq!(pair.matches_recording(Key::R, mods), expected);
+            assert_eq!(pair.matches_recording(Key::F12, Modifiers::NONE), None);
+            for (which, mode) in [
+                (Which::Manual, RecordingMode::Manual),
+                (Which::Recent, RecordingMode::Background),
+            ] {
+                let label = if expected == Some(which) {
+                    pair.get(which).expect("only the confirmed owner has a chord").label()
+                } else {
+                    assert!(pair.get(which).is_none());
+                    t!("Not bound").to_owned()
+                };
+                assert_eq!(saved_binding_label(&view, which), label);
+                let (_, row) = recording_property_hotkey_row(&view, mode).unwrap();
+                assert!(row.starts_with(&format!("{}: {}", title(which), label)));
+            }
+            assert_eq!(
+                recording_recent_shortcut_label(&view),
+                (expected == Some(Which::Recent)).then(|| pair.get(Which::Recent).unwrap().label()),
+            );
+        };
+        for (owner, next) in [(Which::Manual, Which::Recent), (Which::Recent, Which::Manual)] {
+            let mut first = open(owner, menu_chords::MenuChords::default());
+            m54i_frame(&ctx, m54i_tap(Key::R), |ctx| {
+                assert_eq!(capture_edge(ctx, &mut first).1, DraftEdge::None);
+                assert_eq!(conflict_target(&first), None);
+            });
+            let old_review = ConfirmationView::from_draft(&first);
+            let saved = confirm(&mut first, &old_review).expect("first explicit confirmation wins");
+            check_saved(&saved, Some(owner));
+
+            let mut duplicate = open(next, saved.clone());
+            m54i_frame(&ctx, m54i_tap(Key::R), |ctx| {
+                assert_eq!(capture_edge(ctx, &mut duplicate).1, DraftEdge::None);
+                let target = conflict_target(&duplicate).expect("current saved owner is reported");
+                assert_eq!(target, ConflictTarget::Menu(owner));
+                assert!(conflict_caption(target).ends_with(&title(owner)));
+            });
+            let duplicate_review = ConfirmationView::from_draft(&duplicate);
+            assert!(confirm(&mut duplicate, &duplicate_review).is_none());
+
+            m54i_frame(&ctx, bare_tap(Key::F12), |ctx| {
+                assert_eq!(capture_edge(ctx, &mut duplicate).1, DraftEdge::None);
+                let target = conflict_target(&duplicate).expect("F12 remains reserved");
+                assert_eq!(target, ConflictTarget::Fixed(FixedAction::Screenshot));
+                assert!(conflict_caption(target).ends_with(&format!("{} (F12)", t!("Screenshot"))));
+            });
+            let reserved_review = ConfirmationView::from_draft(&duplicate);
+            assert!(confirm(&mut duplicate, &reserved_review).is_none());
+            m54i_frame(&ctx, bare_tap(Key::Escape), |ctx| {
+                assert_eq!(capture_edge(ctx, &mut duplicate).1, DraftEdge::Cancel);
+                assert_eq!(duplicate.initial, saved);
+            });
+            drop(duplicate);
+            assert_eq!(menu_chords::fixed_action(Key::F12, Modifiers::NONE), Some(FixedAction::Screenshot));
+            check_saved(&saved, Some(owner));
+
+            let mut clear = open(owner, saved.clone());
+            DraftEdit::Unbind.apply(&mut clear);
+            assert!(confirm(&mut clear, &old_review).is_none(), "old review cannot authorize a clear");
+            check_saved(&saved, Some(owner));
+            let clear_review = ConfirmationView::from_draft(&clear);
+            let cleared = confirm(&mut clear, &clear_review).expect("fresh clear confirmation");
+            check_saved(&cleared, None);
+
+            let mut rebind = open(next, cleared.clone());
+            m54i_frame(&ctx, m54i_tap(Key::R), |ctx| {
+                assert_eq!(capture_edge(ctx, &mut rebind).1, DraftEdge::None);
+                assert_eq!(conflict_target(&rebind), None);
+            });
+            check_saved(&cleared, None);
+            let rebind_review = ConfirmationView::from_draft(&rebind);
+            let rebound = confirm(&mut rebind, &rebind_review).expect("free chord can be assigned again");
+            check_saved(&rebound, Some(next));
+        }
+    }
+
 }

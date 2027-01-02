@@ -2107,4 +2107,164 @@ mod tests {
         assert!(open_on_reentry, "reentry offers a new explicit read, not an old Retry");
         assert_eq!(matrix_on_reentry, None);
     }
+
+    #[test]
+    fn m56k_email_distinct_rows_retry_after_read_failure_and_same_account_reentry() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut textures = FrameTextures::default();
+        let state = client::State::default();
+        let a = OPTIONS[1];
+        let b = OPTIONS[2];
+        let scope = stamp().scope;
+        let rect = egui::Rect::from_min_size(egui::pos2(24.,24.), egui::vec2(180.,32.));
+        let clip = rect.expand(4.);
+        let now = std::time::Instant::now();
+        let until = now + std::time::Duration::from_secs(1);
+        let (first_tx, first_rx) = oneshot::channel();
+        let (late_tx, late_rx) = oneshot::channel();
+        let (next_tx, next_rx) = oneshot::channel();
+        let mut first_tx = Some(first_tx);
+        let mut late_tx = Some(late_tx);
+        let mut next_tx = Some(next_tx);
+        let mut first_rx = Some(first_rx);
+        let mut late_rx = Some(late_rx);
+        let mut next_rx = Some(next_rx);
+        let mut old = None;
+        let mut fresh = None;
+        let make_view = |seen, pending, last_confirmed| Arc::new(Mutex::new(Some(View {
+            seen, watch: None, review: None, discard: None, pending,
+            notice: None, recovery_row: None, failed: None, confirmed: None, last_confirmed,
+        })));
+        for step in 0..9 {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                let ctx = ui.ctx();
+                register_retirement(ctx);
+                let s = Stamp { scope: Scope { visit: scope.visit + u64::from(step >= 6), ..scope },
+                    frame: ctx.cumulative_frame_nr(), pass: ctx.cumulative_pass_nr() };
+                if step == 5 {
+                    // Covered page, no painted email rows. Retirement owns the receiver.
+                    ui.label("Another settings page");
+                    return;
+                }
+                if step == 0 {
+                    let mut history = [None; OPTIONS.len()];
+                    history[1] = Some(true);
+                    history[2] = Some(false);
+                    let h = make_view(s, None, Some(LastConfirmed { scope: s.scope, until, values: history }));
+                    let key = handle_key(ctx);
+                    ctx.data_mut(|d| d.insert_temp(key, h.clone()));
+                    old = Some(h);
+                }
+                if step == 6 {
+                    assert!(current_handle(ctx).is_none());
+                    assert!(old.as_ref().unwrap().lock().unwrap().is_none());
+                    let h = make_view(s, None, None);
+                    let key = handle_key(ctx);
+                    ctx.data_mut(|d| d.insert_temp(key, h.clone()));
+                    fresh = Some(h);
+                }
+                let h = if step < 5 { old.as_ref().unwrap() } else { fresh.as_ref().unwrap() };
+                let mut view_slot = h.lock().unwrap();
+                let view = view_slot.as_mut().unwrap();
+                let expected = match step {
+                    0 => {
+                        assert!(view.retryable(&state));
+                        assert!(matches!(view.read(&state), State::Unavailable(Error::ReadUnavailable)));
+                        assert!(view.notice_text(a.option, &view.read(&state), &state).is_none());
+                        let mut reads = 0;
+                        view.recovery_row = Some(a);
+                        assert_eq!(view.restart_read(|| { reads += 1; None }).map(|x| x.option), Some(a.option));
+                        assert_eq!(reads, 1);
+                        ReadFace::Unavailable
+                    }
+                    1 => {
+                        view.pending = Some(Pending { row: a, target: true, receiver: first_rx.take().unwrap() });
+                        view.poll(&state);
+                        assert!(!view.retryable(&state));
+                        ReadFace::Waiting
+                    }
+                    2 => {
+                        view.poll(&state);
+                        assert_eq!(view.recovery_row.map(|r| r.option), Some(a.option));
+                        assert_eq!(view.notice_text(a.option, &view.read(&state), &state),
+                            Some(error_text(Error::WriteUnconfirmed)));
+                        assert_eq!(view.notice_text(b.option, &view.read(&state), &state), None);
+                        assert!(view.retryable(&state));
+                        match view.failure_readout(s, now, Error::WriteUnconfirmed) {
+                            Row::Info { label, value } => {
+                                assert_eq!(label, (a.label)());
+                                assert_eq!(value, format!("{}\n{}: {}", error_text(Error::WriteUnconfirmed),
+                                    t!("Last confirmed"), t!("On")));
+                            }
+                            _ => panic!("failure remains informational"),
+                        }
+                        ReadFace::Unavailable
+                    }
+                    3 => {
+                        assert_eq!(view.restart_read(|| None).map(|r| r.option), Some(a.option));
+                        assert!(view.notice.is_none() && view.failed.is_none() && view.confirmed.is_none());
+                        ReadFace::Unavailable
+                    }
+                    4 => {
+                        // The fixture installs a distinct synthetic pending receipt, not a write.
+                        view.pending = Some(Pending { row: b, target: false, receiver: late_rx.take().unwrap() });
+                        assert!(!view.retryable(&state));
+                        assert_eq!(view.notice_text(a.option, &view.read(&state), &state), None);
+                        ReadFace::Waiting
+                    }
+                    6 => {
+                        assert!(view.notice.is_none() && view.failed.is_none() && view.last_confirmed.is_none());
+                        assert!(view.retryable(&state));
+                        ReadFace::Unavailable
+                    }
+                    7 => {
+                        view.pending = Some(Pending { row: b, target: true, receiver: next_rx.take().unwrap() });
+                        view.poll(&state);
+                        assert!(!view.retryable(&state));
+                        ReadFace::Waiting
+                    }
+                    8 => {
+                        view.poll(&state);
+                        assert!(view.retryable(&state));
+                        assert_eq!(view.notice_text(a.option, &view.read(&state), &state), None);
+                        assert_eq!(view.notice_text(b.option, &view.read(&state), &state),
+                            Some(error_text(Error::Busy)));
+                        match view.failure_readout(s, now, Error::Busy) {
+                            Row::Info { label, value } => {
+                                assert_eq!(label, (b.label)());
+                                assert_eq!(value, error_text(Error::Busy));
+                            }
+                            _ => panic!("fresh failure remains informational"),
+                        }
+                        ReadFace::Unavailable
+                    }
+                    _ => unreachable!(),
+                };
+                assert_eq!(ReadFace::from(&view.read(&state)), expected);
+                drop(view_slot);
+                let unknown = Face::Toggle { value: None, enabled: false };
+                let mut rows = vec![(OPTIONS[0].key, unknown), (a.key, unknown), (b.key, unknown)];
+                if expected == ReadFace::Unavailable { rows.push((RETRY, Face::Retry)); }
+                let key = plan_key(ctx);
+                ctx.data_mut(|d| d.insert_temp(key, Plan { stamp: s, rows,
+                    read: Some(expected), passive_failure: None }));
+                assert_eq!(matrix_value(ctx, a.key), None);
+                assert_eq!(matrix_value(ctx, b.key), None);
+                assert_eq!(face(ctx, RETRY), (expected == ReadFace::Unavailable).then_some(Face::Retry));
+                ui.painter().rect_filled(rect, 1., egui::Color32::DARK_GRAY);
+                assert!(current_handle(ctx).is_some());
+                record_painted(s, ctx, HitProof { key: b.key, face: unknown, rect }, clip, true);
+            });
+            textures.finish(&mut output);
+            if step == 1 { assert!(first_tx.take().unwrap().send(Err(Error::WriteUnconfirmed)).is_ok()); }
+            if step == 4 { assert!(!late_tx.as_ref().unwrap().is_closed()); }
+            // Use real synthetic oneshot outcomes outside the UI pass.
+            if step == 5 {
+                assert!(old.as_ref().unwrap().lock().unwrap().is_none());
+                assert!(late_tx.take().unwrap().send(Err(Error::ReadbackMismatch)).is_err());
+            }
+            if step == 7 { assert!(next_tx.take().unwrap().send(Err(Error::Busy)).is_ok()); }
+        }
+    }
 }

@@ -4057,6 +4057,89 @@ mod tests {
     }
 
     #[test]
+    fn m56k_notice_alias_survivor_keeps_focus_when_old_id_becomes_globally_ambiguous() {
+        let event = Id::unique("synthetic invite event");
+        let other = Id::unique("different synthetic invite");
+        let make = |id, time, read| model::Notification { id, time, read, ..Default::default() };
+        let mut inbox = model::Notifications::default();
+        let roster = |inbox: &model::Notifications, refresh, epoch| {
+            let window = NoticeWindow::new(Some(inbox));
+            let mut model = fixture();
+            model.owner_epoch = Some((123, epoch));
+            model.refresh = refresh;
+            model.unread = inbox.unread;
+            model.can_mark_all = window.complete_unread();
+            model.pending_gifts = 0;
+            model.pending_friends = 0;
+            model.confirmations = 0;
+            model.items = window.rows().map(|(index, n)| NotificationRowItem {
+                id: n.id, index, time: n.time, read: n.read, is_chat: n.id != 88 && n.id < 100,
+                invite_identity: match n.id { 42|77 => Some(event), 99 => Some(other), _ => None },
+                preview_text: "identical synthetic label".into(), age_label: String::new(),
+            }).collect();
+            model.invite_alias_slots = model.items.iter().filter(|n| n.invite_identity.is_some())
+                .map(|n| n.index).collect();
+            let mut representatives = HashSet::new();
+            let presented: Vec<_> = model.items.iter().filter_map(|item| {
+                let row = PresentedNotice::new(&model, item, None, window.selectable.contains(&item.index));
+                (!row.alias_identity.is_some_and(|id| !representatives.insert(id))).then_some(row)
+            }).collect();
+            NoticeRoster::from_window(&model, &presented)
+        };
+        let visible = |roster, retired_frame| VisibleNoticeRoster {
+            roster, preferences_open: false, retired_frame,
+        };
+        let empty = visible(roster(&inbox, 1, 1), None);
+        inbox.items.extend([make(42, 2000, false), make(77, 2000, false), make(88, 1999, true)]);
+        // More than one window of service rows; duplicate added later is offscreen.
+        inbox.items.extend((0..MAX_NOTIFICATIONS).map(|i| make(1000 + i as u64, 1500 - i as u64, true)));
+        inbox.unread = 2;
+        let first = roster(&inbox, 2, 1);
+        assert_eq!(notice_roster_transition(Some(&empty), &first, false, 10), (true, true));
+        assert_eq!(first.unique_row(42).unwrap().alias_identity, Some(event));
+        assert!(first.unique_row(77).is_none(), "only the first proved alias is presented");
+        let focused = notice_id(42, 0);
+        assert!(matching_visible_notice(true, &inbox.items, 42, 0).is_some());
+        let previous = visible(first, None);
+
+        // Insert an unrelated event, mark the previously selected one read,
+        // then receive its duplicate below the paint cap. A visible-but-
+        // ambiguous old ID must not consume the legal alias representative.
+        inbox.items[0].read = true;
+        inbox.items.insert(0, make(99, 2001, false));
+        inbox.items.push(make(42, 1, true));
+        let window = NoticeWindow::new(Some(&inbox));
+        assert!(window.source_ids.contains(&42));
+        assert!(window.rows().all(|(index, _)| index != inbox.items.len()-1));
+        assert!(window.matching_picture(true, 42, 1).is_none());
+        assert!(matching_visible_notice(true, &inbox.items, 42, 0).is_none());
+        assert!(matching_visible_notice(true, &inbox.items, 42, 1).is_none());
+        assert!(matching_visible_notice(true, &inbox.items, 77, 2).is_some());
+        assert!(!window.complete_unread());
+        let changed = roster(&inbox, 3, 1);
+        assert_eq!(changed.unique_row(77).unwrap().alias_identity, Some(event));
+        assert_eq!(changed.unique_row(99).unwrap().alias_identity, Some(other));
+        assert!(changed.unique_row(42).is_none());
+        assert_eq!(notice_roster_transition(Some(&previous), &changed, false, 11), (true, true));
+        let moved = changed.resolve_focus_with_source(&previous.roster, focused,
+            |id| window.source_ids.contains(&id));
+        assert_eq!(moved, Some(notice_id(77, 2)), "only the surviving routed alias inherits logical focus");
+        let replay = visible(changed.clone(), Some(11));
+        assert_eq!(notice_roster_transition(Some(&replay), &changed, false, 11), (true, false));
+        assert_eq!(notice_roster_transition(Some(&replay), &changed, false, 12), (false, false));
+
+        // Read-only refresh still retires contact but does not reposition
+        // this exact surviving row or donate focus to unrelated new arrivals.
+        inbox.items[2].read = true;
+        inbox.unread -= 1;
+        let next = roster(&inbox, 4, 1);
+        assert_eq!(notice_roster_transition(Some(&replay), &next, false, 12), (true, false));
+        assert_eq!(next.resolve_focus(&changed, moved.unwrap()), moved);
+        let other_owner = roster(&inbox, 4, 2);
+        assert_eq!(other_owner.resolve_focus(&next, moved.unwrap()), Some(qa_id("notification-preferences")));
+    }
+
+    #[test]
     fn w53_m43c_notice_insertion_read_and_tail_removal_keep_exact_focus() {
         use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
 

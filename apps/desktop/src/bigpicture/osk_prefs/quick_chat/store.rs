@@ -1029,4 +1029,72 @@ mod tests {
             "new synthetic phrase");
     }
 
+
+    #[test]
+    fn m56k_cancel_boundary_then_neighbor_save_reopens_only_new_numbered_slot() {
+        use std::io::{Read, Seek, Write};
+        let owner=17;
+        let en=i18n::Lang::English;
+        let zh=i18n::Lang::SimplifiedChinese;
+        let prefix="合成 👩\u{200d}💻 e\u{301} ";
+        let boundary=format!("{prefix}{}","界".repeat(MAX_SLOT_SCALARS-prefix.chars().count()));
+        assert_eq!(boundary.chars().count(), MAX_SLOT_SCALARS);
+        let wire=json!({"owner":owner,"version":1,"revision":7,
+             "slots":["first","second","","","","","","kept last"],"future":{"keep":1}});
+        let prior=serde_json::to_vec(&wire).unwrap();
+        let mut file=tempfile::tempfile().unwrap();
+        file.write_all(&prior).unwrap();
+        let read=|f:&mut std::fs::File|{
+            let mut bytes=Vec::new(); f.rewind().unwrap(); f.read_to_end(&mut bytes).unwrap(); bytes
+        };
+        let mut cache=Cache::default();
+        cache.select(owner);
+        cache.phase=Phase::Ready(Record::decode(owner,&read(&mut file)).unwrap());
+        let before=cache.ready(en).unwrap();
+        let mut cancelled=before.clone();
+        cancelled.slots[0]=boundary.clone();
+        assert!(valid(&cancelled.slots[0]));
+        drop(cancelled);
+        assert_eq!(read(&mut file), prior);
+        assert_eq!(cache.ready(en).unwrap(),before);
+        assert!(cache.pending.is_none());
+
+        // Reopen the adjacent numbered field via a new read witness.
+        let visit=VisitRead::default();
+        assert!(cache.begin_visit_read(&visit));
+        assert!(cache.ready(en).is_none());
+        let now=Instant::now();
+        assert!(cache.queue(now));
+        let Some(WorkerRequest::Load{owner:read_owner,epoch,generation})=cache.pending.take()
+            else {panic!("fresh load expected")};
+        cache.finish_load(read_owner,epoch,generation,Record::decode(owner,&read(&mut file)),now);
+        let fresh=cache.ready(zh).unwrap();
+        let mut too_long=fresh.clone();
+        too_long.slots[1]=format!("{boundary}!");
+        assert!(matches!(cache.prepare_save(owner,&fresh,&too_long,zh),
+            Err(e) if e.kind()==io::ErrorKind::InvalidInput));
+        assert_eq!(read(&mut file),prior);
+        assert_eq!(cache.ready(zh).unwrap(),fresh);
+
+        let mut chosen=fresh.clone();
+        chosen.slots[1]=boundary.clone();
+        let (_, candidate, _)=cache.prepare_save(owner,&fresh,&chosen,zh).unwrap();
+        let candidate=candidate.unwrap();
+        assert_eq!(candidate.raw[0],"first");
+        assert_eq!(candidate.raw[1],boundary);
+        assert_eq!(candidate.wire["future"],wire["future"]);
+        let bytes=candidate.bytes().unwrap();
+        file.rewind().unwrap();file.set_len(0).unwrap();file.write_all(&bytes).unwrap();file.sync_all().unwrap();
+        let Publication::Verified(record)=finish_published(&candidate,||Ok(()),
+            ||Record::decode(owner,&read(&mut file))) else {panic!("exact readback expected")};
+        cache.phase=Phase::Ready(record.clone());
+        let opened=cache.ready(en).unwrap();
+        assert_eq!(opened.slots[0],"first");
+        assert_eq!(opened.slots[1],boundary);
+        assert_eq!(opened.slots[7],"kept last");
+        assert_eq!(opened.slots[2],default_for(2,en));
+        assert!(matches!(cache.prepare_save(owner,&fresh,&chosen,zh),
+            Err(e) if e.kind()==io::ErrorKind::WouldBlock));
+        assert_eq!(read(&mut file),bytes);
+    }
 }

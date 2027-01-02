@@ -6042,6 +6042,99 @@ mod property_keyboard_tests {
         assert!(check(&mut seed(), Some(&named_record), true)); // explicit new Properties open
     }
 
+
+    #[test]
+    fn m56k_same_title_property_error_retry_switch_and_cancel_preserve_literals() {
+        // These are literal metadata values, not program paths to open or
+        // arguments to execute. The source receipt carries a synthetic record
+        // identity/revision and the actual property value type.
+        let a = ShortcutPropertyValues {
+            name: "同名游戏".into(), exe: "'/synthetic/程序 A'".into(),
+            start_dir: "  \"/synthetic/work space A\"  ".into(),
+            args: " --label \"旧 值\" ".into(), cover: Some(Some("fixture-cover-a".into())),
+            ..Default::default()
+        };
+        let b = ShortcutPropertyValues {
+            exe: "'/synthetic/程序 B'".into(),
+            start_dir: "  \"/synthetic/work space B\"  ".into(),
+            args: " --label \"另 一项\" ".into(), cover: Some(Some("fixture-cover-b".into())),
+            ..a.clone()
+        };
+        let va = owner().visit;
+        let vb = ShortcutVisit { key: va.key.with("different-entry"), nonce: va.nonce + 1, ..va.clone() };
+        let a_record = (17, 2, a.clone());
+        let b_record = (23, 2, b.clone());
+        let mut origin = Some(ShortcutPropertyOrigin {
+            visit: va.clone(), page_epoch: 11, expected: Arc::new(a_record.clone()),
+        });
+        let expected = ShortcutPropertyOrigin::observe(&mut origin, &va, 11, Some(&a_record), true).unwrap();
+        let mut edit = expected.2.clone();
+        *shortcut_property_field(&mut edit, 3) = " --label \"中文 空格".into();
+        let bad = edit.clone();
+        assert_eq!(edit.validate_text_fields(), Err(ShortcutPropertyField::LaunchOptions));
+        assert_eq!(edit, bad, "validation cannot rewrite the user's draft");
+        assert_eq!(edit.cover, a.cover);
+        assert_eq!(edit.start_dir, a.start_dir);
+        let rect = Rect::from_min_size(pos2(16.0, 40.0), vec2(130.0, 40.0));
+        let save_stamp = |v: &ShortcutVisit, epoch, expected, values: ShortcutPropertyValues, cover| ShortcutActionStamp {
+            visit: v.clone(), page_epoch: epoch, stage: "properties", action: "save",
+            control: v.property_control(5), online: true,
+            target: (expected, values.clone(), None::<()>, false),
+            name: values.name.clone(), cover, rect, clip: rect.expand(2.0),
+        };
+        let bad_stamp = save_stamp(&va, 11, expected.clone(), bad.clone(), Some("fixture-cover-a".into()));
+        let prior = ShortcutActionHistory { stamp: bad_stamp.clone(), frame: 101, focused: true, down: None };
+        assert!(prior.permits(&bad_stamp, 102, true, true, false, false));
+        assert!(prior.permits(&bad_stamp, 102, true, false, true, true));
+        shortcut_property_field(&mut edit, 3).push('"');
+        assert_eq!(edit.args, " --label \"中文 空格\"");
+        assert_eq!(edit.validate_text_fields(), Ok(()));
+        let corrected = save_stamp(&va, 11, expected.clone(), edit.clone(), Some("fixture-cover-a".into()));
+        for (fresh, release, click) in [(true, false, false), (false, true, true)] {
+            assert!(!prior.permits(&corrected, 102, true, fresh, release, click),
+                "an old confirmation cannot spend a corrected draft on the same frame");
+        }
+        let settled = ShortcutActionHistory { stamp: corrected.clone(), frame: 102, focused: true, down: None };
+        assert!(settled.permits(&corrected, 103, true, true, false, false));
+        // A changed displayed cover alone is also a different save witness.
+        let changed_cover = ShortcutActionStamp { cover: Some("fixture-cover-b".into()), ..corrected.clone() };
+        assert!(!settled.permits(&changed_cover, 103, true, false, true, true));
+        let key_args = PropertyKeyboard { visit: va.clone(), epoch: 11, slot: 3, opened: 99 };
+        assert!(key_args.matches(&va.route("properties"), 11, Some(va.owner), va.login, va.launch_epoch));
+        assert!(!key_args.matches(&vb.route("properties"), 12, Some(vb.owner), vb.login, vb.launch_epoch));
+
+        // An outgoing paint can't retire its origin; the front wrong row does,
+        // and returning to the original source doesn't rearm it.
+        assert!(ShortcutPropertyOrigin::observe(&mut origin, &vb, 12, Some(&b_record), false).is_none());
+        assert!(ShortcutPropertyOrigin::observe(&mut origin, &va, 11, Some(&a_record), true).is_some());
+        assert!(ShortcutPropertyOrigin::observe(&mut origin, &vb, 12, Some(&b_record), true).is_none());
+        assert!(ShortcutPropertyOrigin::observe(&mut origin, &va, 11, Some(&a_record), true).is_none());
+        // Explicit open on B yields its own unchanged args and cover, never A's edit.
+        let mut next = Some(ShortcutPropertyOrigin {
+            visit: vb.clone(), page_epoch: 12, expected: Arc::new(b_record.clone()),
+        });
+        let b_expected = ShortcutPropertyOrigin::observe(&mut next, &vb, 12, Some(&b_record), true).unwrap();
+        assert_eq!(b_expected.2, b);
+        assert_ne!(b_expected.2.args, edit.args);
+        assert_ne!(b_expected.2.cover, edit.cover);
+        let b_stamp = save_stamp(&vb, 12, b_expected.clone(), b_expected.2.clone(), Some("fixture-cover-b".into()));
+        assert!(!settled.permits(&b_stamp, 103, true, false, true, true));
+        // Cancel/reopen: even identical saved literals and cover won't reuse the
+        // earlier visit's input/history. Origin is explicitly rearmed.
+        next = None;
+        assert!(ShortcutPropertyOrigin::observe(&mut next, &vb, 12, Some(&b_record), true).is_none());
+        let reopened = ShortcutVisit { nonce: va.nonce + 2, ..va.clone() };
+        let mut reopened_origin = Some(ShortcutPropertyOrigin {
+            visit: reopened.clone(), page_epoch: 13, expected: Arc::new(a_record.clone()),
+        });
+        let a_fresh = ShortcutPropertyOrigin::observe(&mut reopened_origin, &reopened, 13, Some(&a_record), true).unwrap();
+        assert_eq!(a_fresh.2, a);
+        assert_ne!(a_fresh.2.args, edit.args);
+        let reopened_stamp = save_stamp(&reopened, 13, a_fresh.clone(), a_fresh.2.clone(), Some("fixture-cover-a".into()));
+        assert!(!settled.permits(&reopened_stamp, 103, true, true, false, false));
+        assert!(!settled.permits(&reopened_stamp, 103, true, false, true, true));
+    }
+
     #[test]
     fn w52_shortcut_property_origin_refuses_other_owner_login_key_epoch_and_old_press() {
         let field = owner();

@@ -379,10 +379,12 @@ pub(super) fn draw(
         // the preview is disabled or clipped and cannot restore focus yet.
         reveal.retain_member(rows);
     }
-    // Observe lost browse membership even on a covered pass. A later
-    // refill is not fresh focus evidence for that card.
+    // Observe loss from the active filter as well as from the provider,
+    // even on a covered pass. A later refill is not new focus evidence.
     if let Some(card) = state.browse_card.as_mut() {
-        card.membership_lost |= rows.is_none_or(|rows| !rows.iter().any(|row| row.id == card.app));
+        card.membership_lost |= rows.is_none_or(|rows| {
+            !rows.iter().any(|row| row.id == card.app && state.filter.accepts(row.history))
+        });
     }
     if !clip.is_positive() || !s.is_finite() || s <= 0.0 { return (top, Outcome::Stay); }
     if retired {
@@ -980,6 +982,39 @@ mod tests {
         let (outcome, _) = frame(&ctx, &mut focus, &mut v, a, 7, Some(&rows), true, vec![], true, false);
         assert_eq!(outcome, Outcome::Back, "fresh Back remains usable");
         assert!(!v.detail_open());
+    }
+
+    #[test]
+    fn m56k_hidden_browse_cannot_restore_card_after_covered_filter_loss() {
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut v = View::default();
+        let a = scope(41, 2, 3, 10, PreviewParent::LibraryRoot);
+        let before = [fixture(7, "Same fixture", History::Played(1_735_689_600)),
+            fixture(8, "Same fixture", History::Never)];
+        let filtered = [fixture(7, "Same fixture", History::Never), fixture(8, "Same fixture", History::Never)];
+        v.bind(a);
+        v.filter = Filter::Played;
+        focus.current = Some(a.id(Node::Card(7)));
+        frame(&ctx, &mut focus, &mut v, a, 1, Some(&before), false, vec![], true, false);
+        frame(&ctx, &mut focus, &mut v, a, 2, Some(&before), false, vec![], false, false);
+        frame(&ctx, &mut focus, &mut v, a, 3, Some(&before), false, vec![], true, false);
+        assert_eq!(focus.current, Some(a.id(Node::Card(7))), "ordinary covered return preserves the current card");
+
+        let (_, labels) = frame(&ctx, &mut focus, &mut v, a, 4, Some(&filtered), false, vec![], false, false);
+        assert!(labels.iter().any(|s| s.contains(t!("No matching hidden games"))));
+        assert!(!labels.iter().any(|s| s.contains(t!("No hidden games")) || s == "Same fixture"));
+        let (outcome, labels) = frame(&ctx, &mut focus, &mut v, a, 5, Some(&before), true, vec![], true, true);
+        assert_eq!(outcome, Outcome::Stay);
+        assert!(labels.iter().any(|s| s == "Same fixture"), "eligible title can be painted again");
+        assert_eq!(focus.current, Some(a.id(Node::Back)), "the covered empty projection retired the old focus");
+        assert_eq!(v.filter, Filter::Played);
+        assert!(!v.detail_open());
+
+        focus.current = Some(a.id(Node::Card(7)));
+        frame(&ctx, &mut focus, &mut v, a, 6, Some(&before), false, vec![], true, false);
+        frame(&ctx, &mut focus, &mut v, a, 7, Some(&before), true, vec![], true, false);
+        assert_eq!(v.detail.as_ref().map(|d| d.app), Some(7), "a fresh selection can open the right ID");
     }
 
     #[test]
