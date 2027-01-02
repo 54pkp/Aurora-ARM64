@@ -128,6 +128,14 @@ impl PlaybackPlan {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NaturalEofAction {
+    Stop,
+    DeferSkip,
+    Advance { start_paused: bool },
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PlaybackIntent {
     Single,
@@ -376,6 +384,10 @@ struct Active {
     // before a successor has anything to report.
     #[cfg(any(target_os = "linux", test))]
     closed_generation: Option<u64>,
+    // Sticky only for the exact retired generation: a duplicate EOF decision
+    // cannot turn a carried Pause (or a stale-Pause stop) into audible start.
+    #[cfg(any(target_os = "linux", test))]
+    eof_pause: Option<(u64, NaturalEofAction)>,
     pending: Option<PendingTransport>,
     rejected_toggle: Option<PendingTransport>,
     // A rejected IPC request or an unchanged short-track position must
@@ -399,6 +411,8 @@ impl Active {
             clock:None,latest_generation:None,latest_seen:None,
             #[cfg(any(target_os = "linux", test))]
             closed_generation: None,
+            #[cfg(any(target_os = "linux", test))]
+            eof_pause: None,
             pending: None,
             rejected_toggle: None,
             seek_basis: None,
@@ -442,6 +456,12 @@ impl Active {
             return false;
         }
         self.retire_pending();
+        // A terminal seek RPC has authenticated EOF, not a new position.
+        // Retire its witnessed generation under this same lock; otherwise
+        // between cmd() and update() UI may admit another old-track press.
+        if ticket.started_at.is_some() && ticket.action.seek_ms().is_some() {
+            self.close_readback(ticket.generation);
+        }
         true
     }
 
@@ -615,6 +635,22 @@ impl Active {
                     })
             });
         if !defer {
+            // A queued seek is scoped to the ended generation, and never
+            // becomes a seek on its successor. Natural EOF won before the
+            // worker consumed this command: retire it, rather than letting
+            // an unexecutable ticket prevent the existing album intent.
+            // A queued manual skip (above) retains its original ticket.
+            // Natural EOF Pause is arbitrated before this method; no queued
+            // control is ever retargeted as a write to the next generation.
+            if &self.grant == grant
+                && self.latest_generation == Some(generation)
+                && self.closed_generation != Some(generation)
+                && stamp.fresh_since(self.grant_seen_at)
+                && self.pending.is_some_and(|p| p.generation == generation
+                    && p.started_at.is_none() && p.action.seek_ms().is_some())
+            {
+                self.retire_pending();
+            }
             // Close admission for the ended track under the same lock, before
             // advance rechecks the grant. No new command can enter the gap.
             if !self.close_readback(generation) {
@@ -623,6 +659,76 @@ impl Active {
             }
         }
         defer
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn arbitrate_natural_eof(
+        &mut self, token: u64, grant: &Grant, generation: u64, now: ClockStamp,
+    ) -> (NaturalEofAction, Option<SettingChange>) {
+        if self.token != token || &self.grant != grant
+            || self.latest_generation != Some(generation)
+            || !now.fresh_since(self.grant_seen_at)
+        {
+            return (NaturalEofAction::Stop, None);
+        }
+        if self.closed_generation == Some(generation) {
+            // A previously authenticated terminal seek already closed this
+            // exact generation. Do not re-open it or consume any new press.
+            let action = self.eof_pause.filter(|(ended, _)| *ended == generation)
+                .map(|(_, action)| action).unwrap_or(NaturalEofAction::Advance { start_paused: false });
+            return (action, None);
+        }
+        if let Some((ticket, rejected_at)) = self.rejected_skip
+            && ticket.generation == generation
+            && now.fresh_since(rejected_at)
+            && now.fresh_since(self.grant_seen_at)
+        {
+            // retire_ticket checks the exact pending press.
+            self.retire_ticket(token, grant, ticket);
+        }
+        self.retire_started_for_eof(token, grant, generation);
+        let plan_change = self.take_unstarted_plan_change_for_eof(token, grant, generation, now);
+        let mut start_paused = false;
+        if let Some(ticket) = self.pending.filter(|p| p.action == Transport::Pause) {
+            // An authenticated EOF makes a write to this peer obsolete, even
+            // when Pause already reached the worker but has no confirming
+            // readback. Preserve fresh, exact intent as the successor's
+            // startup mode, never as a successful old-peer write.
+            let current = ticket.generation == generation
+                && now.fresh_since(ticket.queued_at)
+                && ticket.started_at.is_none_or(|started| now.fresh_since(started))
+                && self.view.as_ref().is_some_and(|(view, seen)| {
+                    now.fresh_since(*seen) && admitted(view, generation, ticket.action)
+                });
+            if !current {
+                // A still-pending but stale/ambiguous Pause is not authority
+                // to carry a control across generations OR to start audibly.
+                self.eof_pause = Some((generation, NaturalEofAction::Stop));
+                self.close_readback(generation);
+                return (NaturalEofAction::Stop, None);
+            }
+            self.retire_pending();
+            start_paused = true;
+            self.eof_pause = Some((generation, NaturalEofAction::Advance { start_paused: true }));
+        }
+        let defer = self.defer_album_end_for_skip(token, grant, generation, now);
+        if defer {
+            (NaturalEofAction::DeferSkip, plan_change)
+        } else {
+            (NaturalEofAction::Advance { start_paused }, plan_change)
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn claim_natural_eof(
+        &mut self, token: u64, grant: &Grant, generation: u64, start_paused: bool, now: ClockStamp,
+    ) -> bool {
+        let action = self.eof_pause.filter(|(ended, _)| *ended == generation)
+            .map(|(_, action)| action).unwrap_or(NaturalEofAction::Advance { start_paused: false });
+        self.latest_generation == Some(generation)
+            && self.closed_generation == Some(generation)
+            && action == (NaturalEofAction::Advance { start_paused })
+            && self.claim_album_end(token, grant, now)
     }
 
     fn settle_pending(&mut self, stamp: ClockStamp) -> bool {
@@ -3092,4 +3198,296 @@ mod tests {
             assert!(active.detail_view(4, &root, contains_album, now).is_none());
         }
     }
+
+    // The old M52V tests keep their exact outcomes, now backed by the
+    // shared production arbitration. None of them admits a Pause carry.
+    fn m52v_arbitrate_natural_eof(
+        active: &mut Active, token: u64, grant: &Grant, generation: u64, now: ClockStamp,
+    ) -> (bool, Option<SettingChange>) {
+        let (action, change) = active.arbitrate_natural_eof(token, grant, generation, now);
+        assert_ne!(action, NaturalEofAction::Advance { start_paused: true });
+        (action == NaturalEofAction::DeferSkip, change)
+    }
+
+    fn m52v_fixture(paused: bool) -> (Grant, Active, ClockStamp) {
+        let grant = Grant { owner: 1, epoch: 2, catalog_turn: 3, app_id: 4,
+            root: "synthetic".into(), installed: (1, None, None) };
+        let mut active = Active::new(grant.clone(),5);
+        let start=active.grant_seen_at;
+        assert!(active.worker_clock_readback(5,&grant,6,Some(Snapshot{app_id:4,
+            title:"Synthetic".into(),paused,can_next:true,can_previous:true,generation:6}),
+            Path::new("fixture-a"),Some(ClockValues::new(Some(59_400),Some(60_000),true)),
+            start.plus(Duration::from_millis(1))));
+        (grant,active,start)
+    }
+    fn m52v_enqueue(a: &mut Active, action: Transport, at: ClockStamp) -> PendingTransport {
+        assert!(a.admits_transport(6,action,at));
+        let mut queued=None;
+        assert!(enqueue_transport(a,6,action,at,|token,ticket|{
+            assert_eq!(token,5); queued=Some(ticket); true
+        }));
+        queued.unwrap()
+    }
+    #[test]
+    fn m52v_queued_near_end_seek_does_not_destroy_album_intent_when_eof_wins() {
+        for (intent, repeat, index, expected) in [
+            (PlaybackIntent::Album,RepeatMode::Off,0,Some(1)),
+            (PlaybackIntent::Album,RepeatMode::All,2,Some(0)),
+            (PlaybackIntent::Single,RepeatMode::One,1,Some(1)),
+            (PlaybackIntent::Single,RepeatMode::Off,1,None),
+        ] {
+            for action in [Transport::Seek(59_999),Transport::QamScrub{target_ms:59_999,duration_ms:60_000,token:5}] {
+                let (grant,mut a,start)=m52v_fixture(false);
+                let at=|ms| start.plus(Duration::from_millis(ms));
+                let queued=m52v_enqueue(&mut a,action,at(2));
+                assert!(a.qam_readback(at(3)).is_some());
+                assert!(!a.retire_started_for_eof(5,&grant,6),"not started, do not pretend seek executed");
+                assert_eq!(m52v_arbitrate_natural_eof(&mut a,5,&grant,6,at(4)),(false,None));
+                assert!(a.pending.is_none(),"EOF won before queued seek: do not strand album intent");
+                assert!(a.seek_basis.is_none());
+                assert!(a.consume_pending(queued,at(5)).is_none());
+                let mut plan=PlaybackPlan::new(3);plan.repeat=repeat;
+                assert_eq!(plan.after(intent,index),expected);
+                if expected.is_some(){
+                    assert!(a.claim_album_end(5,&grant,at(6)));
+                    assert!(a.worker_clock_readback(5,&grant,7,Some(Snapshot{
+                        app_id:4,title:"Synthetic".into(),paused:false,can_next:true,can_previous:true,generation:7
+                    }),Path::new("fixture-b"),Some(ClockValues::new(Some(0),Some(60_000),true)),at(7)));
+                    assert!(!a.worker_clock_readback(5,&grant,6,None,Path::new("fixture-a"),None,at(8)));
+                    assert_eq!(a.clock_view(at(9)).unwrap().position_ms,Some(0));
+                }
+            }
+        }
+    }
+    #[test]
+    fn m52v_terminal_seek_rpc_retires_readback_before_next_pause_or_route_reentry() {
+        for action in [Transport::Seek(59_999),Transport::QamScrub{target_ms:59_999,duration_ms:60_000,token:5}] {
+            let (grant,mut a,start)=m52v_fixture(false);
+            let at=|ms| start.plus(Duration::from_millis(ms));
+            let queued=m52v_enqueue(&mut a,action,at(2));
+            let ticket=a.consume_pending(queued,at(3)).unwrap();
+            assert!(a.retire_ticket(5,&grant,ticket),"real worker SeekOutcome::Eof path");
+            a.note_seek_accepted(5,&grant,ticket,59_400); // Late acknowledgement cannot reopen it.
+            assert!(a.pending.is_none() && a.seek_basis.is_none());
+            assert!(a.clock_view(at(4)).is_none(),"terminal seek must not republish ended clock between cmd/update");
+            for action in [Transport::Next,Transport::Pause,Transport::Seek(1)] {
+                assert!(!a.admits_transport(6,action,at(4)));
+            }
+            assert!(a.detail_view(4,&grant.root,|_|true,at(4)).is_none());
+            assert!(!a.worker_clock_readback(5,&grant,6,Some(Snapshot{
+                app_id:4,title:"Synthetic".into(),paused:false,can_next:true,can_previous:true,generation:6
+            }),Path::new("fixture-a"),Some(ClockValues::new(Some(59_999),Some(60_000),true)),at(5)));
+            assert!(a.claim_album_end(5,&grant,at(6)));
+            assert_eq!(PlaybackPlan::new(3).after(PlaybackIntent::Album,0),Some(1));
+        }
+    }
+    #[test]
+    fn m52v_manual_next_after_confirmed_seek_defers_exactly_once_and_stale_receipts_cannot_retarget() {
+        let (grant,mut a,start)=m52v_fixture(false);
+        let at=|ms|start.plus(Duration::from_millis(ms));
+        let queued=m52v_enqueue(&mut a,Transport::Seek(59_999),at(2));
+        let seek=a.consume_pending(queued,at(3)).unwrap();
+        a.note_seek_accepted(5,&grant,seek,59_400);
+        let read=|a:&mut Active,generation,pos,t| a.worker_clock_readback(5,&grant,generation,Some(Snapshot{
+            app_id:4,title:"Synthetic".into(),paused:false,can_next:true,can_previous:true,generation
+        }),Path::new(if generation==6{"fixture-a"}else{"fixture-b"}),Some(ClockValues::new(Some(pos),Some(60_000),true)),at(t));
+        assert!(read(&mut a,6,59_999,4));
+        assert!(a.pending.is_none());
+        let queued_next=m52v_enqueue(&mut a,Transport::Next,at(5));
+        a.note_seek_accepted(5,&grant,seek,59_400);
+        assert!(a.seek_basis.is_none());
+        assert_eq!(m52v_arbitrate_natural_eof(&mut a,5,&grant,6,at(6)),(true,None));
+        assert_eq!(a.pending,Some(queued_next));
+        let next=a.consume_pending(queued_next,at(7)).unwrap();
+        let plan=PlaybackPlan::new(3);
+        assert_eq!(plan.skip_target(PlaybackIntent::Album,0,next.action),Some(1));
+        assert!(a.close_readback(6));
+        assert!(read(&mut a,7,0,8));
+        assert!(!read(&mut a,6,59_999,9));
+        assert_eq!(m52v_arbitrate_natural_eof(&mut a,5,&grant,6,at(10)),(false,None));
+        assert_eq!(a.clock_view(at(11)).unwrap().generation,7);
+        assert!(a.consume_pending(queued_next,at(12)).is_none());
+    }
+    #[test]
+    fn m52v_paused_end_seek_reloads_same_entry_and_old_generation_stays_closed() {
+        let (grant,mut a,start)=m52v_fixture(true);
+        let at=|ms|start.plus(Duration::from_millis(ms));
+        let queued=m52v_enqueue(&mut a,Transport::Seek(59_999),at(2));
+        let ticket=a.consume_pending(queued,at(3)).unwrap();
+        a.note_seek_accepted(5,&grant,ticket,59_400);
+        assert!(a.claim_paused_seek_reload(5,&grant,6,Some(ticket),at(4)));
+        assert!(!a.worker_clock_readback(5,&grant,6,None,Path::new("fixture-a"),None,at(5)));
+        assert!(a.worker_clock_readback(5,&grant,7,Some(Snapshot{app_id:4,title:"Synthetic".into(),paused:true,
+            can_next:true,can_previous:true,generation:7}),Path::new("fixture-a"),
+            Some(ClockValues::new(Some(0),Some(60_000),true)),at(6)));
+        assert!(a.published_view_at(at(7)).unwrap().paused);
+        assert!(!a.claim_paused_seek_reload(5,&grant,6,Some(ticket),at(8)));
+        assert_eq!(a.clock_view(at(9)).unwrap().generation,7);
+    }
+    #[test]
+    fn m52v_replaced_album_rejects_old_seek_and_eof() {
+        let (grant,mut a,start)=m52v_fixture(false);
+        let at=|ms|start.plus(Duration::from_millis(ms));
+        let queued=m52v_enqueue(&mut a,Transport::Seek(59_999),at(2));
+        let seek=a.consume_pending(queued,at(3)).unwrap();
+        let mut replacement=grant.clone();replacement.app_id=9;
+        let mut slot=Some(a);retain_grant(&mut slot,|_|Some(replacement.clone()));
+        assert!(slot.is_none());
+        let mut next=Active::new(replacement.clone(),10);
+        next.grant_seen_at=at(4);
+        assert!(next.worker_clock_readback(10,&replacement,7,Some(Snapshot{app_id:9,title:"Synthetic".into(),
+            paused:false,can_next:true,can_previous:true,generation:7}),Path::new("fixture-b"),
+            Some(ClockValues::new(Some(0),Some(60_000),true)),at(5)));
+        next.note_seek_accepted(5,&grant,seek,59_400);
+        assert!(!next.retire_ticket(5,&grant,seek));
+        assert_eq!(m52v_arbitrate_natural_eof(&mut next,5,&grant,6,at(6)),(false,None));
+        assert_eq!(next.clock_view(at(7)).unwrap().generation,7);
+    }
+
+
+    // The timestamps are a purely synthetic timeline; no worker process or
+    // media is initialized. Use the exact seek -> matching readback -> Pause.
+    fn m53c_pause_fixture(
+        action: Transport, phase: u8,
+    ) -> (Grant, Active, ClockStamp, PendingTransport, PendingTransport) {
+        let grant = Grant { owner: 1, epoch: 2, catalog_turn: 3, app_id: 4,
+            root: "synthetic".into(), installed: (1, None, None) };
+        let mut a = Active::new(grant.clone(), 5);
+        // A deterministically advancing virtual boottime, even on Windows.
+        let start = ClockStamp { mono: Instant::now(), boot: Some(Duration::from_secs(50)) };
+        let at = |ms| start.plus(Duration::from_millis(ms));
+        a.grant_seen_at = start;
+        assert!(a.worker_clock_readback(5, &grant, 6, Some(Snapshot {
+            app_id: 4, title: "Synthetic".into(), paused: false, can_next: true,
+            can_previous: true, generation: 6,
+        }), Path::new("fixture-a"), Some(ClockValues::new(Some(59_400), Some(60_000), true)), at(1)));
+        let queued = m52v_enqueue(&mut a, action, at(2));
+        let seek = a.consume_pending(queued, at(3)).unwrap();
+        a.note_seek_accepted(5, &grant, seek, 59_400);
+        assert!(a.worker_clock_readback(5, &grant, 6, Some(Snapshot {
+            app_id: 4, title: "Synthetic".into(), paused: false,
+            can_next: true, can_previous: true, generation: 6,
+        }), Path::new("fixture-a"), Some(ClockValues::new(Some(59_999), Some(60_000), true)), at(4)));
+        assert!(a.pending.is_none() && a.seek_basis.is_none());
+        let mut pause = m52v_enqueue(&mut a, Transport::Pause, at(5));
+        if phase != 0 {
+            pause = a.consume_pending(pause, at(6)).unwrap();
+            assert!(a.transport_write_current(5, &grant, pause, at(7)));
+            // phase 1: no confirming independent readback yet.
+            // phase 2: matched old-peer refusal, not a new-player start receipt.
+            if phase == 2 {
+                assert!(a.reject_toggle(5, &grant, pause, at(8)));
+            }
+        }
+        (grant, a, start, seek, pause)
+    }
+
+    #[test]
+    fn m53c_residual_pause_after_confirmed_seek_carries_only_startup_mode() {
+        for seek in [Transport::Seek(59_999), Transport::QamScrub {
+            target_ms: 59_999, duration_ms: 60_000, token: 5,
+        }] {
+            for phase in 0..=2 {
+                let (grant, mut a, start, old_seek, pause) = m53c_pause_fixture(seek, phase);
+                let at = |ms| start.plus(Duration::from_millis(ms));
+                assert!(a.published_view_at(at(9)).is_none());
+                assert!(matches!(a.detail_view(4, &grant.root, |_| true, at(9)),
+                    Some(DetailReadback::Awaiting(Transport::Pause))));
+                assert!(matches!(a.qam_readback(at(9)), Some(QamReadback::Waiting(_))));
+                assert_eq!(a.pending, Some(pause));
+                assert_eq!(a.arbitrate_natural_eof(5, &grant, 6, at(10)),
+                    (NaturalEofAction::Advance { start_paused: true }, None));
+                assert!(a.pending.is_none() && a.seek_basis.is_none() && a.rejected_toggle.is_none());
+                assert_eq!(a.closed_generation, Some(6));
+                assert!(a.clock_view(at(11)).is_none());
+                assert!(a.detail_view(4, &grant.root, |_| true, at(11)).is_none());
+                assert!(a.qam_readback(at(11)).is_none());
+                assert_eq!(a.arbitrate_natural_eof(5, &grant, 6, at(12)),
+                    (NaturalEofAction::Advance { start_paused: true }, None));
+                assert!(!a.claim_natural_eof(5, &grant, 6, false, at(12)));
+                assert!(a.claim_natural_eof(5, &grant, 6, true, at(12)));
+                // The old seek acknowledgment and queued/started Pause can
+                // never act on the retired peer or be retargeted.
+                a.note_seek_accepted(5, &grant, old_seek, 59_400);
+                assert!(a.consume_pending(pause, at(13)).is_none());
+                assert!(!a.retire_ticket(5, &grant, pause));
+                assert!(!a.transport_write_current(5, &grant, pause, at(13)));
+                assert!(!a.reject_toggle(5, &grant, pause, at(13)));
+                let snapshot = |generation, paused| Snapshot {
+                    app_id: 4, title: "Synthetic".into(), paused,
+                    can_next: true, can_previous: true, generation,
+                };
+                assert!(!a.worker_clock_readback(5, &grant, 6, Some(snapshot(6, true)),
+                    Path::new("fixture-a"), Some(ClockValues::new(Some(59_999), Some(60_000), true)), at(14)));
+                assert!(a.clock_view(at(14)).is_none());
+                // A real successor must publish its own paused readback.
+                assert!(a.worker_clock_readback(5, &grant, 7, Some(snapshot(7, true)),
+                    Path::new("fixture-b"), Some(ClockValues::new(Some(0), Some(60_000), true)), at(15)));
+                assert!(a.published_view_at(at(16)).unwrap().paused);
+                assert!(matches!(a.detail_view(4, &grant.root, |_| true, at(16)),
+                    Some(DetailReadback::Ready(ref view, ref clock, _)) if view.paused && clock.generation == 7));
+                assert!(matches!(a.qam_readback(at(16)), Some(QamReadback::Ready { token: 5, snapshot })
+                    if snapshot.paused && snapshot.generation == 7));
+                assert!(a.admits_transport(7, Transport::Resume, at(16)));
+                assert!(!a.admits_transport(7, Transport::Pause, at(16)));
+                assert!(!a.admits_transport(6, Transport::Resume, at(16)));
+                assert_eq!(a.arbitrate_natural_eof(5, &grant, 6, at(17)),
+                    (NaturalEofAction::Stop, None));
+                assert!(!a.worker_clock_readback(5, &grant, 6, None, Path::new("fixture-a"), None, at(18)));
+                assert_eq!(a.clock_view(at(19)).unwrap().generation, 7);
+            }
+        }
+    }
+
+    #[test]
+    fn m53c_stale_or_replaced_pause_never_carries_or_admits_audible_successor() {
+        for boot_jump in [false, true] {
+            let (grant, mut a, _, _, pause) = m53c_pause_fixture(Transport::Seek(59_999), 0);
+            let original = pause.queued_at;
+            // Renew only the grant. A stale or incompatible clock cannot
+            // use its old Pause to start a new generation, even paused.
+            let now = if boot_jump {
+                ClockStamp { mono: original.mono + Duration::from_millis(1),
+                    boot: Some(original.boot.unwrap() + FRESH + Duration::from_millis(1)) }
+            } else { original.plus(FRESH + Duration::from_millis(1)) };
+            a.grant_seen_at = now;
+            assert_eq!(a.arbitrate_natural_eof(5, &grant, 6, now),
+                (NaturalEofAction::Stop, None));
+            assert_eq!(a.closed_generation, Some(6));
+            assert!(!a.claim_natural_eof(5, &grant, 6, false, now));
+            assert!(!a.transport_write_current(5, &grant, pause, now));
+            let _ = a.published_view_at(now); // an expired queued press may be reaped by UI.
+            assert_eq!(a.arbitrate_natural_eof(5, &grant, 6, now), (NaturalEofAction::Stop, None));
+            assert!(!a.claim_natural_eof(5, &grant, 6, false, now));
+            assert!(!a.claim_natural_eof(5, &grant, 6, true, now));
+        }
+
+        let (grant, mut a, start, _, pause) = m53c_pause_fixture(Transport::Seek(59_999), 0);
+        let now = start.plus(Duration::from_millis(8));
+        let mut replacement = grant.clone();
+        replacement.epoch += 1;
+        for (token, g, generation) in [(9, &grant, 6), (5, &replacement, 6), (5, &grant, 7)] {
+            assert_eq!(a.arbitrate_natural_eof(token, g, generation, now), (NaturalEofAction::Stop, None));
+            assert_eq!(a.pending, Some(pause));
+            assert!(a.closed_generation.is_none());
+        }
+        let mut slot = Some(a);
+        retain_grant(&mut slot, |_| Some(replacement));
+        assert!(slot.is_none(), "exit/replacement revokes the original handoff");
+    }
+
+    #[test]
+    fn m53c_background_pause_witness_is_not_fabricated_by_stale_view_or_absent_output() {
+        let (grant, mut a, start, _, pause) = m53c_pause_fixture(Transport::Seek(59_999), 1);
+        let now = start.plus(Duration::from_millis(9));
+        assert!(a.worker_clock_readback(5, &grant, 6, None, Path::new("fixture-a"), None, now));
+        assert!(a.note_output_unknown(5, &grant, 6, now));
+        assert!(a.clock_view(now).is_none());
+        assert_eq!(a.pending, Some(pause));
+        assert_eq!(a.arbitrate_natural_eof(5, &grant, 6, now),
+            (NaturalEofAction::Stop, None));
+        assert!(a.view.is_none());
+        assert!(!a.claim_album_end(5, &grant, now));
+    }
+
 }

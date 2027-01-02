@@ -441,10 +441,46 @@ fn recheck_preview(
             (placeholder, true)
         }
     } else {
-        let changed = !seen.same_source_slot(latest);
+        let changed = !seen.same_source_slot(latest) || seen.receipt != latest.receipt;
         let loading = bound && (changed || seen.probing || candidate.is_loading());
         let placeholder = if loading { PreviewResolve::Loading } else { PreviewResolve::Unavailable };
         (placeholder, changed)
+    }
+}
+
+// A decoder can publish a replacement or complete a receipt before returning
+// Loading, Clipped or an error, not only Ready. Never probe in passive paint.
+fn recheck_before_art_actions(
+    candidate: PreviewResolve,
+    seen: &PreviewVersion,
+    source: Option<&str>,
+    available: bool,
+    latest: impl FnOnce() -> PreviewVersion,
+    registered: impl FnOnce(&str) -> bool,
+) -> (PreviewResolve, bool) {
+    if available {
+        recheck_preview(candidate, seen, &latest(), source, registered)
+    } else {
+        (candidate, false)
+    }
+}
+
+// A row invalidated during decode is temporarily pending for focus only.
+// Its activation scope is absent, but the old logical target must not vanish
+// or hand off to Change until the newly observed source actually settles.
+fn artwork_row_waiting(pending: bool, probing: bool, refresh_row: bool) -> bool {
+    pending || probing || refresh_row
+}
+
+// The first-row preference is a fallback, not authority to move a
+// currently focused row while its source is being revalidated. A later
+// slot must not overwrite the pending row's reveal preference either.
+fn keep_art_row_focus_on_refresh(bp: &mut BigPicture, refresh_row: bool, change: Id, reset: Id) -> bool {
+    if refresh_row && bp.focus.current.is_some_and(|id| id == change || id == reset) {
+        bp.preferred = bp.focus.current;
+        true
+    } else {
+        false
     }
 }
 
@@ -711,12 +747,12 @@ fn draw_bound(
         // Decoding may finish while another source is published. Fence the
         // row just like the painter: even a live old default URI is not
         // evidence that the current art is Default, nor authority to act.
-        let (resolved, refresh_row) = if resolved.is_ready() {
-            let current = PreviewVersion::read(app, kind, page_active, admitted, feedback.as_ref());
-            recheck_preview(resolved, &version, &current, source.as_deref(), is_registered_uri)
-        } else {
-            (resolved, false)
-        };
+        let (resolved, refresh_row) = recheck_before_art_actions(
+            resolved, &version, source.as_deref(), available,
+            || PreviewVersion::read(app, kind, page_active, admitted, feedback.as_ref()),
+            is_registered_uri,
+        );
+        let row_waiting = artwork_row_waiting(pending, version.probing, refresh_row);
         if refresh_row {
             ui.ctx().request_repaint();
         }
@@ -731,8 +767,8 @@ fn draw_bound(
 
         let change_id = Id::unique(("bp-game-change-art", app, kind));
         let reset_id = Id::unique(("bp-game-reset-art", app, kind));
-        let scope = binding.filter(|_| available && !pending && !version.probing
-            && !refresh_row && picker.kind().is_none()).map(|binding| {
+        let scope = binding.filter(|_| available && !row_waiting
+            && picker.kind().is_none()).map(|binding| {
             Id::unique((
                 "w52-properties-art-activation",
                 binding,
@@ -757,7 +793,9 @@ fn draw_bound(
                 .or_else(|| (preview_ready && custom.is_none()).then(|| t!("Default")))
         };
 
-        if first && !version.probing {
+        if keep_art_row_focus_on_refresh(bp, refresh_row, change_id, reset_id) {
+            first = false;
+        } else if first && !version.probing && !refresh_row {
             bp.preferred = Some(change_id);
             first = false;
         }
@@ -766,7 +804,7 @@ fn draw_bound(
             feedback.as_mut(),
             kind,
             available,
-            pending || version.probing,
+            row_waiting,
             reset_enabled,
             change_id,
             reset_id,
@@ -783,7 +821,7 @@ fn draw_bound(
             clip,
             scope,
             available,
-            pending || version.probing,
+            row_waiting,
             odin_body,
             s,
             label,
@@ -816,7 +854,7 @@ fn draw_bound(
             clip,
             reset_scope,
             available,
-            pending || version.probing,
+            row_waiting,
             odin_body,
             s,
             t!("Reset to defaults"),
@@ -2200,6 +2238,153 @@ mod tests {
         });
     }
 
+
+    #[test]
+    fn m53a_replacement_while_old_default_decodes_retires_row_without_reset_focus_drift() {
+        let app = 410;
+        let scope = (11, 2, app, 4, 5);
+        let default = PreviewVersion { binding:Some(scope), app, kind:"hero", active:true,
+            custom:None, probing:false, receipt:None };
+        let replacement = || PreviewVersion { binding:Some(scope), app, kind:"hero", active:true,
+            custom:Some("synthetic:replacement".into()), probing:false, receipt:None };
+        let change_id=Id::unique(("bp-game-change-art",app,"hero"));
+        let reset_id=Id::unique(("bp-game-reset-art",app,"hero"));
+        let ctx=egui::Context::default();
+        ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let old=ctx.load_texture("synthetic default",egui::ColorImage::filled([16,4],Color32::RED),
+            egui::TextureOptions::LINEAR);
+        let fresh=ctx.load_texture("synthetic replacement",egui::ColorImage::filled([16,4],Color32::GREEN),
+            egui::TextureOptions::LINEAR);
+        let bounds=Rect::from_min_size(pos2(20.,25.),vec2(240.,90.));
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(760.,540.));
+        let change=Rect::from_min_size(pos2(20.,140.),vec2(480.,60.));
+        let reset=change.translate(vec2(0.,70.));
+        let mut bp=BigPicture::default();
+        bp.active=true;
+        for state in [0,1,2,3] {
+            // Reset had belonged to a valid custom source on the prior
+            // frame. Default briefly resolves while a new source publishes.
+            bp.focus.current=Some(reset_id);
+            bp.preferred=Some(Id::unique(("bp-game-change-art",app,"capsule")));
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:true,..Default::default()}, |ui| {
+                bp.focus.begin(ui,None,true);
+                let candidate=match state {
+                    0=>resolve_contained_texture(egui::load::SizedTexture::new(old.id(),vec2(16.,4.)),bounds,bounds),
+                    1=>PreviewResolve::Loading,
+                    2=>PreviewResolve::Clipped,
+                    _=>PreviewResolve::Unavailable,
+                };
+                let (checked,refresh)=recheck_before_art_actions(candidate,&default,default.source().as_deref(),
+                    true,replacement,|_|true);
+                assert_eq!((checked,refresh),(PreviewResolve::Loading,true));
+                let waiting=artwork_row_waiting(false,false,refresh);
+                let held_preference=keep_art_row_focus_on_refresh(&mut bp,refresh,change_id,reset_id);
+                let moved=handoff_focus_after_reset(&mut bp,None,"hero",true,waiting,false,change_id,reset_id);
+                assert_eq!(bp.focus.current,Some(reset_id),"old default must not steal Reset focus");
+                assert!(!moved);
+                assert!(waiting);
+                assert!(held_preference);
+                assert_eq!(bp.preferred,Some(reset_id));
+                assert!(!draw_art_action_row(ui,&mut bp.focus,change_id,change_id,change,screen,None,true,
+                    waiting,true,1.0,t!("Custom background"),None,t!("Change"),icons::IMAGE,t!("Change")));
+                assert!(!draw_art_action_row(ui,&mut bp.focus,reset_id,change_id,reset,screen,None,true,
+                    waiting,true,1.0,t!("Reset to defaults"),None,t!("Reset"),icons::RESTORE,t!("Custom background")));
+                assert_eq!(bp.focus.current,Some(reset_id));
+                assert!(bp.focus.focused().is_some(), "retain only the old logical row, without activation");
+                assert!(!bp.focus.take_press(), "retired confirm must not move to another slot");
+                bp.focus.end(&[change_id],change_id);
+            });
+            textures.finish(&mut out);
+            assert_eq!(bp.focus.current,Some(reset_id));
+            assert_eq!(bp.preferred,Some(reset_id));
+        }
+        // Same-source settled replacement paints its actual texture, never
+        // substitutes the old default; a settled true reset hands off once.
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:true,..Default::default()}, |ui| {
+            bp.focus.begin(ui,None,false);
+            let version=replacement();
+            let candidate=resolve_contained_texture(egui::load::SizedTexture::new(fresh.id(),vec2(16.,4.)),bounds,bounds);
+            let (checked,refresh)=recheck_before_art_actions(candidate,&version,version.source().as_deref(),
+                true,replacement,|_|true);
+            assert!(!refresh);
+            assert_eq!(checked.image().unwrap().0.id,fresh.id());
+            draw_preview(ui,bounds,bounds,checked.image(),"",true,1.0);
+            assert!(!handoff_focus_after_reset(&mut bp,None,"hero",true,false,true,change_id,reset_id));
+            assert_eq!(bp.focus.current,Some(reset_id));
+            // Passive/covered paint may never initiate another read.
+            assert_eq!(recheck_before_art_actions(PreviewResolve::Unavailable,&version,None,false,
+                ||panic!("passive read"), |_|panic!("passive registry check")),(PreviewResolve::Unavailable,false));
+        });
+        textures.with_frame(&mut out,|frame,output| {
+            assert_eq!(frame.image(fresh.id()).unwrap().pixels[0],Color32::GREEN);
+            assert!(ctx.tessellate(output.shapes.clone(),output.pixels_per_point).iter().any(|p|
+                matches!(&p.primitive,egui::epaint::Primitive::Mesh(m) if m.texture_id==fresh.id())));
+            assert!(!ctx.tessellate(output.shapes.clone(),output.pixels_per_point).iter().any(|p|
+                matches!(&p.primitive,egui::epaint::Primitive::Mesh(m) if m.texture_id==old.id())));
+        });
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:true,..Default::default()}, |ui| {
+            bp.focus.begin(ui,None,true);
+            assert!(handoff_focus_after_reset(&mut bp,None,"hero",true,false,false,change_id,reset_id));
+            assert_eq!(bp.focus.current,Some(change_id));
+            assert_eq!(bp.preferred,Some(change_id));
+            assert!(!bp.focus.take_press());
+            assert!(!handoff_focus_after_reset(&mut bp,None,"hero",true,false,false,change_id,reset_id));
+        });
+        textures.finish(&mut out);
+        drop((old,fresh));
+        let mut out=ctx.run_ui(Default::default(), |_| {});
+        textures.finish(&mut out);
+    }
+
+    #[test]
+    fn m53a_pending_decoder_publication_blocks_old_slot_actions_before_paint() {
+        use egui::load::{LoadError, SizeHint, TextureLoadResult, TextureLoader, TexturePoll};
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        struct PendingPublication { old_uri:String, published:AtomicBool }
+        impl TextureLoader for PendingPublication {
+            fn id(&self)->&str{"m53a-injected-pending-publication"}
+            fn load(&self,_:&egui::Context,uri:&str,_:egui::TextureOptions,_:SizeHint)->TextureLoadResult {
+                let source=w::parse_sized(uri).map_or(uri,|(base,..)|base);
+                if source==self.old_uri {
+                    self.published.store(true,Ordering::Release);
+                    Ok(TexturePoll::Pending{size:None})
+                } else {Err(LoadError::NotSupported)}
+            }
+            fn forget(&self,_:&str){}
+            fn forget_all(&self){}
+            fn byte_size(&self)->usize{0}
+        }
+        let scope=(11,2,410,4,5);
+        let original=PreviewVersion{binding:Some(scope),app:410,kind:"hero",active:true,
+            custom:None,probing:false,receipt:None};
+        let source=original.source().unwrap().into_owned();
+        let loader=Arc::new(PendingPublication{old_uri:source.clone(),published:AtomicBool::new(false)});
+        let ctx=egui::Context::default();
+        ctx.add_texture_loader(loader.clone());
+        let bounds=Rect::from_min_size(pos2(12.,18.),vec2(220.,80.));
+        let mut out=ctx.run_ui(Default::default(),|ui|{
+            let decoded=resolve_preview(ui,bounds,bounds,Some(&source));
+            assert_eq!(decoded,PreviewResolve::Loading);
+            assert!(loader.published.load(Ordering::Acquire));
+            let (result,retired)=recheck_before_art_actions(decoded,&original,Some(&source),true,||{
+                assert!(loader.published.load(Ordering::Acquire));
+                PreviewVersion{binding:Some(scope),app:410,kind:"hero",active:true,
+                    custom:Some("synthetic:late-hero".into()),probing:false,receipt:None}
+            }, |_| true);
+            assert_eq!((result,retired),(PreviewResolve::Loading,true));
+            assert!(artwork_row_waiting(false,false,retired));
+            // Same source but independently completed receipt also retires
+            // the pre-completion action/label witness until the next paint.
+            let pending=PreviewVersion{receipt:Some((ChangeOperation::Reset,ChangeStatus::Pending)),
+                binding:Some(scope),app:410,kind:"hero",active:true,custom:None,probing:false};
+            let applied=PreviewVersion{receipt:Some((ChangeOperation::Reset,ChangeStatus::Applied)),
+                binding:Some(scope),app:410,kind:"hero",active:true,custom:None,probing:false};
+            assert_eq!(recheck_preview(PreviewResolve::Unavailable,&pending,&applied,None,|_|true),
+                (PreviewResolve::Loading,true));
+        });
+        crate::test_textures::finish_frame(&ctx,&mut out);
+    }
 
     #[test]
     fn w53_m29yg_reset_applied_transfers_focus_to_change_same_frame_once() {

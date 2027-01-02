@@ -61,7 +61,17 @@ pub(super) fn apply_guest_mapping_env(
     mappings: &[String],
     inherited: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) {
-    if mappings.is_empty()
+    apply_guest_mapping_env_with_evidence(cmd, wrapper, mappings, &[], inherited);
+}
+
+fn apply_guest_mapping_env_with_evidence(
+    cmd: &mut std::process::Command,
+    wrapper: &[String],
+    mappings: &[String],
+    evidence: &[crate::pads::SdlMappingEvidence],
+    inherited: impl Fn(&str) -> Option<std::ffi::OsString>,
+) {
+    if mappings.is_empty() || (!evidence.is_empty() && evidence.len() != mappings.len())
         // Command tracks absence, set (including empty), and env_remove
         // separately. Any recorded operation is an explicit choice.
         || cmd.get_envs().any(|(key, _)| key == SDL_MAPPING || key == SDL_MAPPING_FILE)
@@ -74,7 +84,7 @@ pub(super) fn apply_guest_mapping_env(
     if existing.as_ref().is_some_and(|value| value.is_empty()) {
         return;
     }
-    if let Some(value) = merge(existing.unwrap_or_default().as_os_str(), mappings) {
+    if let Some(value) = merge_with_evidence(existing.unwrap_or_default().as_os_str(), mappings, evidence) {
         cmd.env(SDL_MAPPING, value);
     }
 }
@@ -123,7 +133,9 @@ pub(super) fn may_project(
     let Some(value) = inherited else { return true };
     let Some(existing) = value.to_str() else { return false };
     let Some(protected) = inherited_guids(existing) else { return false };
-    if protected.is_empty() || summary.sdl_mapping_families.len() != summary.sdl_mappings.len() {
+    if protected.is_empty() || summary.sdl_mapping_families.len() != summary.sdl_mappings.len()
+        || !summary.sdl_evidence_aligned()
+    {
         return false;
     }
     // Inherited devices will never be appended by merge. Remove them
@@ -134,6 +146,9 @@ pub(super) fn may_project(
         if protected.contains(&key) {
             summary.sdl_mappings.remove(i);
             summary.sdl_mapping_families.remove(i);
+            if !summary.sdl_mapping_evidence.is_empty() {
+                summary.sdl_mapping_evidence.remove(i);
+            }
         }
     }
     summary.sdl_mapping_families.iter().any(Option::is_some)
@@ -145,26 +160,53 @@ pub(super) fn may_project(
 /// still lacking all four stick axes or containing out-of-range/conflicting
 /// indices is logged at `WARN` and dropped.
 pub(super) fn merge(inherited: &std::ffi::OsStr, mappings: &[String]) -> Option<String> {
+    merge_with_evidence(inherited, mappings, &[])
+}
+
+fn prepare_mapping<'a>(
+    line: &'a str, evidence: Option<&crate::pads::SdlMappingEvidence>,
+) -> Option<std::borrow::Cow<'a, str>> {
+    match evidence {
+        Some(proof) => proof.launch_line(line),
+        None => Some(crate::pads::repair_sdl_mapping_line(line)),
+    }
+}
+
+fn merge_with_evidence(
+    inherited: &std::ffi::OsStr, mappings: &[String], evidence: &[crate::pads::SdlMappingEvidence],
+) -> Option<String> {
+    if !evidence.is_empty() && evidence.len() != mappings.len() {
+        return None;
+    }
     let existing = inherited.to_str()?;
     let mut protected = inherited_guids(existing)?;
-    let repaired: Vec<std::borrow::Cow<'_, str>> = mappings
-        .iter()
-        .map(|line| crate::pads::repair_sdl_mapping_line(line))
+    let repaired: Vec<Option<std::borrow::Cow<'_, str>>> = mappings
+        .iter().enumerate()
+        .map(|(i, line)| prepare_mapping(line, evidence.get(i)))
         .collect();
     // Projection may have rolled back to the raw inventory. Do not give
     // whichever of two conflicting records happened to come last priority.
     let mut seen = BTreeMap::new();
-    for line in &repaired {
+    for (i, line) in repaired.iter().enumerate() {
+        let Some(line) = line else {
+            // Conflicting evidence is not missing evidence. Also protect any
+            // other row with this GUID, so it cannot impersonate this device.
+            if let Some(id) = guid(&mappings[i]) {
+                protected.insert(id);
+            }
+            continue;
+        };
         if let Some(id) = guid(line)
-            && let Some(other) = seen.insert(id.clone(), line.as_ref())
-            && other != line.as_ref()
+            && let Some(other) = seen.insert(id.clone(), (line.as_ref(), evidence.get(i)))
+            && other != (line.as_ref(), evidence.get(i))
         {
             protected.insert(id);
         }
     }
     let mut value = existing.to_owned();
     let mut added = BTreeSet::new();
-    for line in &repaired {
+    for (i, line) in repaired.iter().enumerate() {
+        let Some(line) = line else { continue };
         let line = line.as_ref();
         if line.chars().any(char::is_control) {
             tracing::warn!("dropping SDL_GAMECONTROLLERCONFIG candidate line with control characters");
@@ -177,7 +219,10 @@ pub(super) fn merge(inherited: &std::ffi::OsStr, mappings: &[String]) -> Option<
         if protected.contains(&id) {
             continue;
         }
-        if let Err(reason) = super::validate_candidate_sdl_mapping(line) {
+        let valid = super::validate_candidate_sdl_mapping(line).and_then(|()| {
+            evidence.get(i).map_or(Ok(()), |proof| proof.validate_launch_line(line))
+        });
+        if let Err(reason) = valid {
             tracing::warn!(guid = %id, reason, "dropping malformed SDL_GAMECONTROLLERCONFIG candidate line (fail-closed)");
             continue;
         }
@@ -259,6 +304,7 @@ pub(super) fn apply_tracking(
     // rule when the mapping-to-family association cannot be established.
     if !crate::pads::resolve_steam_input(mode, families).enabled
         || !summary.sdl_active || summary.sdl_mappings.is_empty() || summary.total == 0
+        || !summary.sdl_evidence_aligned()
     {
         return none;
     }
@@ -290,7 +336,7 @@ pub(super) fn apply_tracking(
             remapped.push(false);
             continue;
         }
-        let sanitized = crate::pads::repair_sdl_mapping_line(line);
+        let Some(sanitized) = prepare_mapping(line, summary.sdl_mapping_evidence.get(i)) else { return none };
         let Some(next) = remap(&sanitized, &map) else { return none };
         let changed = next != sanitized.as_ref();
         mapped.push(next);
@@ -309,19 +355,17 @@ pub(super) fn apply_tracking(
 /// Un-remapped standard Xbox 360 / Xbox Series / DualSense / Switch Pro /
 /// Steam Deck gamepads are omitted so in-game SDL2/SDL3 and Proton `winebus.sys`
 /// read native kernel `evdev`/HIDAPI directly.
+fn on_demand_indices<'a>(
+    mappings: &'a [String], remapped: &'a [bool],
+) -> impl Iterator<Item = usize> + 'a {
+    mappings.iter().enumerate().filter_map(|(i, line)| {
+        let is_remapped = remapped.get(i).copied().unwrap_or(false);
+        (is_remapped || !super::is_standard_sdl_gamepad_line(line)).then_some(i)
+    })
+}
+
 pub(super) fn select_on_demand_mappings(mappings: &[String], remapped: &[bool]) -> Vec<String> {
-    mappings
-        .iter()
-        .enumerate()
-        .filter_map(|(i, line)| {
-            let is_remapped = remapped.get(i).copied().unwrap_or(false);
-            if is_remapped || !super::is_standard_sdl_gamepad_line(line) {
-                Some(line.clone())
-            } else {
-                None
-            }
-        })
-        .collect()
+    on_demand_indices(mappings, remapped).map(|i| mappings[i].clone()).collect()
 }
 
 /// Unified ARM64 launch-time `SDL_GAMECONTROLLERCONFIG` pipeline shared by both
@@ -345,7 +389,7 @@ pub(super) fn apply_launch_mapping_env(
     selected: impl FnOnce() -> Option<LayoutDocument>,
     inherited: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) {
-    if summary.sdl_mappings.is_empty()
+    if summary.sdl_mappings.is_empty() || !summary.sdl_evidence_aligned()
         || cmd.get_envs().any(|(key, _)| key == SDL_MAPPING || key == SDL_MAPPING_FILE)
         || opts.env.iter().any(|(name, _)| name == SDL_MAPPING || name == SDL_MAPPING_FILE)
         || super::odin_wrapper::wrapper_declares_env(&opts.wrapper, &[SDL_MAPPING, SDL_MAPPING_FILE])
@@ -364,8 +408,15 @@ pub(super) fn apply_launch_mapping_env(
     } else {
         vec![false; summary.sdl_mappings.len()]
     };
-    let on_demand = select_on_demand_mappings(&summary.sdl_mappings, &remapped);
-    apply_guest_mapping_env(cmd, &opts.wrapper, &on_demand, inherited);
+    let mut on_demand = Vec::new();
+    let mut evidence = Vec::new();
+    for i in on_demand_indices(&summary.sdl_mappings, &remapped) {
+        on_demand.push(summary.sdl_mappings[i].clone());
+        if let Some(proof) = summary.sdl_mapping_evidence.get(i) {
+            evidence.push(proof.clone());
+        }
+    }
+    apply_guest_mapping_env_with_evidence(cmd, &opts.wrapper, &on_demand, &evidence, inherited);
 }
 
 #[cfg(test)]
@@ -1091,4 +1142,170 @@ mod tests {
             vec![healthy_generic.to_owned()]
         );
     }
+
+    fn m53f_pad_summary(
+        guid: &str, caps: Option<&str>, raw_fields: &str,
+    ) -> crate::pads::ConnectedPadSummary {
+        use crate::pads::{ConnectedPadSummary, ControllerFamily, EvdevGamepadLayout, sanitize_observed_sdl_mapping};
+        let layout = caps.map(|caps| EvdevGamepadLayout::from_sysfs_caps(
+            "7cdb000000000000 0 0 0 0", caps, 0x045e, 0x028e, "Synthetic Xpad").unwrap());
+        let (line, _, proof) = sanitize_observed_sdl_mapping(
+            Some(format!("{guid},Synthetic Xpad,{raw_fields},platform:Linux,")), layout);
+        let mut s = ConnectedPadSummary {
+            total: 1, xbox_enabled: 1, sdl_active: true, ..Default::default()
+        };
+        s.record_sdl_linux_mapping(&line.unwrap(), ControllerFamily::Xbox, &proof);
+        s
+    }
+
+    const M53F_GUID: &str = "030000005e0400008e02000014010000";
+    const M53F_LIMITED: &str = "a:b1,b:b0,x:b3,y:b2,leftx:a0,lefty:a1,rightx:-a2~,righty:a3,lefttrigger:a4,righttrigger:-a5~,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2";
+    const M53F_FULL: &str = "a:b1,b:b0,x:b3,y:b2,leftx:a0,lefty:a1,rightx:a3,righty:a4,lefttrigger:a2,righttrigger:-a5~,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2";
+
+    fn m53f_swap() -> LayoutDocument {
+        let mut doc = LayoutDocument::automatic();
+        doc.set_binding(A, &Output::Pad(B));
+        doc.set_binding(B, &Output::Pad(A));
+        doc
+    }
+
+    fn m53f_child_value(s: crate::pads::ConnectedPadSummary, inherited: Option<&str>, doc: Option<LayoutDocument>) -> Option<String> {
+        // Pure Command environment object; no spawn(), hardware or user env.
+        let mut cmd = std::process::Command::new("m53f-synthetic-never-spawned");
+        apply_launch_mapping_env(&mut cmd, &super::super::UserOptions::default(), s, 1,
+            &crate::pads::FamilyToggles::default(), || doc,
+            |key| (key == SDL_MAPPING).then(|| inherited.map(std::ffi::OsString::from)).flatten());
+        command_value(&cmd, SDL_MAPPING).flatten().and_then(std::ffi::OsStr::to_str).map(str::to_owned)
+    }
+
+    #[test]
+    fn m53f_actual_launch_remap_keeps_real_missing_hat_trigger_capabilities() {
+        // Physical four stick axes exist (ABS_X/Y/RX/RY); no triggers or hats.
+        // Compact right axes are 2/3, not the GUID canonical 3/4/5.
+        let summary = m53f_pad_summary(M53F_GUID, Some("1b"), M53F_LIMITED);
+        let sanitized = &summary.sdl_mappings[0];
+        assert!(sanitized.contains("rightx:-a2~") && sanitized.contains("righty:a3"));
+        for key in ["lefttrigger:", "righttrigger:", "dpup:", "dpdown:", "dpleft:", "dpright:"] {
+            assert!(!sanitized.contains(key), "{key} was proven absent at open");
+        }
+        assert_eq!(m53f_child_value(summary.clone(), None, None), None,
+            "unremapped standard devices must still use native default routing");
+        let launch = m53f_child_value(summary.clone(), None, Some(m53f_swap())).expect("legitimate remapped four-stick pad");
+        assert!(launch.contains("b:b1") && launch.contains("a:b0"), "{launch}");
+        assert!(launch.contains("rightx:-a2~") && launch.contains("righty:a3"));
+        for key in ["lefttrigger:", "righttrigger:", "dpup:", "dpdown:", "dpleft:", "dpright:"] {
+            assert!(!launch.contains(key), "GUID-only launch fallback reintroduced {key}: {launch}");
+        }
+        assert!(summary.sdl_mapping_evidence[0].validate_launch_line(&launch).is_ok());
+
+        // A later opened controller with the SAME GUID and full physical layout
+        // must independently retain its actual triggers/directions and remap.
+        let full = m53f_pad_summary(M53F_GUID, Some("3003f"), M53F_FULL);
+        let next = m53f_child_value(full.clone(), None, Some(m53f_swap())).unwrap();
+        assert!(next.contains("lefttrigger:a2") && next.contains("righttrigger:-a5~"));
+        assert!(next.contains("dpup:h0.1") && next.contains("dpright:h0.2"));
+        assert!(next.contains("b:b1") && next.contains("a:b0"));
+        assert!(full.sdl_mapping_evidence[0].validate_launch_line(&next).is_ok());
+        assert_eq!(m53f_child_value(summary, None, Some(m53f_swap())).as_deref(), Some(launch.as_str()),
+            "a later same-GUID controller must not rewrite a previous private inventory");
+    }
+
+    #[test]
+    fn m53f_two_axis_grounded_line_is_dropped_not_fabricated_and_unknown_keeps_legacy() {
+        let tiny = m53f_pad_summary(M53F_GUID, Some("3"), M53F_LIMITED);
+        assert!(!tiny.sdl_mappings[0].contains("righttrigger:"));
+        assert!(m53f_child_value(tiny, None, Some(m53f_swap())).is_none(),
+            "real two-axis xpad cannot pass existing four-stick launch guard");
+        let unknown = m53f_pad_summary(M53F_GUID, None, M53F_FULL);
+        let mut legacy = unknown.clone();
+        legacy.sdl_mapping_evidence.clear();
+        let unknown_val = m53f_child_value(unknown, None, Some(m53f_swap())).unwrap();
+        assert_eq!(m53f_child_value(legacy, None, Some(m53f_swap())).as_deref(), Some(unknown_val.as_str()));
+        assert!(unknown_val.contains("righttrigger:-a5~") && unknown_val.contains("dpup:h0.1"));
+    }
+
+    #[test]
+    fn m53f_inherited_guid_removal_and_on_demand_keep_the_matching_proof() {
+        use crate::pads::ControllerFamily;
+        let mut summary = m53f_pad_summary(M53F_GUID, Some("3003f"), M53F_FULL);
+        let other_guid = "030000005e0400008e02000015010000";
+        let limited = m53f_pad_summary(other_guid, Some("1b"), M53F_LIMITED);
+        summary.total += 1; summary.xbox_enabled += 1;
+        summary.record_sdl_linux_mapping(&limited.sdl_mappings[0], ControllerFamily::Xbox, &limited.sdl_mapping_evidence[0]);
+        let inherited = format!("{M53F_GUID},Manual inherited,a:b9,platform:Linux,");
+        let output = m53f_child_value(summary.clone(), Some(&inherited), Some(m53f_swap())).unwrap();
+        let mut lines = output.lines();
+        assert_eq!(lines.next(), Some(inherited.as_str()));
+        let remapped = lines.next().unwrap();
+        assert_eq!(lines.next(), None);
+        assert!(remapped.starts_with(other_guid));
+        assert!(remapped.contains("b:b1") && remapped.contains("a:b0"));
+        assert!(!remapped.contains("righttrigger:") && !remapped.contains("dpup:"));
+        assert!(limited.sdl_mapping_evidence[0].validate_launch_line(remapped).is_ok());
+
+        // Explicit child env, including a user mapping for this GPIO-like
+        // synthetic ID, takes precedence without consulting the layout provider.
+        let mut cmd = std::process::Command::new("m53f-synthetic-never-spawned");
+        cmd.env(SDL_MAPPING, &inherited);
+        apply_launch_mapping_env(&mut cmd, &super::super::UserOptions::default(), summary, 1,
+            &crate::pads::FamilyToggles::default(), || panic!("explicit mapping"), |_| panic!("explicit mapping"));
+        assert_eq!(command_value(&cmd, SDL_MAPPING).flatten().and_then(std::ffi::OsStr::to_str), Some(inherited.as_str()));
+    }
+
+    #[test]
+    fn m53f_conflicting_same_line_or_misaligned_evidence_cannot_fall_back_to_guid() {
+        use crate::pads::{ControllerFamily, SdlMappingEvidence};
+        // Different actual axis inventories can legitimately sanitize to the same
+        // current line (ABS code 6 is not one of our standard logical outputs).
+        let raw = "a:b1,b:b0,x:b3,y:b2,leftx:a0,lefty:a1,rightx:-a2~,righty:a3";
+        let mut summary = m53f_pad_summary(M53F_GUID, Some("1b"), raw);
+        let other = m53f_pad_summary(M53F_GUID, Some("5b"), raw);
+        assert_eq!(summary.sdl_mappings, other.sdl_mappings);
+        assert_ne!(summary.sdl_mapping_evidence, other.sdl_mapping_evidence);
+        // Two matching rows with the same actual proof deduplicate normally.
+        let identical = summary.sdl_mapping_evidence[0].clone();
+        let line = summary.sdl_mappings[0].clone();
+        summary.record_sdl_linux_mapping(&line, ControllerFamily::Xbox, &identical);
+        assert_eq!(summary.sdl_mapping_evidence, [identical]);
+        summary.record_sdl_linux_mapping(&other.sdl_mappings[0], ControllerFamily::Xbox, &other.sdl_mapping_evidence[0]);
+        assert_eq!(summary.sdl_mappings.len(), 1);
+        assert!(summary.sdl_mapping_evidence[0].launch_line(&summary.sdl_mappings[0]).is_none());
+        assert!(m53f_child_value(summary.clone(), None, Some(m53f_swap())).is_none());
+        let different_same_guid = m53f_pad_summary(M53F_GUID, Some("3003f"), M53F_FULL);
+        let rows = [summary.sdl_mappings[0].clone(), different_same_guid.sdl_mappings[0].clone()];
+        let evidence = [summary.sdl_mapping_evidence[0].clone(), SdlMappingEvidence::default()];
+        assert!(merge_with_evidence("".as_ref(), &rows, &evidence).is_none());
+        let same = [different_same_guid.sdl_mappings[0].clone(), different_same_guid.sdl_mappings[0].clone()];
+        let different_proofs = [different_same_guid.sdl_mapping_evidence[0].clone(), SdlMappingEvidence::default()];
+        assert!(merge_with_evidence("".as_ref(), &same, &different_proofs).is_none(),
+            "identical text after repair must not hide differing live capability evidence");
+        let mut invalid = different_same_guid;
+        invalid.sdl_mapping_evidence.push(SdlMappingEvidence::default());
+        let mut cmd = std::process::Command::new("m53f-synthetic-never-spawned");
+        apply_launch_mapping_env(&mut cmd, &super::super::UserOptions::default(), invalid, 1,
+            &crate::pads::FamilyToggles::default(), || panic!("misaligned evidence"), |_| panic!("misaligned evidence"));
+        assert_eq!(command_value(&cmd, SDL_MAPPING), None);
+    }
+
+    #[test]
+    fn m53f_final_filter_selects_proof_by_original_index_and_rejects_invalid_physical_source() {
+        use crate::pads::ControllerFamily;
+        let mut summary = m53f_pad_summary(M53F_GUID, Some("1b"), M53F_LIMITED);
+        // This other device is not a standard vendor GUID; its mapping remains
+        // eligible even without a per-game remap. The first row must not donate
+        // its limited layout to the second row when on-demand removes it.
+        let other = m53f_pad_summary("03000000790000000600000014010000", Some("3003f"), M53F_FULL);
+        summary.total += 1; summary.non_xbox_enabled += 1;
+        summary.record_sdl_linux_mapping(&other.sdl_mappings[0], ControllerFamily::Generic, &other.sdl_mapping_evidence[0]);
+        let emitted = m53f_child_value(summary.clone(), None, None).unwrap();
+        assert_eq!(emitted, other.sdl_mappings[0]);
+        assert!(emitted.contains("righttrigger:-a5~") && emitted.contains("dpup:h0.1"));
+        let limited = &summary.sdl_mappings[0];
+        let fabricated = limited.replace("platform:Linux,", "righttrigger:a5,dpup:h0.1,platform:Linux,");
+        // Generic launch syntax alone would accept both canonical-looking
+        // fields. The independent actual-capability guard must reject them.
+        assert!(super::super::validate_candidate_sdl_mapping(&fabricated).is_ok());
+        assert!(merge_with_evidence("".as_ref(), &[fabricated], &summary.sdl_mapping_evidence[..1]).is_none());
+    }
+
 }

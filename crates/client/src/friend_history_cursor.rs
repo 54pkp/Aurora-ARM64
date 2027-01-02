@@ -281,3 +281,67 @@ mod tests {
     }
 
 }
+
+// M53A: a latest refresh can shift the cut within the same second.
+// Exercise the actual dual-reader transition with a one-row advancing page,
+// then a server reply containing only the inclusive boundary.
+#[cfg(test)]
+mod m53a_shifted_same_second_cut {
+    use super::*;
+
+    #[test]
+    fn moving_recent_cut_retires_inflight_older_and_singletons_advance_exactly_once() {
+        let (mut actor, mut view) = (Window::default(), Window::default());
+        let first = actor.recent(10, 4, 20, 1).unwrap();
+        assert!(view.observe(first));
+        for w in [&mut actor, &mut view] {
+            assert_eq!(w.finish(first, Some((80, 4)), true, true), Some(true));
+        }
+        let former = view.at((80, 4)).unwrap();
+        let old = actor.older(former, 2).unwrap();
+        assert!(view.observe(old));
+        let refresh = actor.recent(10, 4, 20, 3).unwrap();
+        assert!(view.observe(refresh));
+        for w in [&mut actor, &mut view] {
+            assert_eq!(w.finish(refresh, Some((80, 7)), true, true), Some(true));
+            assert_eq!(w.view(), (Some((80, 7)), true, None));
+            assert!(w.older(former, 4).is_none());
+        }
+        let current = view.at((80, 7)).unwrap();
+        let singleton = actor.older(current, 4).unwrap();
+        assert!(view.observe(singleton));
+        for w in [&mut actor, &mut view] {
+            // A previous visit arrives after the newly admitted older page.
+            assert_eq!(w.finish(old, Some((80, 1)), false, true), None);
+            assert!(w.pending(singleton));
+            assert_eq!(w.finish(singleton, Some((80, 6)), true, true), Some(true));
+            assert_eq!(w.view(), (Some((80, 6)), true, None));
+            assert!(w.older(current, 5).is_none());
+        }
+        let next = actor.older(view.at((80, 6)).unwrap(), 5).unwrap();
+        assert!(view.observe(next));
+        for w in [&mut actor, &mut view] {
+            // The decoder strips a repeated inclusive boundary. A nonterminal
+            // empty page is a failed attempt, not a successful new cursor.
+            assert_eq!(w.finish(next, None, true, true), Some(false));
+            assert_eq!(w.view(), (Some((80, 6)), true, Some(5)));
+            assert_eq!(w.revision(), Some(4));
+            assert_eq!(w.finish(next, None, false, true), None);
+        }
+        let retry = actor.older(view.at((80, 6)).unwrap(), 6).unwrap();
+        assert!(view.observe(retry));
+        for w in [&mut actor, &mut view] {
+            // A single genuinely older row in the same second is not empty.
+            assert_eq!(w.finish(retry, Some((80, 5)), true, true), Some(true));
+            assert_eq!(w.view(), (Some((80, 5)), true, None));
+        }
+        let front = view.at((80, 5)).unwrap();
+        let end = actor.older(front, 7).unwrap();
+        assert!(view.observe(end));
+        for w in [&mut actor, &mut view] {
+            assert_eq!(w.finish(end, None, false, true), Some(true));
+            assert_eq!(w.view(), (Some((80, 5)), false, None));
+            assert!(w.older(front, 8).is_none());
+        }
+    }
+}

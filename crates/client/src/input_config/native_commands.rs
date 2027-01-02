@@ -158,6 +158,105 @@ mod tests {
     }
 
     #[test]
+    fn m53a_command_bank_middle_delete_and_reorder_isolated_from_other_set_and_manual_mapping() {
+        use crate::input_config::{BindingChoice, NativeBindingGroup};
+        use NativeSource as S;
+        use NativeTarget as T;
+
+        let scope = |name: &str, index| serde_json::json!({
+            "scope_version": 2, "owner": model::account_to_steam_id(7), "login_epoch": 2, "account": 7,
+            "game": 42, "choice": BindingChoice::Auto, "layout_sha256": "b".repeat(64),
+            "copy_sha256": "c".repeat(64), "set": name, "index": index,
+            "device":{"backend":"SDL3","id":"fixture","generation":3,"epoch":"fixture","vendor":1,"product":2}
+        });
+        let walk = scope("Walk", 0);
+        let wheel = scope("Wheel", 2);
+        let command = |id, target, chord| NativeCommand {
+            id, target, activator: NativeActivator::DoublePress { window_ms: 250 }, subcommands: vec![chord]
+        };
+        let a = command(10, T::A, T::Lt);
+        let b = command(20, T::B, T::Rt);
+        let c = command(30, T::A, T::Y);
+        // Equal target labels and command IDs in a different verified action
+        // set are not a key into this bank.
+        let other = NativeCommandProgram { commands: vec![command(20, T::B, T::X), command(10, T::A, T::Rb)] };
+        let mut groups = vec![];
+        for (set, program, manual) in [
+            (&walk, NativeCommandProgram { commands: vec![a.clone(), b.clone(), c.clone()] }, T::X),
+            (&wheel, other.clone(), T::Y),
+        ] {
+            assert!(NativeBindingGroup::set(42, &mut groups, set, S::LeftStickClick, Some(manual)));
+            assert!(NativeBindingGroup::set_commands(42, &mut groups, set, S::RightPadUp,
+                NativeCommandEdit::Program(program)));
+        }
+        let before = groups.clone();
+        let edited = NativeCommandProgram { commands: vec![c.clone(), a.clone()] };
+        assert!(NativeBindingGroup::set_commands(42, &mut groups, &walk, S::RightPadUp,
+            NativeCommandEdit::Program(edited.clone())));
+        // Serialized source-layout reload: do not reindex IDs by current row.
+        let wire = serde_json::to_string(&groups).unwrap();
+        let mut loaded: Vec<NativeBindingGroup> = serde_json::from_str(&wire).unwrap();
+        assert!(NativeBindingGroup::validate(42, &loaded));
+        assert_eq!(loaded, groups);
+        let own = loaded.iter().find(|g| g.scope == walk).unwrap();
+        let program = &own.commands[&S::RightPadUp];
+        assert_eq!(program.commands, [c, a]);
+        assert_eq!(program.commands.iter().map(|cmd| cmd.id).collect::<Vec<_>>(), [30, 10]);
+        assert!(!program.has_target(T::B) && !program.has_target(T::Rt));
+        assert!(program.has_target(T::Lt) && program.has_target(T::Y));
+        assert_eq!(own.entries.get(&S::LeftStickClick), Some(&T::X));
+        let other_group = loaded.iter().find(|g| g.scope == wheel).unwrap();
+        assert_eq!(other_group, before.iter().find(|g| g.scope == wheel).unwrap());
+        assert_eq!(other_group.commands[&S::RightPadUp], other);
+        assert_eq!(other_group.entries.get(&S::LeftStickClick), Some(&T::Y));
+        let saved = loaded.clone();
+        // Neither stale simple picker nor invalid duplicate can overwrite the
+        // program or another scope's manual binding, even after reload.
+        assert!(!NativeBindingGroup::set(42, &mut loaded, &walk, S::RightPadUp, Some(T::B)));
+        let invalid = NativeCommandProgram { commands: vec![edited.commands[0].clone(), edited.commands[0].clone()] };
+        assert!(!NativeBindingGroup::set_commands(42, &mut loaded, &walk, S::RightPadUp,
+            NativeCommandEdit::Program(invalid)));
+        assert_eq!(loaded, saved);
+        // Inherit is explicit and scoped to one source, unlike deletion of a
+        // program's middle row; it cannot remove a separate manual mapping.
+        assert!(NativeBindingGroup::set_commands(42, &mut loaded, &walk, S::RightPadUp, NativeCommandEdit::Inherit));
+        assert_eq!(loaded.iter().find(|g| g.scope == walk).unwrap().entries.get(&S::LeftStickClick), Some(&T::X));
+        assert_eq!(loaded.iter().find(|g| g.scope == wheel), saved.iter().find(|g| g.scope == wheel));
+    }
+
+    #[test]
+    fn m53a_raw_layout_reload_reorders_presets_without_accepting_old_neighbour_or_duplicate_key() {
+        use crate::input_config::LayoutDocument;
+        let old = LayoutDocument::parse(r#""controller_mappings" {
+            "preset" { "name" "Walk" "id" "10" }
+            "preset" { "name" "Middle" "id" "20" }
+            "preset" { "name" "Wheel" "id" "30" }
+        }"#).unwrap();
+        assert!(unique_program_preset_at(&old, "Walk", 0));
+        assert!(unique_program_preset_at(&old, "Middle", 1));
+        assert!(unique_program_preset_at(&old, "Wheel", 2));
+        let reloaded = LayoutDocument::parse(r#""controller_mappings" {
+            "preset" { "name" "Wheel" "id" "30" }
+            "preset" { "name" "Walk" "id" "10" }
+        }"#).unwrap();
+        assert!(!unique_program_preset_at(&reloaded, "Walk", 0), "old row is now Wheel");
+        assert!(!unique_program_preset_at(&reloaded, "Wheel", 2), "deleted middle changed index");
+        assert!(!unique_program_preset_at(&reloaded, "Middle", 1), "removed preset cannot use neighbour");
+        assert!(unique_program_preset_at(&reloaded, "Wheel", 0));
+        assert!(unique_program_preset_at(&reloaded, "Walk", 1));
+        // Repeated raw preset key is ambiguous even though a row exists at
+        // the requested index; different case or a layer alias is not fresh identity.
+        for raw in [
+            r#""controller_mappings" { "preset" { "name" "Walk" } "preset" { "name" "Walk" } }"#,
+            r#""controller_mappings" { "preset" { "name" "Walk" } "preset" { "name" "walk" } }"#,
+            r#""controller_mappings" { "preset" { "name" "Walk" } "action_layers" { "Walk" {} } }"#,
+        ] {
+            let doc = LayoutDocument::parse(raw).unwrap();
+            assert!(!unique_program_preset_at(&doc, "Walk", 0), "{raw}");
+        }
+    }
+
+    #[test]
     fn w52_native_command_decode_rejects_unknown_target_limits_and_duplicate_ids() {
         let command = NativeCommand { id: 1, target: NativeTarget::A,
             activator: NativeActivator::LongPress { hold_ms: 300 }, subcommands: vec![NativeTarget::B] };

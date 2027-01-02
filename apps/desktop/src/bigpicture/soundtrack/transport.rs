@@ -989,30 +989,6 @@ impl OutputMonitor {
 // Called only after the private peer proved a natural EOF and the source stamp
 // was rechecked. A preflight refusal left the old child installed, so this EOF
 // is terminal readback for that exact skip, even though no playing clock exists.
-fn arbitrate_natural_eof(
-    active: &mut Active, token: u64, grant: &Grant, generation: u64, now: ClockStamp,
-) -> (bool, Option<SettingChange>) {
-    if active.token != token || &active.grant != grant
-        || active.latest_generation != Some(generation)
-        || active.closed_generation == Some(generation)
-    {
-        return (false, None);
-    }
-    if let Some((ticket, rejected_at)) = active.rejected_skip
-        && ticket.generation == generation
-        && now.fresh_since(rejected_at)
-        && now.fresh_since(active.grant_seen_at)
-    {
-        // retire_ticket checks the exact pending press. This cannot settle a
-        // newer press or any startup failure after the child handoff.
-        active.retire_ticket(token, grant, ticket);
-    }
-    active.retire_started_for_eof(token, grant, generation);
-    let plan_change = active.take_unstarted_plan_change_for_eof(token, grant, generation, now);
-    let defer = active.defer_album_end_for_skip(token, grant, generation, now);
-    (defer, plan_change)
-}
-
 struct Playing {
     token: u64,
     grant: Grant,
@@ -1083,7 +1059,9 @@ impl Playing {
             output: OutputMonitor::new(ClockStamp::now()),
         })
     }
-    fn advance(self, s: &Shared) -> io::Result<Option<Self>> {
+    fn advance(
+        self, s: &Shared, start_paused: bool, now: impl FnOnce() -> ClockStamp,
+    ) -> io::Result<Option<Self>> {
         let Some(idx) = self.plan.after(self.intent, self.idx) else {
             return Ok(None);
         };
@@ -1091,7 +1069,7 @@ impl Playing {
             let mut slot = s.lock().map_err(|_| denied())?;
             if !slot.as_mut().is_some_and(|a| {
                 a.latest_generation==Some(self.generation)
-                    && a.claim_album_end(self.token, &self.grant, ClockStamp::now())
+                    && a.claim_natural_eof(self.token, &self.grant, self.generation, start_paused, now())
             }) {
                 return Ok(None);
             }
@@ -1100,7 +1078,32 @@ impl Playing {
         // The outgoing entry and the immediate successor must still belong
         // to this pinned list. select revalidates the next file; no skip/rescan.
         self.album.verify_source(&self.grant.root, &self.album.tracks[self.idx])?;
-        Self::select(s, self.token, self.grant, self.album, idx, self.intent, true, false, self.plan, self.mix).map(Some)
+        Self::select(s, self.token, self.grant, self.album, idx, self.intent, true, start_paused, self.plan, self.mix).map(Some)
+    }
+
+    // No peer/media access here until advance has rechecked the exact grant
+    // and closed the old generation. The clock is sampled at each boundary.
+    fn finish_natural_eof(
+        mut self, s: &Shared, clock: impl Fn() -> ClockStamp,
+    ) -> io::Result<Option<Self>> {
+        let now = clock();
+        let (action, plan_change) = {
+            let mut slot = s.lock().map_err(|_| denied())?;
+            slot.as_mut().map_or((NaturalEofAction::Stop, None), |active| {
+                active.arbitrate_natural_eof(self.token, &self.grant, self.generation, now)
+            })
+        };
+        if let Some(change) = plan_change {
+            apply_plan_setting(&mut self.plan, self.intent, self.idx, change);
+        }
+        match action {
+            NaturalEofAction::DeferSkip => {
+                // Preserve the exact queued manual skip for the same worker.
+                Ok(Some(self))
+            }
+            NaturalEofAction::Advance { start_paused } => self.advance(s, start_paused, clock),
+            NaturalEofAction::Stop => Ok(None),
+        }
     }
 
     // Paused seek past the last frame under --keep-open=no ends only the old
@@ -1142,24 +1145,7 @@ impl Playing {
             PlaybackRead::PausedSeekEof => {
                 return self.reload_paused_after_seek_eof(s, None).map(Some);
             }
-            PlaybackRead::Eof => {
-                let now = ClockStamp::now();
-                let (defer, plan_change) = {
-                    let mut slot = s.lock().map_err(|_| denied())?;
-                    slot.as_mut().map_or((false, None), |active| {
-                        arbitrate_natural_eof(active, self.token, &self.grant, self.generation, now)
-                    })
-                };
-                if let Some(change) = plan_change {
-                    apply_plan_setting(&mut self.plan, self.intent, self.idx, change);
-                }
-                if defer {
-                    // The original command is already queued. Let the same
-                    // worker consume it normally; do not send or retarget it.
-                    return Ok(Some(self));
-                }
-                return self.advance(s);
-            }
+            PlaybackRead::Eof => return self.finish_natural_eof(s, ClockStamp::now),
         };
         self.output.observe_state(read.is_some(), output_absent, ClockStamp::now(), || {
             self.player.pause(true)
@@ -1226,6 +1212,11 @@ impl Playing {
                     a.transport_write_current(this.token, &this.grant, ticket, ClockStamp::now())
                 })) {
                     return Ok(this);
+                }
+                match this.player.events.end_state(ClockStamp::now())? {
+                    PlaybackEnd::Eof => return Ok(this), // update owns the exact terminal handoff
+                    PlaybackEnd::PausedSeekEof => return Err(denied()),
+                    PlaybackEnd::None => {}
                 }
                 let accepted = this.player.pause(action == Transport::Pause)?;
                 if !accepted {

@@ -1052,4 +1052,156 @@ mod tests {
         assert_eq!(restored.face_layout, FaceButtonLayout::XboxABXY);
         assert_eq!(restored.glyph_override, None);
     }
+
+    #[test]
+    fn w53_target_preview_roundtrip_keeps_face_policy_and_canonical_prompts() {
+        let faces = [FaceButton::South, FaceButton::East, FaceButton::West, FaceButton::North];
+        let expected = [("South", "East"), ("East", "South"), ("West", "North"), ("North", "West")];
+        for original in EmulatedDevice::ALL {
+            for alternative in EmulatedDevice::ALL.into_iter().filter(|&target| target != original) {
+                for swapped in [false, true] {
+                    for glyph_override in [None, Some(GlyphSet::PlayStation), Some(GlyphSet::Nintendo)] {
+                        let mut committed = EmulationProfile::for_device(original);
+                        committed.name = "Synthetic mapping preview".into();
+                        committed.gyro.mode = GyroRoutingMode::Mouse;
+                        committed.rumble_enabled = false;
+                        committed.face_layout = if swapped { FaceButtonLayout::NintendoABXY }
+                            else { FaceButtonLayout::XboxABXY };
+                        committed.glyph_override = glyph_override;
+                        let encoded = serde_json::to_string(&committed).unwrap();
+                        let before = committed.to_inputplumber_descriptor().unwrap();
+                        let mut preview = committed.clone();
+
+                        for target in [alternative, alternative, original, alternative, original] {
+                            // A target-only review does not toggle, infer or
+                            // regenerate the saved face convention or glyph override.
+                            preview.target = target;
+                            let desc = preview.to_inputplumber_descriptor().unwrap();
+                            let labels = preview.effective_glyph_labels();
+                            let expected_glyphs = glyph_override.unwrap_or(match target {
+                                EmulatedDevice::DeckUhid => GlyphSet::SteamDeck,
+                                EmulatedDevice::XboxSeries | EmulatedDevice::Xbox360 => GlyphSet::Xbox,
+                                EmulatedDevice::DualSense => GlyphSet::PlayStation,
+                            });
+                            let names = match expected_glyphs {
+                                GlyphSet::Xbox | GlyphSet::SteamDeck => ["A", "B", "X", "Y"],
+                                GlyphSet::PlayStation => ["Cross", "Circle", "Square", "Triangle"],
+                                GlyphSet::Nintendo => ["B", "A", "Y", "X"],
+                            };
+                            assert_eq!([labels.south, labels.east, labels.west, labels.north], names);
+                            assert_eq!(desc.glyph_set, expected_glyphs.steam_input_key());
+                            assert_eq!(desc.target_device, target.inputplumber_target_id());
+                            assert_eq!((desc.usb_vendor_id, desc.usb_product_id), target.usb_vid_pid());
+                            assert_eq!(desc.face_layout_swapped, swapped);
+                            assert_eq!(preview.face_layout, committed.face_layout);
+                            assert_eq!(preview.glyph_override, glyph_override);
+                            assert_eq!(preview.gyro, committed.gyro);
+                            assert_eq!(preview.rumble_enabled, committed.rumble_enabled);
+                            assert_eq!(preview.enable_back_paddles, committed.enable_back_paddles);
+                            assert_eq!(desc.button_mappings, before.button_mappings);
+                            if swapped {
+                                assert_eq!(desc.button_mappings.iter().map(|m| (m.source.as_str(), m.target.as_str())).collect::<Vec<_>>(),
+                                    expected);
+                                assert_eq!(faces.map(|face| preview.face_layout.remap_face(face)),
+                                    [faces[1], faces[0], faces[3], faces[2]]);
+                            } else {
+                                assert!(desc.button_mappings.is_empty());
+                                assert_eq!(faces.map(|face| preview.face_layout.remap_face(face)), faces);
+                            }
+                            let json = desc.to_pretty_json().unwrap();
+                            assert_eq!(serde_json::from_str::<InputPlumberTargetDescriptor>(&json).unwrap(), desc);
+                            assert_eq!(serde_json::to_string(&committed).unwrap(), encoded);
+                        }
+                        assert_eq!(preview, committed);
+                        assert_eq!(preview.to_inputplumber_descriptor().unwrap(), before);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w53_manual_physical_mapping_and_key_overrides_survive_target_preview_and_one_swap() {
+        use super::super::sdl_mapping::{opened_button_rows, repair_sdl_mapping_line};
+        use crate::{Control, LayoutDocument, Output};
+        use FaceButton::{South, East, West, North};
+
+        // Same synthetic physical pad, not derived from the emulated target.
+        // Both button pairs are deliberately reversed in its actual SDL map.
+        let source = "030000005e0400008e02000014010000,Synthetic pad,a:b1,b:b0,x:b3,y:b2,back:b6,guide:b8,start:b7,leftstick:b9,rightstick:b10,leftshoulder:b4,rightshoulder:b5,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a3,righty:a4,lefttrigger:a2,righttrigger:a5,platform:Linux,";
+        let initial = opened_button_rows(source, |_| true);
+        let face_rows = [("a", "b1"), ("b", "b0"), ("x", "b3"), ("y", "b2")];
+        for (logical, physical) in face_rows {
+            assert!(initial.iter().any(|(key, token)| *key == logical && token == physical));
+        }
+        let mut document = LayoutDocument::automatic();
+        document.set_binding(Control::A, &Output::Key(0x4b)); // K
+        document.set_binding(Control::B, &Output::Pad(Control::Y));
+        document.set_binding(Control::X, &Output::MouseButton(3));
+        document.set_binding(Control::Y, &Output::Pad(Control::LB));
+        let original_vdf = document.write();
+        let original_bindings = document.overrides().collect::<Vec<_>>();
+        let physical_order = ["b0", "b1", "b2", "b3"];
+        let initial_controls = [East, South, North, West];
+        let expected_off = [Output::Pad(Control::Y), Output::Key(0x4b), Output::Pad(Control::LB), Output::MouseButton(3)];
+        let expected_on = [Output::Key(0x4b), Output::Pad(Control::Y), Output::MouseButton(3), Output::Pad(Control::LB)];
+        let logical_to_control = |face| match face {
+            South => Control::A, East => Control::B, West => Control::X, North => Control::Y
+        };
+        let bit = |face| match face { South => 0x1000, East => 0x2000, West => 0x4000, North => 0x8000 };
+
+        for origin in EmulatedDevice::ALL {
+            for destination in EmulatedDevice::ALL.into_iter().filter(|&target| target != origin) {
+                for swapped in [false, true] {
+                    let mut preview = EmulationProfile::for_device(origin).with_nintendo_face_swap(swapped);
+                    preview.gyro.mode = GyroRoutingMode::Mouse; // valid on every model
+                    let first = preview.to_inputplumber_descriptor().unwrap();
+
+                    for target in [destination, destination, origin] {
+                        preview.target = target;
+                        let desc = preview.to_inputplumber_descriptor().unwrap();
+                        assert_eq!(desc.button_mappings, first.button_mappings);
+                        assert_eq!(desc.face_layout_swapped, swapped);
+                        let repaired = repair_sdl_mapping_line(source);
+                        assert_eq!(repaired.as_ref(), source, "a healthy custom pad mapping may not be normalized");
+                        let rows = opened_button_rows(repaired.as_ref(), |_| true);
+                        assert_eq!(rows, initial);
+                        let readback = LayoutDocument::parse(&document.write()).unwrap();
+                        assert_eq!(readback.write(), original_vdf);
+                        assert_eq!(readback.overrides().collect::<Vec<_>>(), original_bindings);
+                        let map = readback.legacy_map();
+
+                        for (i, token) in physical_order.iter().enumerate() {
+                            let logical = rows.iter().find(|(_, binding)| binding.as_str() == *token).unwrap().0;
+                            let input = match logical { "a" => South, "b" => East, "x" => West, "y" => North, _ => unreachable!() };
+                            assert_eq!(input, initial_controls[i]);
+                            let mapped = preview.face_layout.remap_face(input);
+                            let mask = preview.face_layout.remap_xinput_mask(bit(input) | 0x0401);
+                            assert_eq!(mask, bit(mapped) | 0x0401);
+                            let current = map.0.get(&logical_to_control(mapped)).unwrap();
+                            let expected = if swapped { &expected_on[i] } else { &expected_off[i] };
+                            assert_eq!(current.as_slice(), std::slice::from_ref(expected),
+                                "synthetic physical button {token} must pass through exactly one face permutation");
+                        }
+                    }
+                    assert_eq!(preview.to_inputplumber_descriptor().unwrap(), first);
+                    assert_eq!(document.write(), original_vdf);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w53_face_mask_remapping_is_a_lossless_permutation_for_every_u16_mask() {
+        for mask in 0..=u16::MAX {
+            let expected = (mask & 0x0fff) | ((mask & 0x5000) << 1) | ((mask & 0xa000) >> 1);
+            assert_eq!(FaceButtonLayout::XboxABXY.remap_xinput_mask(mask), mask);
+            let once = FaceButtonLayout::NintendoABXY.remap_xinput_mask(mask);
+            assert_eq!(once, expected);
+            assert_eq!(once & 0x0fff, mask & 0x0fff);
+            assert_eq!(once.count_ones(), mask.count_ones());
+            assert_eq!(FaceButtonLayout::NintendoABXY.remap_xinput_mask(once), mask);
+        }
+    }
+
 }

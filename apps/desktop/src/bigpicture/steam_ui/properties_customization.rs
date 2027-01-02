@@ -340,7 +340,41 @@ impl SortNameNativeIme {
         }
         let mut committed = String::new();
         ctx.input_mut(|input| {
-            let physical = allowed && input.events.iter().any(is_physical_sort_mutation);
+            // This private field has no surrounding-text contract. A replacement
+            // packet cannot safely be interpreted as an insertion, even when
+            // Commit arrives before DeleteSurrounding in the same native frame.
+            let replacement = input.events.iter().any(|event|
+                matches!(event, Event::Ime(ImeEvent::DeleteSurrounding { .. })));
+            if replacement {
+                self.preedit = SortNamePreedit::None;
+                self.preview.clear();
+                self.preview_active = 0..0;
+            }
+            // Native backends can mirror a Commit as an adjacent Text event.
+            // Retired commits must not fall through to the ordinary editor as
+            // literal text; unrelated physical edits still retain their path.
+            let mut echoes = Vec::new();
+            let mut i = 0;
+            while let (Some(first), Some(second)) = (input.events.get(i), input.events.get(i+1)) {
+                let echo = match (first, second) {
+                    (Event::Text(literal), Event::Ime(ImeEvent::Commit(word))) if literal == word => Some(i),
+                    (Event::Ime(ImeEvent::Commit(word)), Event::Text(literal)) if literal == word => Some(i+1),
+                    _ => None,
+                };
+                if let Some(echo) = echo {
+                    echoes.push(echo);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            let mut ordinal = 0;
+            input.events.retain(|_| {
+                let keep = echoes.binary_search(&ordinal).is_err();
+                ordinal += 1;
+                keep
+            });
+            let physical = allowed && !replacement && input.events.iter().any(is_physical_sort_mutation);
             // If an earlier batch already cleared the preview, independent
             // physical editing wins even when the stale Commit arrives first
             // in this batch. Enter is reserved separately and is not an edit.
@@ -362,7 +396,7 @@ impl SortNameNativeIme {
                 claimed = true;
                 match ime {
                     ImeEvent::Preedit { text, active_range_chars } if !text.is_empty() => {
-                        if allowed && (!owed || self.preedit != SortNamePreedit::None) {
+                        if allowed && !replacement && (!owed || self.preedit != SortNamePreedit::None) {
                             self.preedit = SortNamePreedit::Live;
                             (self.preview, self.preview_active) =
                                 sort_preedit_preview(text, active_range_chars.as_ref());
@@ -378,7 +412,7 @@ impl SortNameNativeIme {
                     ImeEvent::Commit(text) => {
                         // A current word may legitimately clear its preview just
                         // before Commit. A bare or retired tail has no owner.
-                        if self.accepts_commit(allowed) {
+                        if self.accepts_commit(allowed && !replacement) {
                             accepted_commit = true;
                             committed.push_str(text);
                         } else {
@@ -393,7 +427,8 @@ impl SortNameNativeIme {
                         self.preview.clear();
                         owed = false;
                     }
-                    // This field provides no surrounding text to the platform.
+                    // The whole replacement frame was fenced above; no delete,
+                    // insertion, physical edit, or Apply may escape this batch.
                     ImeEvent::DeleteSurrounding { .. } => {}
                 }
                 false
@@ -2498,4 +2533,122 @@ mod tests {
         assert!(normalized("no\tcontrol").is_none());
         assert!(normalized("no\nline").is_none());
     }
+
+    #[test]
+    fn m53a_sort_name_surrounding_replacement_cannot_be_inserted_or_apply() {
+        use egui::{Event, ImeEvent, Key, Modifiers};
+        for delete_first in [false, true] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut ime = SortNameNativeIme::default();
+            let mut ed = ime_editor((7, 3, 42, 1, 0), &format!("{}👩‍💻尾", "界".repeat(MAX_CHARS - 7)));
+            let original = ed.draft.clone();
+            ed.keyboard.caret = MAX_CHARS - 7;
+            let caret = ed.keyboard.caret;
+            m44d_native_batch(&ctx, &mut textures, &mut ime, vec![], true);
+            m44d_native_batch(&ctx, &mut textures, &mut ime, vec![sort_preedit("ni")], true);
+            let word = "你😀";
+            let mut events = vec![
+                Event::Ime(ImeEvent::DeleteSurrounding { before_chars: 1, after_chars: 1 }),
+                Event::Ime(ImeEvent::Commit(word.into())),
+            ];
+            if !delete_first { events.reverse(); }
+            events.extend([Event::Text(word.into()), Event::Key {
+                key: Key::Backspace, physical_key: Some(Key::Backspace),
+                pressed: true, repeat: false, modifiers: Modifiers::NONE,
+            }, sort_enter(true)]);
+            let got = m44d_native_batch(&ctx, &mut textures, &mut ime, events, true);
+            ed.native_commit_draft(&got.0);
+            assert_eq!(ed.draft, original);
+            assert_eq!(got, (String::new(), true, false, SortNameEnter::None));
+            assert_eq!(ed.keyboard.caret, caret);
+            assert!(!ed.invalid);
+            assert!(ime.preview.is_empty());
+            m44d_native_batch(&ctx, &mut textures, &mut ime, vec![sort_enter(false)], true);
+            // The next independent whole word has real capacity and remains
+            // local. Candidate Enter cannot save until a new confirmation.
+            m44d_native_batch(&ctx, &mut textures, &mut ime, vec![sort_preedit("xin")], true);
+            let good=m44d_native_batch(&ctx, &mut textures, &mut ime,
+                vec![Event::Ime(ImeEvent::Commit("新e\u{301}".into())),sort_enter(true)],true);
+            ed.native_commit_draft(&good.0);
+            assert_eq!(good.3, SortNameEnter::None);
+            assert_eq!(ed.draft, format!("{}新e\u{301}👩‍💻尾", "界".repeat(MAX_CHARS - 7)));
+            assert_eq!(ed.draft.chars().count(), MAX_CHARS);
+            assert_eq!(ed.keyboard.caret, caret+3);
+            m44d_native_batch(&ctx, &mut textures, &mut ime, vec![sort_enter(false)], true);
+            assert_eq!(m44d_native_batch(&ctx,&mut textures,&mut ime,vec![sort_enter(true)],true).3,
+                SortNameEnter::Apply);
+        }
+    }
+
+    #[test]
+    fn m53a_sort_name_delete_only_retires_preedit_before_delayed_commit() {
+        use egui::{Event, ImeEvent};
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut ime = SortNameNativeIme::default();
+        let blocked = (String::new(), true, false, SortNameEnter::None);
+        m44d_native_batch(&ctx,&mut textures,&mut ime,vec![],true);
+        m44d_native_batch(&ctx,&mut textures,&mut ime,vec![sort_preedit("jiu")],true);
+        assert_eq!(m44d_native_batch(&ctx,&mut textures,&mut ime,vec![
+            Event::Ime(ImeEvent::DeleteSurrounding { before_chars: 1, after_chars: 0 }),
+            sort_preedit("late"), sort_enter(true)],true),blocked);
+        assert_eq!(ime.preedit,SortNamePreedit::None);
+        assert!(ime.preview.is_empty());
+        assert_eq!(m44d_native_batch(&ctx,&mut textures,&mut ime,vec![
+            Event::Ime(ImeEvent::Commit("旧".into())),Event::Text("旧".into()),sort_enter(false)],true),blocked);
+        m44d_native_batch(&ctx,&mut textures,&mut ime,vec![sort_preedit("xin")],true);
+        assert_eq!(m44d_native_batch(&ctx,&mut textures,&mut ime,vec![
+            Event::Ime(ImeEvent::Commit("新".into())),sort_enter(true)],true),
+            ("新".into(),true,false,SortNameEnter::None));
+    }
+
+    #[test]
+    fn m53a_sort_name_rejected_replacement_does_not_replay_text_into_successor() {
+        use egui::{Event, ImeEvent};
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut old = SortNameNativeIme::default();
+        let blocked = (String::new(), true, false, SortNameEnter::None);
+        m44d_native_batch(&ctx,&mut textures,&mut old,vec![],true);
+        m44d_native_batch(&ctx,&mut textures,&mut old,vec![sort_preedit("old")],true);
+        let mut next=SortNameNativeIme::default();
+        m44d_native_batch(&ctx,&mut textures,&mut next,vec![],false);
+        assert_eq!(m44d_native_batch(&ctx,&mut textures,&mut next,vec![
+            Event::Ime(ImeEvent::DeleteSurrounding { before_chars: 2, after_chars: 1 }),
+            Event::Ime(ImeEvent::Commit("旧".into())),Event::Text("旧".into()),sort_enter(true)],true),
+            blocked);
+        assert_eq!(next.preedit,SortNamePreedit::None);
+        m44d_native_batch(&ctx,&mut textures,&mut next,vec![sort_enter(false)],true);
+        m44d_native_batch(&ctx,&mut textures,&mut next,vec![sort_preedit("xin")],true);
+        assert_eq!(m44d_native_batch(&ctx,&mut textures,&mut next,vec![
+            Event::Ime(ImeEvent::Commit("新".into())),sort_enter(true)],true),
+            ("新".into(),true,false,SortNameEnter::None));
+    }
+    #[test]
+    fn m53a_sort_name_retired_echo_filters_only_adjacent_equal_text() {
+        use egui::{Event, ImeEvent};
+        for text_first in [false, true] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut ime = SortNameNativeIme::default();
+            m44d_native_batch(&ctx,&mut textures,&mut ime,vec![],true);
+            m44d_native_batch(&ctx,&mut textures,&mut ime,vec![sort_preedit("jiu")],true);
+            m44d_native_batch(&ctx,&mut textures,&mut ime,vec![
+                Event::Ime(ImeEvent::DeleteSurrounding {before_chars:1,after_chars:0})
+            ],true);
+            let mut events=vec![Event::Ime(ImeEvent::Commit("旧".into())),Event::Text("旧".into())];
+            if text_first { events.reverse(); }
+            events.push(Event::Text("新😀".into()));
+            let mut output=ctx.run_ui(egui::RawInput{events,..Default::default()},|ui|{
+                let (words, claimed)=ime.take(ui.ctx(),true);
+                assert!(words.is_empty());
+                assert!(!claimed);
+                assert_eq!(ui.ctx().input(|i| i.events.clone()),vec![Event::Text("新😀".into())]);
+            });
+            textures.finish(&mut output);
+        }
+    }
+
+
 }

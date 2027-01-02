@@ -198,6 +198,7 @@ fn blotter_block(block: &str, when: &str) -> Option<Post> {
             };
             p.url = source.and_then(unique_status_link).unwrap_or_default();
             p.set_comment_count(own_control.and_then(comment_control_count));
+            p.set_like_count(status_like_count(status));
             // Keep an independent source witness only for the sole comment
             // control after this status's own body, never the header fallback
             // or a mimic inside user text. Do not grant authority from display metadata.
@@ -249,7 +250,7 @@ fn blotter_block(block: &str, when: &str) -> Option<Post> {
     // The review's helpful count is a different control from the activity
     // post's own social reactions. Never replace a reported review zero with
     // a later voters label, nor invent one vote from a name-only label.
-    if p.kind != PostKind::Review {
+    if !matches!(p.kind, PostKind::Review | PostKind::Status) {
         p.set_like_count(blotter_like_count(block));
     }
     if p.kind != PostKind::Status {
@@ -656,6 +657,46 @@ fn blotter_like_count(block: &str) -> Option<u32> {
     leading_labeled_count(&text(labels), &[" people rated this up", " person rated this up"])
 }
 
+/// A status can embed another card's vote summary in its body, or a quoted
+/// reply in its comment thread. Only an unambiguous own control after the
+/// complete status body is evidence. No body, no complete boundary, or
+/// multiple controls/labels means the count is unknown (including zero).
+fn status_like_count(status: &str) -> Option<u32> {
+    let (_, tag, start) = find_class(status, "blotter_userstatus_content")?;
+    let close = close_of(status, &tag, start);
+    let tail = status.get(close..)?.strip_prefix(&format!("</{tag}>"))?;
+    // Remove complete comment-thread regions, not just their headers. A
+    // rendered reply or a quote inside it cannot authorize the status count.
+    // Walk remaining slices once; malformed regions fail closed.
+    let mut own = String::with_capacity(tail.len());
+    let mut remaining = tail;
+    while let Some((open, tag, start)) = find_class(remaining, "blotter_comment_thread") {
+        own.push_str(&remaining[..open]);
+        own.push(' ');
+        let close = close_of(remaining, &tag, start);
+        remaining = remaining.get(close..)?.strip_prefix(&format!("</{tag}>"))?;
+    }
+    own.push_str(remaining);
+    if find_class(&own, "blotter_userstatus_content").is_some()
+        || find_class(&own, "blotter_userstatus").is_some()
+        || class_slices(&own, "blotter_control_container").len() != 1 {
+        return None;
+    }
+    let (_, tag, start) = find_class(&own, "blotter_control_container")?;
+    let close = close_of(&own, &tag, start);
+    own.get(close..)?.strip_prefix(&format!("</{tag}>"))?;
+    let control = own.get(start..close)?;
+    if class_slices(control, "blotter_voters_names").len() != 1 {
+        return None;
+    }
+    // Preserve the existing exact integer/label semantics, in particular an
+    // explicitly reported zero and the distinction from a name-only label.
+    let (_, tag, start) = find_class(control, "blotter_voters_names")?;
+    let close = close_of(control, &tag, start);
+    control.get(close..)?.strip_prefix(&format!("</{tag}>"))?;
+    leading_labeled_count(&text(control.get(start..close)?), &[" people rated this up", " person rated this up"])
+}
+
 fn leading_labeled_count(label: &str, suffixes: &[&str]) -> Option<u32> {
     let number = suffixes.iter().find_map(|suffix| label.strip_suffix(*suffix))?;
     exact_comment_number(number.trim())
@@ -838,4 +879,84 @@ fn w52_friend_thread_locator_uses_only_the_unique_same_author_status_control() {
     assert!(fixture(&conflict, "fixture body", &thread(&exact)).status_thread_source.is_none());
     assert!(fixture(&header, &thread(&exact), "").status_thread_source.is_none());
     assert!(fixture(&header, "fixture body", &format!("{}{}", thread(&exact), thread(&exact))).status_thread_source.is_none());
+}
+
+#[test]
+fn m53d_status_vote_count_requires_own_unique_control_after_body() {
+    let actor = model::account_to_steam_id(12);
+    let vote = |label: &str| format!(r#"<div class="blotter_control_container"><span class="blotter_voters_names">{label}</span></div>"#);
+    let own_zero = vote("0 people rated this up");
+    let own_positive = vote("7 people rated this up");
+    let quoted = vote("99 people rated this up");
+    let comment = |inside: &str| format!(r#"<div class="blotter_comment_thread">
+       <div class="blotter_viewallcomments_container"><a href="https://steamcommunity.com/profiles/{actor}/status/101">View all 2 comments</a></div>{inside}</div>"#);
+    let quote = |content: &str| format!(r#"<div class="blotter_userstatus"><div class="blotter_userstatus_content">quoted {content}</div></div>"#);
+    let wrap = |body: Option<&str>, tail: &str, outside: &str| {
+        let body = body.map(|content| format!(r#"<div class="blotter_userstatus_content">{content}</div>"#)).unwrap_or_default();
+        let html = format!(r#"<div class="blotter_day"><div class="blotter_day_header_date">Same day</div>
+            <div class="blotter_block" data-appid="42"><div class="blotter_userstatus">
+            <div class="blotter_author_block"><a data-miniprofile="12">Fixture</a> posted</div>
+            {body}{tail}</div>{outside}</div></div>"#);
+        let feed = parse_activity(&serde_json::json!({"success":true,"blotter_html":html}).to_string()).unwrap();
+        assert_eq!(feed.posts.len(), 1);
+        feed.posts.into_iter().next().unwrap()
+    };
+    let with_quoted_body = format!("plain quote {quoted}");
+    let nested_quote = quote(&quoted);
+    let two_controls = format!("{own_zero}{own_positive}");
+    let repeated_controls = format!("{own_zero}{own_zero}");
+    let two_labels = r#"<div class="blotter_control_container"><span class="blotter_voters_names">0 people rated this up</span>
+       <span class="blotter_voters_names">99 people rated this up</span></div>"#;
+    let double_body = format!(r#"<div class="blotter_userstatus_content">{quoted}</div>{own_zero}"#);
+    let comment_quote = comment(&quoted);
+    let own_and_comment_quote = format!("{comment_quote}{own_zero}");
+    let quote_only_tail = format!("{}{}", comment(""), own_zero);
+    let normal_comment = comment("");
+    let normal_zero = format!("{normal_comment}{own_zero}");
+    let normal_positive = format!("{normal_comment}{own_positive}");
+    for (label, body, tail, outside, expected) in [
+        ("original quoted 99 / own zero", Some(with_quoted_body.as_str()), normal_zero.as_str(), "", Some(0)),
+        ("full nested quoted status / own zero", Some(nested_quote.as_str()), normal_zero.as_str(), "", Some(0)),
+        ("quoted 99 only", Some(with_quoted_body.as_str()), normal_comment.as_str(), "", None),
+        ("two conflicting own containers", Some("body"), two_controls.as_str(), "", None),
+        ("even duplicate own containers are ambiguous", Some("body"), repeated_controls.as_str(), "", None),
+        ("two conflicting labels in one own container", Some("body"), two_labels, "", None),
+        ("name only, no exact count", Some("body"), "<div class=\"blotter_control_container\"><span class=\"blotter_voters_names\">Fixture 7</span></div>", "", None),
+        ("no quote own zero", Some("body"), normal_zero.as_str(), "", Some(0)),
+        ("no quote own positive", Some("body"), normal_positive.as_str(), "", Some(7)),
+        ("quoted control in rendered reply only", Some("body"), comment_quote.as_str(), "", None),
+        ("rendered reply quote excluded, own zero remains", Some("body"), own_and_comment_quote.as_str(), "", Some(0)),
+        ("quote in body plus own status and comment", Some(with_quoted_body.as_str()), quote_only_tail.as_str(), "", Some(0)),
+        ("missing body cannot witness own region", None, own_zero.as_str(), "", None),
+        ("second body outside first is ambiguous", Some("body"), double_body.as_str(), "", None),
+        ("sibling control outside closed status", Some("body"), "", own_positive.as_str(), None),
+        ("unclosed voter label is not evidence", Some("body"), "<div class=\"blotter_control_container\"><span class=\"blotter_voters_names\">7 people rated this up</div>", "", None),
+    ] {
+        let row = wrap(body, tail, outside);
+        assert_eq!(row.like_count(), expected, "{label}");
+        assert_eq!(row.votes_up_reported, expected.is_some(), "{label}");
+        assert_eq!(row.votes_up, expected.unwrap_or_default(), "{label}");
+    }
+    let prior_body = format!(r#"<div class="blotter_day"><div class="blotter_day_header_date">Same day</div>
+       <div class="blotter_block"><div class="blotter_userstatus">
+       <div class="blotter_author_block"><a data-miniprofile="12">Fixture</a> posted {quoted}</div>
+       <div class="blotter_userstatus_content">Own text</div></div></div></div>"#);
+    let row = parse_activity(&serde_json::json!({"success":true,"blotter_html":prior_body}).to_string()).unwrap();
+    assert_eq!(row.posts[0].like_count(), None, "pre-body quote is not an own operation");
+    // The exact original probe also requires the same status's comment and
+    // locator survive. The quoted body's count is never shifted to this row.
+    let row = wrap(Some(&with_quoted_body), &normal_zero, "");
+    assert_eq!(row.comment_count(), Some(2));
+    assert!(row.url.ends_with("/status/101"));
+    assert_eq!(row.kind, PostKind::Status);
+    // Independent review helpful evidence keeps precedence, not a status vote.
+    let review = r#"<div class="blotter_day"><div class="blotter_day_header_date">Same day</div>
+       <div class="blotter_block"><div class="blotter_recommendation"><div class="blotter_recommendation_content">
+       <div class="title">Recommended</div><div class="apphub_CardTextContent">Review</div>
+       <div class="found_helpful">0 people found this review helpful</div></div>
+       <div class="blotter_control_container"><span class="blotter_voters_names">99 people rated this up</span></div>
+       </div></div></div>"#;
+    let review = parse_activity(&serde_json::json!({"success":true,"blotter_html":review}).to_string()).unwrap();
+    assert_eq!(review.posts[0].kind, PostKind::Review);
+    assert_eq!(review.posts[0].like_count(), Some(0));
 }

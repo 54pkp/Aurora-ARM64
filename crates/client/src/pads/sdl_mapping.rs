@@ -73,6 +73,9 @@ pub(crate) struct EvdevGamepadLayout {
     pub nbuttons: u16,
     pub naxes: u16,
     pub nhats: u16,
+    // SDL numbers compact hat pairs, even if only one axis is reported.
+    // X supplies left/right, Y supplies up/down; count alone is not proof.
+    hat_masks: [u8; 4],
     pub a: Option<u16>,
     pub b: Option<u16>,
     pub x: Option<u16>,
@@ -159,6 +162,7 @@ impl EvdevGamepadLayout {
             }
         }
         let mut nhats = 0u16;
+        let mut hat_masks = [0u8; 4];
         let mut hat0 = None;
         for hat_pair in 0..4usize {
             let hx = ABS_HAT0X + hat_pair * 2;
@@ -166,6 +170,8 @@ impl EvdevGamepadLayout {
             let has_x = cap_bit(abs_caps, hx);
             let has_y = cap_bit(abs_caps, hy);
             if has_x || has_y {
+                hat_masks[nhats as usize] =
+                    (if has_x { 2 | 8 } else { 0 }) | (if has_y { 1 | 4 } else { 0 });
                 if hat_pair == 0 && has_x && has_y {
                     hat0 = Some(nhats);
                 }
@@ -219,6 +225,7 @@ impl EvdevGamepadLayout {
             nbuttons,
             naxes,
             nhats,
+            hat_masks,
             a: key_map.get(&BTN_SOUTH).copied(),
             b: key_map.get(&BTN_EAST).copied(),
             x: key_map.get(&x_code).copied(),
@@ -239,6 +246,11 @@ impl EvdevGamepadLayout {
             lefttrigger,
             righttrigger,
         })
+    }
+
+    fn supports_hat(&self, hat: u16, mask: u8) -> bool {
+        hat < self.nhats && self.hat_masks.get(hat as usize)
+            .is_some_and(|&supported| supported & mask == mask)
     }
 
     /// Canonical Linux `xpad` / InputPlumber `xb360` (`045e:028e`) layout.
@@ -292,8 +304,8 @@ fn parse_axis(raw: &str) -> Option<u16> {
 fn binding_valid_for_layout(raw: &str, layout: &EvdevGamepadLayout) -> bool {
     if let Some(b) = parse_btn(raw) {
         b < layout.nbuttons
-    } else if let Some((h, _)) = parse_hat(raw) {
-        h < layout.nhats
+    } else if let Some((h, mask)) = parse_hat(raw) {
+        layout.supports_hat(h, mask)
     } else if let Some(a) = parse_axis(raw) {
         a < layout.naxes
     } else {
@@ -459,6 +471,9 @@ fn validate_fields_common(
                 if h >= max_hats {
                     return Err("hat index out of range");
                 }
+                if layout.is_some_and(|l| !l.supports_hat(h, mask)) {
+                    return Err("hat direction absent from evdev layout");
+                }
                 if !seen_hats.insert((h, mask)) {
                     return Err("conflicting physical hat binding");
                 }
@@ -571,7 +586,7 @@ fn has_non_linux_platform(fields: &[(String, String)]) -> bool {
         .any(|(k, v)| k.eq_ignore_ascii_case("platform") && !v.eq_ignore_ascii_case("Linux"))
 }
 
-fn has_valid_hat_dpad(fields: &[(String, String)], nhats: u16) -> bool {
+fn has_valid_hat_dpad(fields: &[(String, String)], layout: &EvdevGamepadLayout) -> bool {
     let mut seen = BTreeSet::new();
     for key in ["dpup", "dpdown", "dpleft", "dpright"] {
         let Some(val) = find_field(fields, key) else {
@@ -580,7 +595,7 @@ fn has_valid_hat_dpad(fields: &[(String, String)], nhats: u16) -> bool {
         let Some((h, mask)) = parse_hat(val) else {
             return false;
         };
-        if h >= nhats || !seen.insert((h, mask)) {
+        if !layout.supports_hat(h, mask) || !seen.insert((h, mask)) {
             return false;
         }
     }
@@ -711,6 +726,22 @@ fn repair_analog_output(
     true
 }
 
+// No canonical source is known for this output. Drop only a well-formed
+// physical reference proven absent by this device's capability layout. Keep
+// genuine manual buttons/half axes/hats and any ambiguous syntax for the
+// existing fail-closed validator; never invent a replacement capability.
+fn prune_absent_source(
+    fields: &mut Vec<(String, String)>, layout: &EvdevGamepadLayout,
+    applies: impl Fn(&str) -> bool,
+) -> bool {
+    let before = fields.len();
+    fields.retain(|(key, value)| {
+        !applies(key) || parse_physical_token(value).is_none()
+            || binding_valid_for_layout(value, layout)
+    });
+    fields.len() != before
+}
+
 fn insert_before_platform(fields: &mut Vec<(String, String)>, key: &str, val: String) {
     if let Some(pos) = fields.iter().position(|(k, _)| k.eq_ignore_ascii_case("platform")) {
         fields.insert(pos, (key.to_owned(), val));
@@ -740,7 +771,7 @@ pub(crate) fn repair_linux_evdev_sdl_mapping(
     let stick_clicks = [layout.leftstick, layout.rightstick];
     match (layout.hat0, layout.dpad_buttons) {
         (Some(hat), None) => {
-            if !has_valid_hat_dpad(&fields, layout.nhats) {
+            if !has_valid_hat_dpad(&fields, layout) {
                 fields.retain(|(k, _)| {
                     !matches!(
                         k.to_ascii_lowercase().as_str(),
@@ -768,7 +799,7 @@ pub(crate) fn repair_linux_evdev_sdl_mapping(
             }
         }
         (Some(hat), Some(_)) => {
-            if !has_valid_hat_dpad(&fields, layout.nhats)
+            if !has_valid_hat_dpad(&fields, layout)
                 && !has_valid_button_dpad(&fields, layout.nbuttons, &stick_clicks)
             {
                 fields.retain(|(k, _)| {
@@ -783,7 +814,11 @@ pub(crate) fn repair_linux_evdev_sdl_mapping(
                 changed = true;
             }
         }
-        (None, None) => {}
+        (None, None) => {
+            changed |= prune_absent_source(&mut fields, layout, |key| {
+                ["dpup", "dpdown", "dpleft", "dpright"].iter().any(|k| key.eq_ignore_ascii_case(k))
+            });
+        }
     }
 
     // 2. Repair missing or out-of-range standard buttons while preserving
@@ -808,6 +843,7 @@ pub(crate) fn repair_linux_evdev_sdl_mapping(
         ("rightstick", layout.rightstick),
     ] {
         let Some(btn) = expected else {
+            changed |= prune_absent_source(&mut fields, layout, |field| field.eq_ignore_ascii_case(key));
             continue;
         };
         let valid_existing = find_field(&fields, key)
@@ -838,6 +874,7 @@ pub(crate) fn repair_linux_evdev_sdl_mapping(
         ("righttrigger", layout.righttrigger),
     ] {
         let Some(axis) = expected else {
+            changed |= prune_absent_source(&mut fields, layout, |field| axis_output_half(field, key).is_some());
             continue;
         };
         changed |= repair_analog_output(&mut fields, key, axis, layout);
@@ -894,6 +931,68 @@ pub(crate) fn repair_sdl_mapping_line(raw: &str) -> Cow<'_, str> {
     match repair_linux_evdev_sdl_mapping(raw, &layout) {
         Some(repaired) => Cow::Owned(repaired),
         None => Cow::Borrowed(raw),
+    }
+}
+
+/// Launch-local provenance of a mapping already sanitized against one opened
+/// controller's capabilities. This is data from inventory, NOT a route or a
+/// claim that another controller with the same GUID has the same capabilities.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SdlMappingEvidence {
+    layout: Option<EvdevGamepadLayout>,
+    conflict: bool,
+}
+
+impl SdlMappingEvidence {
+    pub(crate) fn combine(&mut self, other: &Self) {
+        if self != other {
+            // One line can describe multiple live objects. Disagreeing
+            // capabilities, including known vs unknown, cannot be merged.
+            self.layout = None;
+            self.conflict = true;
+        }
+    }
+
+    pub(crate) fn launch_line<'a>(&self, raw: &'a str) -> Option<Cow<'a, str>> {
+        if self.conflict {
+            return None;
+        }
+        if self.layout.is_some() {
+            // Inventory already repaired using the actual layout. In
+            // particular, do NOT fill intentional missing sources again
+            // before or after a manual logical permutation.
+            Some(Cow::Borrowed(raw))
+        } else {
+            Some(repair_sdl_mapping_line(raw))
+        }
+    }
+
+    pub(crate) fn validate_launch_line(&self, raw: &str) -> Result<(), &'static str> {
+        if self.conflict {
+            return Err("conflicting live SDL capability evidence");
+        }
+        if let Some(layout) = &self.layout {
+            validate_sdl_mapping_for_layout(raw, layout)?;
+        }
+        Ok(())
+    }
+}
+
+/// Pure half of the opened-controller sanitizer. Return the exact layout
+/// along with the resulting line, including when the line needed no repairs.
+pub(crate) fn sanitize_observed_sdl_mapping(
+    raw: Option<String>, layout: Option<EvdevGamepadLayout>,
+) -> (Option<String>, bool, SdlMappingEvidence) {
+    let Some(raw) = raw else { return (None, false, SdlMappingEvidence::default()); };
+    if let Some(layout) = layout {
+        let fixed = repair_linux_evdev_sdl_mapping(&raw, &layout);
+        let changed = fixed.is_some();
+        return (Some(fixed.unwrap_or(raw)), changed, SdlMappingEvidence { layout: Some(layout), conflict: false });
+    }
+    let evidence = SdlMappingEvidence::default();
+    match repair_sdl_mapping_line(&raw) {
+        Cow::Owned(fixed) => (Some(fixed), true, evidence),
+        Cow::Borrowed(_) => (Some(raw), false, evidence),
     }
 }
 
@@ -1547,6 +1646,155 @@ mod tests {
         assert_eq!(map.get("y").map(String::as_str), Some("b2"));
         assert_eq!(map.get("dpup").map(String::as_str), Some("h0.1"));
         assert_eq!(map.get("leftx").map(String::as_str), Some("a0"));
+    }
+
+
+    #[test]
+    fn m52v_partial_hat_never_advertises_missing_direction_after_hotplug() {
+        let guid = "03000000790000000600000010010000";
+        // Same advertised name, same sequential SDL hat slot, different kernel capabilities.
+        for (caps, kept, removed) in [
+            ("1003f", ["dpleft", "dpright"], ["dpup","dpdown"]),
+            ("2003f", ["dpup", "dpdown"], ["dpleft","dpright"]),
+        ] {
+            let layout=EvdevGamepadLayout::from_sysfs_caps(XPAD_360_KEY_CAPS,caps,0x0079,6,"Synthetic Same Name").unwrap();
+            assert_eq!(layout.nhats,1);
+            assert_eq!(layout.hat0,None);
+            let raw=format!("{guid},Synthetic Same Name,a:b0,b:b1,leftx:a0,lefty:a1,lefttrigger:a2,rightx:a3,righty:a4,righttrigger:a5,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,platform:Linux,");
+            assert!(validate_sdl_mapping_for_layout(&raw,&layout).is_err(),"missing hat direction must fail grounded validation");
+            let repaired=repair_linux_evdev_sdl_mapping(&raw,&layout).expect("only absent physical direction removed");
+            let map=token_map(&repaired);
+            for k in kept {assert!(map.contains_key(k),"present direction lost {k}");}
+            for k in removed {assert!(!map.contains_key(k),"unsupported direction retained {k}");}
+            assert!(validate_sdl_mapping_for_layout(&repaired,&layout).is_ok());
+        }
+    }
+
+    #[test]
+    fn m52v_reused_name_missing_analog_capability_prunes_stale_tokens_but_preserves_manual_signed_halves() {
+        let a=EvdevGamepadLayout::from_sysfs_caps(XPAD_360_KEY_CAPS,"3003f",0x0079,6,"Synthetic Same Name").unwrap();
+        let b=EvdevGamepadLayout::from_sysfs_caps(XPAD_360_KEY_CAPS,"3",0x0079,7,"Synthetic Same Name").unwrap();
+        assert_eq!((a.naxes,a.nhats,b.naxes,b.nhats),(6,1,2,0));
+        let line_a="03000000790000000600000010010000,Synthetic Same Name,a:b0,b:b1,leftx:a0,lefty:a1,rightx:a3,righty:a4,lefttrigger:a2,righttrigger:-a5~,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,platform:Linux,";
+        assert!(validate_sdl_mapping_for_layout(line_a,&a).is_ok());
+        let line_b="03000000790000000700000010010000,Synthetic Same Name,a:b1,b:b0,+leftx:+a0~,-leftx:-a0~,+lefty:+a1,righttrigger:-a1~,rightx:+a4~,righty:-a3,lefttrigger:a5,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,platform:Linux,";
+        assert!(validate_sdl_mapping_for_layout(line_b,&b).is_err());
+        let repaired=repair_linux_evdev_sdl_mapping(line_b,&b).expect("unsupported old sources should be pruned");
+        let m=token_map(&repaired);
+        for k in ["rightx","righty","lefttrigger","dpup","dpdown","dpleft","dpright"] {
+            assert!(!m.contains_key(k),"stale missing capability {k}");
+        }
+        for (k,v) in [("a","b1"),("b","b0"),("+leftx","+a0~"),("-leftx","-a0~"),("+lefty","+a1"),("righttrigger","-a1~")] {
+            assert_eq!(m.get(k).map(String::as_str),Some(v),"manual valid input lost {k}");
+        }
+        assert!(validate_sdl_mapping_for_layout(&repaired,&b).is_ok());
+        assert!(repair_linux_evdev_sdl_mapping(&repaired,&b).is_none());
+    }
+
+    #[test]
+    fn m52v_second_partial_hat_cannot_satisfy_a_full_dpad_or_manual_missing_direction() {
+        let layout=EvdevGamepadLayout::from_sysfs_caps(XPAD_360_KEY_CAPS,"7003f",0x0079,6,"Synthetic Same Name").unwrap();
+        assert_eq!((layout.nhats,layout.hat0),(2,Some(0)));
+        let raw="03000000790000000600000010010000,Synthetic Same Name,a:b0,b:b1,leftx:a0,lefty:a1,lefttrigger:a2,rightx:a3,righty:a4,righttrigger:a5,dpup:h1.1,dpdown:h1.4,dpleft:h1.8,dpright:h1.2,guide:h1.1,platform:Linux,";
+        assert!(validate_sdl_mapping_for_layout(raw,&layout).is_err());
+        let fixed=repair_linux_evdev_sdl_mapping(raw,&layout).expect("invalid second-hat directions need repair");
+        let map=token_map(&fixed);
+        assert_eq!(map.get("dpup").map(String::as_str),Some("h0.1"));
+        assert_eq!(map.get("dpdown").map(String::as_str),Some("h0.4"));
+        assert_eq!(map.get("dpleft").map(String::as_str),Some("h0.8"));
+        assert_eq!(map.get("dpright").map(String::as_str),Some("h0.2"));
+        assert_eq!(map.get("guide").map(String::as_str),layout.guide.map(|_| "b8"));
+        assert!(validate_sdl_mapping_for_layout(&fixed,&layout).is_ok());
+    }
+
+    #[test]
+    fn m52v_same_name_slot_reuse_labels_use_new_opened_capabilities_and_original_receipt() {
+        use std::time::Instant;
+        let t=Instant::now();
+        let a="03000000790000000600000010010000,Synthetic Same Name,a:b0,b:b1,dpup:h0.1,leftshoulder:+a2~,platform:Linux,";
+        let b="03000000790000000700000010010000,Synthetic Same Name,a:b1,b:b0,dpup:b8,leftshoulder:-a1~,platform:Linux,";
+        let mut old=LocalButtonReader::new(Some(opened_button_rows(a,|_| true)));
+        let receipt=old.sample("slot-0-instance-7",11,t,||Some(opened_button_rows(a,|_|true))).unwrap();
+        assert!(receipt.matches("slot-0-instance-7",11));
+        assert_eq!(receipt.at(t).unwrap().iter().find(|r|r.0=="dpup").unwrap().1,"h0.1");
+        // Production drops the old SdlPad and creates a new LocalButtonReader on open;
+        // even a reused instance/slot must receive a distinct launcher generation.
+        drop(old);
+        assert!(receipt.at(t).is_none());
+        let b_rows=opened_button_rows(b,|_|true);
+        let mut new=LocalButtonReader::new(Some(b_rows.clone()));
+        let mut ids=[Some(7),Some(7)].into_iter();
+        let observed=new.sample("slot-0-instance-7",12,t,||fenced_button_read(7,||ids.next().flatten(),||Some(b_rows.clone()))).unwrap();
+        assert_eq!(observed.at(t).unwrap(),b_rows.as_slice());
+        assert!(observed.matches("slot-0-instance-7",12));
+        assert!(!observed.matches("slot-0-instance-7",11));
+        let mapping_without_shoulder=opened_button_rows(b,|i|i!=9);
+        let changed=new.sample("slot-0-instance-7",12,t+LOCAL_RECHECK,||Some(mapping_without_shoulder.clone())).unwrap();
+        assert!(observed.at(t+LOCAL_RECHECK).is_none());
+        assert!(changed.at(t+LOCAL_RECHECK).unwrap().iter().all(|r|r.0!="leftshoulder"));
+        let mut torn=[Some(7),Some(8)].into_iter();
+        assert!(new.sample("slot-0-instance-7",12,t+2*LOCAL_RECHECK,||fenced_button_read(7,||torn.next().flatten(),||Some(b_rows))).is_none());
+        assert!(changed.at(t+2*LOCAL_RECHECK).is_none());
+    }
+
+    #[test]
+    fn m52v_manual_complete_hat_and_reversed_analog_mapping_remain_unchanged() {
+        let layout=EvdevGamepadLayout::from_sysfs_caps(XPAD_360_KEY_CAPS,"3003f",0x0079,6,"Synthetic Same Name").unwrap();
+        let raw="03000000790000000600000010010000,Synthetic Same Name,a:b1,b:b0,x:b3,y:b2,leftshoulder:b4,rightshoulder:b5,back:b6,start:b7,guide:b8,leftstick:b9,rightstick:b10,+leftx:-a0~,-leftx:+a0~,lefty:a1,rightx:a3,righty:a4,lefttrigger:a2,righttrigger:-a5~,dpup:h0.4,dpdown:h0.1,dpleft:h0.2,dpright:h0.8,platform:Linux,";
+        assert!(validate_sdl_mapping_for_layout(raw,&layout).is_ok());
+        assert!(repair_linux_evdev_sdl_mapping(raw,&layout).is_none());
+    }
+
+    #[test]
+    fn m52v_sparse_hat_numbers_are_compact_and_manual_supported_sources_survive() {
+        // Only HAT1XY and HAT3X, so physical indices 0 and 1, not 1 and 3.
+        let layout=EvdevGamepadLayout::from_sysfs_caps(XPAD_360_KEY_CAPS,"4c003f",0x0079,6,"Synthetic Sparse").unwrap();
+        assert_eq!((layout.nhats,layout.hat0),(2,None));
+        let raw="03000000790000000600000010010000,Synthetic Sparse,a:b1,b:b0,x:b3,y:b2,leftshoulder:b4,rightshoulder:b5,back:b6,start:b7,guide:b8,leftstick:b9,rightstick:b10,leftx:a0,lefty:a1,rightx:a3,righty:a4,lefttrigger:a2,righttrigger:a5,dpup:h0.4,dpdown:h0.1,dpleft:h1.8,dpright:h1.2,platform:Linux,";
+        assert!(validate_sdl_mapping_for_layout(raw,&layout).is_ok());
+        assert!(repair_linux_evdev_sdl_mapping(raw,&layout).is_none());
+        let unsupported=raw.replace("dpup:h0.4","dpup:h1.4");
+        assert!(validate_sdl_mapping_for_layout(&unsupported,&layout).is_err());
+        let repaired=repair_linux_evdev_sdl_mapping(&unsupported,&layout).unwrap();
+        assert!(!token_map(&repaired).contains_key("dpup"));
+        assert_eq!(token_map(&repaired).get("dpleft").map(String::as_str),Some("h1.8"));
+        assert!(validate_sdl_mapping_for_layout(&repaired,&layout).is_ok());
+    }
+    #[test]
+    fn m52v_absent_named_capability_never_promotes_malformed_or_overwrites_valid_manual_sources() {
+        // One actual button (BTN_SOUTH), two axes, no named guide/trigger sources.
+        let layout=EvdevGamepadLayout::from_sysfs_caps("1000000000000 0 0 0 0","3",0x0079,6,"Synthetic Tiny").unwrap();
+        let raw="03000000790000000600000010010000,Synthetic Tiny,a:b0,guide:b55,leftx:a0,+lefty:+a1,righttrigger:-a1~,rightx:invalid,platform:Linux,";
+        let fixed=repair_linux_evdev_sdl_mapping(raw,&layout).unwrap();
+        let m=token_map(&fixed);
+        assert!(!m.contains_key("guide"));
+        assert_eq!(m.get("righttrigger").map(String::as_str),Some("-a1~"));
+        assert_eq!(m.get("rightx").map(String::as_str),Some("invalid"));
+        assert_eq!(validate_sdl_mapping_for_layout(&fixed,&layout),Err("malformed physical binding token"));
+    }
+
+
+
+    #[test]
+    fn m53f_residual_real_layout_is_not_replaced_by_guid_canonical_layout() {
+        let layout = EvdevGamepadLayout::from_sysfs_caps(
+            XPAD_360_KEY_CAPS, "3", 0x045e, 0x028e, "Synthetic Xpad").unwrap();
+        let raw = "030000005e0400008e02000014010000,Synthetic Xpad,a:b0,b:b1,leftx:a0,lefty:a1,rightx:a3,righty:a4,lefttrigger:a2,righttrigger:-a5~,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,platform:Linux,";
+        let (line, changed, evidence) = sanitize_observed_sdl_mapping(Some(raw.to_owned()), Some(layout));
+        assert!(changed);
+        let line = line.unwrap();
+        assert!(!token_map(&line).contains_key("righttrigger"));
+        assert!(!token_map(&line).contains_key("dpup"));
+        // The former bare GUID-only path is a genuine negative control.
+        let unsafe_fallback = repair_sdl_mapping_line(&line);
+        assert!(token_map(&unsafe_fallback).contains_key("righttrigger"));
+        assert!(token_map(&unsafe_fallback).contains_key("dpup"));
+        let launch = evidence.launch_line(&line).unwrap();
+        assert!(matches!(launch, Cow::Borrowed(_)));
+        assert!(!token_map(&launch).contains_key("righttrigger") && !token_map(&launch).contains_key("dpup"));
+        // A physically two-axis xpad still cannot override the child with a
+        // four-stick-incomplete line. Keep the existing fail-closed guard.
+        assert!(evidence.validate_launch_line(&launch).is_err());
     }
 
 }

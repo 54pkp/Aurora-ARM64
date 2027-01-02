@@ -633,6 +633,87 @@ mod status_tests {
     }
 
     #[test]
+    fn m52v_friends_pinned_duplicate_empty_page_and_same_second_records_keep_own_counts() {
+        fn status(account: u32, id: u32, comments: u32, votes: u32) -> String {
+            let actor = model::account_to_steam_id(account);
+            format!(r#"<div class="blotter_block" data-appid="42">
+            <div class="blotter_userstatus">
+              <div class="blotter_author_block"><a data-miniprofile="{account}">Same name</a> posted a status</div>
+              <div class="blotter_userstatus_content">Same text at the same second</div>
+              <div class="blotter_comment_thread"><div class="blotter_viewallcomments_container">
+                <a href="https://steamcommunity.com/profiles/{actor}/status/{id}">View all {comments} comments</a>
+              </div></div>
+              <div class="blotter_control_container"><span class="blotter_voters_names">{votes} people rated this up</span></div>
+            </div></div>"#)
+        }
+        fn body(html: &str, cursor: &str) -> String {
+            serde_json::json!({
+                "success": true, "next_request": cursor,
+                "blotter_html": if html.is_empty() { String::new() } else {
+                    format!(r#"<div class="blotter_day" id="blotter_day_1700000100">
+                    <div class="blotter_day_header_date">Same source day</div>{html}</div>"#)
+                }
+            }).to_string()
+        }
+        let pinned = status(12, 1_700_000_100, 0, 2);
+        let same_second_other_actor = status(22, 1_700_000_100, 4, 0);
+        let replay = status(12, 1_700_000_100, 99, 88);
+        let same_actor_other_entity = status(12, 1_700_000_099, 5, 7);
+        let final_entity = status(22, 1_700_000_099, 6, 8);
+        let pages = [
+            body(&format!("{pinned}{same_second_other_actor}{replay}"), "?timestart=1&amp;start=1700000099"),
+            body(&replay, "?start=1700000098"),
+            body("", "?start=1700000097"),
+            body(&format!("{replay}{same_actor_other_entity}"), "?start=1700000096"),
+            body(&final_entity, "?start=1700000096"),
+        ];
+        let mut seen = std::collections::HashSet::new();
+        let mut kept = Vec::new();
+        let mut start = 0;
+        let mut cursors = Vec::new();
+        for (index, json) in pages.iter().enumerate() {
+            let page = parse_activity(json).unwrap();
+            assert_eq!(page.posts.len(), [2, 1, 0, 2, 1][index]);
+            // Same occurrence test as the real Friends Activity history
+            // consumer: first source wins, with no guessed timestamp key.
+            for post in page.posts {
+                if post.activity_record_identity().is_none_or(|identity| seen.insert(identity)) {
+                    kept.push(post);
+                }
+            }
+            let next = older_cursor(start, page.next);
+            cursors.push(next);
+            if next == 0 { break; }
+            start = next;
+        }
+        assert_eq!(cursors, [1_700_000_099, 1_700_000_098, 1_700_000_097, 1_700_000_096, 0],
+            "duplicate-only and empty pages advance; equal cursor stops after accepting its records");
+        assert_eq!(kept.len(), 4);
+        let expected = [
+            (12, 1_700_000_100, 0, 2),
+            (22, 1_700_000_100, 4, 0),
+            (12, 1_700_000_099, 5, 7),
+            (22, 1_700_000_099, 6, 8),
+        ];
+        for (post, (account, id, comments, votes)) in kept.iter().zip(expected) {
+            assert_eq!(post.author, model::account_to_steam_id(account));
+            assert_eq!(post.url, format!("https://steamcommunity.com/profiles/{}/status/{id}", post.author));
+            assert_eq!(post.comment_count(), Some(comments));
+            assert_eq!(post.like_count(), Some(votes));
+            assert_eq!(post.when, "Same source day");
+            assert_eq!(post.time, 0, "a date or page cursor is not an event timestamp");
+            assert_eq!(post.text, "Same text at the same second");
+            assert!(post.status_thread_source.is_some(), "display locator is not an authenticated grant");
+        }
+        assert_eq!(seen.len(), 4);
+        let end = parse_activity(&body("", "")).unwrap();
+        assert!(end.posts.is_empty());
+        assert_eq!(older_cursor(start, end.next), 0);
+        let ambiguous = parse_activity(&body("", "?start=1700000095&start=1700000094")).unwrap();
+        assert_eq!(older_cursor(start, ambiguous.next), 0);
+    }
+
+    #[test]
     fn stops_non_advancing_activity_cursor() {
         assert_eq!(older_cursor(0, 80), 80);
         assert_eq!(older_cursor(80, 79), 79);

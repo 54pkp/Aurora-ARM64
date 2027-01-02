@@ -1418,4 +1418,142 @@ mod tests {
         assert!(state.drag.is_none());
     }
 
+
+    #[test]
+    fn w53_picker_live_scale_shrink_long_hold_and_drag_drain_to_fresh_last_row() {
+        use egui::{Event, Modifiers, PointerButton, TouchPhase};
+        let big = ["Auto", "First", "Second", "Third", "Fourth", "Fifth", "Final"];
+        let small = ["Auto", "New final"];
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(430.0, 300.0));
+        for settings in [false, true] {
+            for touch in [false, true] {
+                for (zoom, ppp, text_pct) in [(1.0, 1.0, 100), (1.42, 1.42, 142), (1.50, 1.50, 150)] {
+                    let ctx = test_context();
+                    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                    let mut textures = FrameTextures::default();
+                    let mut focus = Focus::default();
+                    let id = Id::unique(("w53-live-scale-shrink", settings, touch, text_pct));
+                    let mut time = 1.0;
+                    let mut draw = |rows: &[&str], selected: Option<usize>, scale: f32, dpi: f32, text, events, dt: f64, repeat| {
+                        time += dt;
+                        let mut raw = egui::RawInput {
+                            focused: true, screen_rect: Some(screen), time: Some(time), events, ..Default::default()
+                        };
+                        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(dpi);
+                        let mut results = Vec::new();
+                        let mut out = ctx.run_ui(raw, |ui| {
+                            super::super::settings_paint::publish_native_text_scale(ui.ctx(), text);
+                            ui.ctx().data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_scale_pct"), (scale * 100.0).round() as u8));
+                            focus.begin_drawer(ui, None, false, |_| false, false);
+                            let mut show = || if settings {
+                                show_settings_options(ui, &mut focus, screen, id, rows, selected, scale, scale, None)
+                            } else {
+                                super::show(ui, &mut focus, screen, id, Menu::Language, rows, selected, scale, scale)
+                            };
+                            results.push(show());
+                            if repeat { results.push(show()); }
+                        });
+                        textures.finish(&mut out);
+                        (results, focus.current)
+                    };
+                    let state = || ctx.data(|d| d.get_temp::<PickerState>(id.with("picker-state")).expect("live picker"));
+                    let hit = |index: usize, full: bool| {
+                        let s = state();
+                        let g = s.geometry.unwrap();
+                        let top_pad = if settings { g.row_heights[g.row_heights.len() - 3] } else { 0.0 };
+                        let y = g.body.top() - s.offset + top_pad + g.row_heights[..index].iter().sum::<f32>();
+                        let row = Rect::from_min_size(pos2(g.rows_body.left(), y), vec2(g.rows_body.width(), g.row_heights[index]));
+                        let actual = crate::test_textures::last_pass_widget(&ctx, id.with(index)).expect("real row registration").interact_rect;
+                        assert!(g.rows_body.contains_rect(actual));
+                        let expected = row.intersect(g.rows_body);
+                        if full { assert!(g.rows_body.expand(0.01).contains_rect(row)); }
+                        assert!((expected.min - actual.min).length() < 0.05 && (expected.max - actual.max).length() < 0.05,
+                            "fully revealed row and actual hit must agree: {row:?} / {actual:?}");
+                        assert!(actual.height() + 0.01 >= paint::MIN_HIT_TARGET_PX);
+                        (actual.center(), g.rows_body.expand(0.01).contains_rect(row))
+                    };
+                    let edge = |p: Pos2, pressed: bool, serial: u64| {
+                        let mut v = vec![Event::PointerMoved(p)];
+                        if touch { v.push(Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(serial),
+                            phase: if pressed { TouchPhase::Start } else { TouchPhase::End }, pos: p, force: None }); }
+                        v.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+                        v
+                    };
+                    let old_zoom = if text_pct == 100 { 1.50 } else { 1.0 };
+                    let old_ppp = if text_pct == 100 { 1.50 } else { 1.0 };
+                    let old_text = if text_pct == 100 { 150 } else { 100 };
+                    let last = big.len() - 1;
+                    assert_eq!(draw(&big, Some(last), old_zoom, old_ppp, old_text, vec![], 0.02, false),
+                        (vec![SpDropdownOutcome::Open], Some(id.with(last))));
+                    assert_eq!(state().active, Some(last));
+                    assert!((state().geometry.unwrap().pixels_per_point - old_ppp).abs() < 0.01);
+                    let old_point = hit(last, true).0;
+                    assert_eq!(draw(&big, Some(last), old_zoom, old_ppp, old_text, edge(old_point, true, 1), 0.02, false).0,
+                        [SpDropdownOutcome::Open]);
+                    // Hold for a real >1.0s interval, then change both the
+                    // aperture/text scale and the option count before release.
+                    assert_eq!(draw(&big, Some(last), old_zoom, old_ppp, old_text, vec![], 1.10, false).0,
+                        [SpDropdownOutcome::Open]);
+                    assert_eq!(draw(&small, Some(1), zoom, ppp, text_pct, vec![], 0.02, false),
+                        (vec![SpDropdownOutcome::Open], Some(id.with(1usize))));
+                    let s = state();
+                    let g = s.geometry.unwrap();
+                    let top_pad = if settings { g.row_heights[g.row_heights.len() - 3] } else { 0.0 };
+                    assert!((g.pixels_per_point - ppp).abs() < 0.01);
+                    assert_eq!(super::super::settings_paint::native_text_scale_pct(&ctx), text_pct);
+                    let row_top = g.body.top() - s.offset + top_pad + g.row_heights[0];
+                    let new_point = pos2(g.rows_body.center().x, row_top + g.row_heights[1] * 0.5);
+                    assert!(g.rows_body.contains(new_point));
+                    assert_eq!(draw(&small, Some(1), zoom, ppp, text_pct, edge(new_point, false, 1), 0.02, true).0,
+                        [SpDropdownOutcome::Open, SpDropdownOutcome::Open]);
+                    assert_eq!(draw(&small, Some(1), zoom, ppp, text_pct, vec![], 0.02, false).0,
+                        [SpDropdownOutcome::Open]);
+                    let point = hit(1, true).0;
+                    // A stationary long hold on unchanged geometry also
+                    // must not be interpreted as a short row tap.
+                    assert_eq!(draw(&small, Some(1), zoom, ppp, text_pct, edge(point, true, 5), 0.02, false).0,
+                        [SpDropdownOutcome::Open]);
+                    assert_eq!(draw(&small, Some(1), zoom, ppp, text_pct, vec![], 1.10, false).0,
+                        [SpDropdownOutcome::Open]);
+                    assert_eq!(draw(&small, Some(1), zoom, ppp, text_pct, edge(point, false, 5), 0.02, true).0,
+                        [SpDropdownOutcome::Open, SpDropdownOutcome::Open]);
+                    assert_eq!(draw(&small, Some(1), zoom, ppp, text_pct, vec![], 0.02, false).0,
+                        [SpDropdownOutcome::Open]);
+                    let away = point - vec2(0.0, 36.0);
+                    assert_eq!(draw(&small, Some(1), zoom, ppp, text_pct, edge(point, true, 2), 0.02, false).0,
+                        [SpDropdownOutcome::Open]);
+                    let mut move_events = vec![Event::PointerMoved(away)];
+                    if touch { move_events.push(Event::Touch {device_id:egui::TouchDeviceId(1),id:egui::TouchId(2),
+                        phase:TouchPhase::Move,pos:away,force:None}); }
+                    assert_eq!(draw(&small, Some(1), zoom, ppp, text_pct, move_events, 0.02, false).0,
+                        [SpDropdownOutcome::Open]);
+                    assert_eq!(draw(&small, Some(1), zoom, ppp, text_pct, edge(point, false, 2), 0.02, true).0,
+                        [SpDropdownOutcome::Open, SpDropdownOutcome::Open]);
+                    assert_eq!(draw(&small, Some(1), zoom, ppp, text_pct, vec![], 0.02, false).0,
+                        [SpDropdownOutcome::Open]);
+                    let (p, full) = hit(1, false);
+                    if !full {
+                        // Intentional independent scroll can leave the focused
+                        // row partly visible. The next tap reveals it only.
+                        assert_eq!(draw(&small, Some(1), zoom, ppp, text_pct, edge(p, true, 4), 0.02, false).0,
+                            [SpDropdownOutcome::Open]);
+                        assert_eq!(draw(&small, Some(1), zoom, ppp, text_pct, edge(p, false, 4), 0.02, true).0,
+                            [SpDropdownOutcome::Open, SpDropdownOutcome::Open]);
+                        assert_eq!(draw(&small, Some(1), zoom, ppp, text_pct, vec![], 0.02, false).0,
+                            [SpDropdownOutcome::Open]);
+                    }
+                    let p = hit(1, true).0;
+                    assert_eq!(draw(&small, Some(1), zoom, ppp, text_pct, edge(p, true, 3), 0.02, false).0,
+                        [SpDropdownOutcome::Open]);
+                    assert_eq!(draw(&small, Some(1), zoom, ppp, text_pct, edge(p, false, 3), 0.02, true).0,
+                        [SpDropdownOutcome::Selected(1), SpDropdownOutcome::Open]);
+                    assert_eq!(draw(&small, Some(1), zoom, ppp, text_pct, vec![], 0.02, false).0, [SpDropdownOutcome::Open]);
+                    assert_eq!(draw(&[], None, zoom, ppp, text_pct, vec![], 0.02, true).0,
+                        [SpDropdownOutcome::Cancelled, SpDropdownOutcome::Open]);
+                    assert!(ctx.data(|d| d.get_temp::<PickerState>(id.with("picker-state"))).is_none());
+                }
+            }
+        }
+    }
+
 }

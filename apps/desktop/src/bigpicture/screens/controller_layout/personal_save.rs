@@ -879,10 +879,12 @@ fn overwrite_copy_with(
         Err(templates::PersonalFailure::Unavailable) => {
             if !current() {
                 CopyReply::Failure(Stale)
-            } else if read_rows().is_ok_and(|rows| rows.contains(existing)) {
-                CopyReply::Failure(Retry)
             } else {
-                CopyReply::Failure(Unconfirmed)
+                // A reread can race both a new same-name record and the loss
+                // of the confirmation lease. Presence alone is not authority.
+                let exact = read_rows().is_ok_and(|rows|
+                    find_duplicate_target(&rows, scope, title) == DuplicateMatch::Unique(existing.clone()));
+                CopyReply::Failure(if exact && current() { Retry } else { Unconfirmed })
             }
         }
     }
@@ -945,10 +947,16 @@ pub(super) fn open_template_copy(picker: &mut Picker, bp: &mut BigPicture, ui: &
 
 pub(super) fn restore_copy_preview(picker: &mut Picker, bp: &mut BigPicture, ui: &Ui, f: &Frame,
     visit: Visit, row: Id, action_visible: bool) {
+    let Some(return_to) = picker.template_copy_return.as_ref() else { return; };
+    if !return_to.current(picker, f, visit) || !personal_template_surface(bp, ui, f, visit) {
+        picker.template_copy_return = None;
+        return;
+    }
+    // The exact preview can repaint while its personal display readback is
+    // still checking. Only a frame with the action can consume the return.
+    if !action_visible { return; }
     let Some(return_to) = picker.template_copy_return.take() else { return; };
-    if action_visible && return_to.current(picker, f, visit)
-        && personal_template_surface(bp, ui, f, visit)
-        && return_to.opener_source_current(bp, f, picker) {
+    if return_to.opener_source_current(bp, f, picker) {
         let scroll = bp.scroller("page");
         scroll.pos = return_to.scroll;
         scroll.target = return_to.scroll;
@@ -2019,6 +2027,95 @@ mod tests {
         let mut ambiguous = rows;
         ambiguous.push(make_doc(6, &scope_a, "STRAßE"));
         assert_eq!(find_duplicate_target(&ambiguous, &scope_a, "straße"), DuplicateMatch::Ambiguous);
+    }
+
+    fn w53_template_save_record(id: u64, title: &str) -> PersonalTemplate {
+        let mut document = LayoutDocument::automatic();
+        document.set_title(title);
+        document.add_action_set("Walk").unwrap();
+        let raw = document.write();
+        PersonalTemplate {
+            id, revision: 3,
+            scope: PersonalScope {
+                owner: 7, app: 42,
+                device: PersonalDevice { id: "fixture-pad".into(), backend: "SDL3".into(), vendor: 1, product: 2 },
+            },
+            origin: PersonalOrigin { choice: BindingChoice::Community(99), revision: 4, document: raw.clone() },
+            content: PersonalContent::Document(raw),
+        }
+    }
+
+    #[test]
+    fn w53_template_save_failure_cannot_rearm_an_ambiguous_name() {
+        use templates::{PersonalCopyFailure::Unconfirmed, PersonalFailure::Unavailable};
+        let old = w53_template_save_record(7, "Arena");
+        let competing = w53_template_save_record(8, "ARENA");
+        let reads = Cell::new(0);
+        let writes = Cell::new(0);
+        let result = overwrite_copy_with(&old.scope, &old, "Arena", || true, || {
+            reads.set(reads.get() + 1);
+            if reads.get() == 1 { Ok(vec![old.clone()]) }
+            else { Ok(vec![old.clone(), competing.clone()]) }
+        }, || {
+            writes.set(writes.get() + 1);
+            Err(Unavailable)
+        });
+        assert_eq!((reads.get(), writes.get()), (2, 1));
+        assert_eq!(result, CopyReply::Failure(Unconfirmed));
+        assert_eq!(find_duplicate_target(&[old.clone(), competing.clone()], &old.scope, "arena"),
+            DuplicateMatch::Ambiguous);
+        assert!(old.document().is_some() && competing.document().is_some());
+    }
+
+    #[test]
+    fn w53_template_save_failure_cannot_rearm_after_source_changes_during_readback() {
+        use templates::{PersonalCopyFailure::Unconfirmed, PersonalFailure::Unavailable};
+        let old = w53_template_save_record(7, "Arena");
+        let current = Cell::new(true);
+        let reads = Cell::new(0);
+        let result = overwrite_copy_with(&old.scope, &old, "Arena", || current.get(), || {
+            reads.set(reads.get() + 1);
+            if reads.get() == 2 { current.set(false); }
+            Ok(vec![old.clone()])
+        }, || Err(Unavailable));
+        assert_eq!(reads.get(), 2);
+        assert!(!current.get());
+        assert_eq!(result, CopyReply::Failure(Unconfirmed));
+    }
+
+    #[test]
+    fn w53_template_save_exact_retry_preserves_old_row_and_later_draft() {
+        use templates::{PersonalCopyFailure::Retry, PersonalFailure::Unavailable};
+        let old = w53_template_save_record(7, "Arena");
+        let mut other_scope = w53_template_save_record(8, "ARENA");
+        other_scope.scope.app += 1;
+        let mut draft = old.document().unwrap();
+        let added = draft.add_action_set("Drive").unwrap();
+        let writes = Cell::new(0);
+        let read = || Ok(vec![old.clone(), other_scope.clone()]);
+        let first = overwrite_copy_with(&old.scope, &old, "Arena", || true, read, || {
+            writes.set(writes.get() + 1);
+            Err(Unavailable)
+        });
+        assert_eq!(first, CopyReply::Failure(Retry));
+        assert_eq!(writes.get(), 1);
+        assert_eq!(find_duplicate_target(&read().unwrap(), &old.scope, "arena"),
+            DuplicateMatch::Unique(old.clone()));
+        let confirm = OverwriteConfirm { existing: old.clone(), title: "Arena".into(), confirm_after: 10 };
+        assert!(!confirm.deliberate(10));
+        assert!(confirm.deliberate(11) && confirm.matches(&old.scope, "Arena"));
+        let submitted = PersonalTemplate {
+            revision: old.revision + 1, content: PersonalContent::Document(draft.write()), ..old.clone()
+        };
+        let retry = overwrite_copy_with(&old.scope, &old, "Arena", || true, read, || {
+            writes.set(writes.get() + 1);
+            Ok(submitted.clone())
+        });
+        assert_eq!(retry, CopyReply::Saved(submitted.clone()));
+        assert_eq!(writes.get(), 2);
+        assert_eq!(submitted.document().as_ref(), Some(&draft));
+        assert!(client::parse_vdf_summary(&draft.write()).1.iter().any(|row| row.name == added && !row.is_layer));
+        assert_ne!(old.document().as_ref(), Some(&draft));
     }
 
     #[test]

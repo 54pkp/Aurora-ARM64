@@ -462,6 +462,9 @@ pub use sdl_odin_origin::{SdlOdinSourceObservation, LocalButtonOrigin, local_but
 pub use sdl_mapping::LocalButtonObservation;
 
 pub(crate) use sdl_mapping::repair_sdl_mapping_line;
+pub use sdl_mapping::SdlMappingEvidence;
+#[cfg(test)]
+pub(crate) use sdl_mapping::{EvdevGamepadLayout, sanitize_observed_sdl_mapping};
 
 use model::AppId;
 use std::collections::BTreeMap;
@@ -1649,10 +1652,38 @@ pub struct ConnectedPadSummary {
     pub sdl_mappings: Vec<String>,
     /// Parallel to sdl_mappings. None marks conflicting classifications.
     pub sdl_mapping_families: Vec<Option<ControllerFamily>>,
+    /// Exact opened-controller evidence, parallel to sdl_mappings.
+    /// Empty only for older/other-backend inventories with no such evidence.
+    pub sdl_mapping_evidence: Vec<SdlMappingEvidence>,
     pub sdl_active: bool,
 }
 
 impl ConnectedPadSummary {
+    pub(crate) fn sdl_evidence_aligned(&self) -> bool {
+        self.sdl_mapping_evidence.is_empty()
+            || self.sdl_mapping_evidence.len() == self.sdl_mappings.len()
+    }
+
+    pub(crate) fn record_sdl_linux_mapping(
+        &mut self, mapping: &str, family: ControllerFamily, evidence: &SdlMappingEvidence,
+    ) {
+        // The Linux builder starts from an empty summary and calls this once
+        // for each opened controller. Exact duplicate lines still have to
+        // agree on their own capability/family witnesses.
+        debug_assert_eq!(self.sdl_mapping_families.len(), self.sdl_mappings.len());
+        debug_assert_eq!(self.sdl_mapping_evidence.len(), self.sdl_mappings.len());
+        if let Some(i) = self.sdl_mappings.iter().position(|known| known == mapping) {
+            if self.sdl_mapping_families[i] != Some(family) {
+                self.sdl_mapping_families[i] = None;
+            }
+            self.sdl_mapping_evidence[i].combine(evidence);
+        } else {
+            self.sdl_mappings.push(mapping.to_owned());
+            self.sdl_mapping_families.push(Some(family));
+            self.sdl_mapping_evidence.push(evidence.clone());
+        }
+    }
+
     /// Whether this launch needs Aurora's controller translation (either a
     /// non-Xbox enabled pad is connected, a custom layout is selected, or
     /// Steam Input was explicitly forced on for the game).
@@ -7048,6 +7079,7 @@ mod platform {
                     non_xbox_vid_pids: Vec::new(),
                     sdl_mappings: Vec::new(),
                     sdl_mapping_families: Vec::new(),
+                    sdl_mapping_evidence: Vec::new(),
                     sdl_active: false,
                 },
             );
@@ -8244,6 +8276,7 @@ mod platform {
         vendor: u16,
         product: u16,
         mapping: Option<String>,
+        mapping_evidence: super::SdlMappingEvidence,
         has_gyro: bool,
         has_rumble: bool,
         motor_owner: super::haptics::MotorOwner,
@@ -8318,14 +8351,7 @@ mod platform {
             if pair.defer_input(o.kernel_input.as_deref()) { continue; }
             summary.total += 1;
             if let Some(m) = &o.mapping {
-                if let Some(i) = summary.sdl_mappings.iter().position(|known| known == m) {
-                    if summary.sdl_mapping_families[i] != Some(o.family) {
-                        summary.sdl_mapping_families[i] = None;
-                    }
-                } else {
-                    summary.sdl_mappings.push(m.clone());
-                    summary.sdl_mapping_families.push(Some(o.family));
-                }
+                summary.record_sdl_linux_mapping(m, o.family, &o.mapping_evidence);
             }
             if families.is_enabled(o.family) {
                 if o.family == ControllerFamily::Xbox || (pair.verified && pair.is_primary(o.kernel_input.as_deref())) {
@@ -8714,28 +8740,18 @@ mod platform {
         vendor: u16,
         product: u16,
         name: &str,
-    ) -> (Option<String>, bool) {
+    ) -> (Option<String>, bool, super::SdlMappingEvidence) {
         let Some(raw) = raw else {
-            return (None, false);
+            return (None, false, super::SdlMappingEvidence::default());
         };
-        if let Some(dir) = evdev_kernel
-            && let (Ok(key_caps), Ok(abs_caps)) = (
-                std::fs::read_to_string(dir.join("capabilities/key")),
-                std::fs::read_to_string(dir.join("capabilities/abs")),
-            )
-            && let Some(layout) = super::sdl_mapping::EvdevGamepadLayout::from_sysfs_caps(
+        let layout = evdev_kernel.and_then(|dir| {
+            let key_caps = std::fs::read_to_string(dir.join("capabilities/key")).ok()?;
+            let abs_caps = std::fs::read_to_string(dir.join("capabilities/abs")).ok()?;
+            super::sdl_mapping::EvdevGamepadLayout::from_sysfs_caps(
                 &key_caps, &abs_caps, vendor, product, name,
             )
-        {
-            return match super::sdl_mapping::repair_linux_evdev_sdl_mapping(&raw, &layout) {
-                Some(fixed) => (Some(fixed), true),
-                None => (Some(raw), false),
-            };
-        }
-        match super::sdl_mapping::repair_sdl_mapping_line(&raw) {
-            std::borrow::Cow::Owned(fixed) => (Some(fixed), true),
-            std::borrow::Cow::Borrowed(_) => (Some(raw), false),
-        }
+        });
+        super::sdl_mapping::sanitize_observed_sdl_mapping(Some(raw), layout)
     }
 
     #[test]
@@ -8749,7 +8765,7 @@ mod platform {
         std::fs::write(caps.join("key"), "7cdb000000000000 0 0 0 0\n").unwrap();
         std::fs::write(caps.join("abs"), "3003f\n").unwrap();
         let broken = "030093c45e0400008e02000001000000,Microsoft X-Box 360 pad,a:b0,b:b1,back:b6,dpdown:b10,dpleft:b11,dpright:b12,dpup:b9,guide:b8,leftshoulder:b4,rightshoulder:b5,start:b7,x:b2,y:b3,platform:Linux,".to_owned();
-        let (fixed, repaired) = sanitize_linux_sdl_mapping(
+        let (fixed, repaired, evidence) = sanitize_linux_sdl_mapping(
             Some(broken),
             Some(&dir),
             0x045e,
@@ -8759,6 +8775,8 @@ mod platform {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(repaired);
         let fixed = fixed.expect("repaired mapping");
+        assert!(evidence.validate_launch_line(&fixed).is_ok());
+        assert!(matches!(evidence.launch_line(&fixed), Some(std::borrow::Cow::Borrowed(_))));
         assert!(fixed.contains("leftx:a0") && fixed.contains("lefty:a1"));
         assert!(fixed.contains("rightx:a3") && fixed.contains("righty:a4"));
         assert!(fixed.contains("lefttrigger:a2") && fixed.contains("righttrigger:a5"));
@@ -9016,7 +9034,7 @@ mod platform {
                             || Some(super::sdl_mapping::opened_button_rows(line, |i| unsafe {has(gp,i)})))
                     });
                     let raw_mapping = direct_mapping.or_else(|| sdl_dyn::mapping_for_id(sdl, id));
-                    let (mapping, repaired) = sanitize_linux_sdl_mapping(
+                    let (mapping, repaired, mapping_evidence) = sanitize_linux_sdl_mapping(
                         raw_mapping,
                         evdev_kernel.as_deref(),
                         vendor,
@@ -9082,6 +9100,7 @@ mod platform {
                         vendor,
                         product,
                         mapping,
+                        mapping_evidence,
                         has_gyro,
                         has_rumble: sdl_dyn::has_rumble(sdl, gp) || advertises_ff_rumble(kernel_input.as_deref()),
                         motor_owner: Default::default(),
