@@ -35,6 +35,119 @@ fn paint_unloaded_capsule_background(p: &Painter, shown: Rect, cr: CornerRadius)
     p.add(mesh);
 }
 
+#[cfg(test)]
+/// Assert the current cold/missing capsule material, not its old Rect representation.
+/// The single default-texture mesh must cover the intended card's rounded
+/// footprint (including its visible clipped slice) with the actual neutral
+/// top-to-bottom gradient. Shadows, focus rings, arbitrary Rects, and small
+/// patches of the right color cannot satisfy this witness.
+pub(super) fn has_capsule_matte(
+    shapes: &[egui::epaint::ClippedShape],
+    card: Rect,
+    visible_clip: Rect,
+    radius: CornerRadius,
+    ppp: f32,
+) -> bool {
+    let r = f32::from(radius.nw);
+    assert_eq!(radius, CornerRadius::same(radius.nw));
+    assert!(card.is_positive() && ppp.is_finite() && ppp > 0.0);
+    let visible = card.intersect(visible_clip);
+    assert!(visible.is_positive());
+
+    // The rounded path's analytic coverage is inset by half an AA pixel.
+    // Allow its one-pixel feather, and only a float round-off allowance at
+    // the measured focus compositor's inverse-zoom boundary.
+    let pixel = 1.0 / ppp;
+    let epsilon = 0.005;
+    let aa = if r == 0.0 { 0.0 } else { 0.5 * pixel };
+    let near_rect = |a: Rect, b: Rect| {
+        (a.min - b.min).abs().max_elem() <= epsilon
+            && (a.max - b.max).abs().max_elem() <= epsilon
+    };
+    let near_gradient = |v: &egui::epaint::Vertex| {
+        let t = ((v.pos.y - card.top()) / card.height()).clamp(0.0, 1.0);
+        let a = SpPalette::GREYNEUTRAL_6.to_array();
+        let b = SpPalette::GREYNEUTRAL_3.to_array();
+        let c = v.color.to_array();
+        c[3] == 255 && (0..3).all(|i| {
+            let expected = (f32::from(a[i]) + (f32::from(b[i]) - f32::from(a[i])) * t).round();
+            (f32::from(c[i]) - expected).abs() <= 1.0
+        })
+    };
+    let in_rounded = |p: egui::Pos2| {
+        if !card.expand(epsilon).contains(p) { return false; }
+        let center = p.clamp(card.min + vec2(r, r), card.max - vec2(r, r));
+        (p - center).length() <= r + epsilon
+    };
+    let valid_mesh = |mesh: &egui::Mesh| {
+        if mesh.texture_id != egui::TextureId::default()
+            || !mesh.is_valid() || mesh.indices.is_empty()
+            || mesh.indices.len() % 3 != 0
+            || !near_rect(mesh.calc_bounds(), card.expand(aa))
+        { return false; }
+        let mut opaque_bounds = Rect::NOTHING;
+        let (mut top, mut bottom) = (false, false);
+        for v in &mesh.vertices {
+            if v.color == Color32::TRANSPARENT { continue; }
+            if !near_gradient(v) || !in_rounded(v.pos) { return false; }
+            opaque_bounds.extend_with(v.pos);
+            top |= v.color == SpPalette::GREYNEUTRAL_6;
+            bottom |= v.color == SpPalette::GREYNEUTRAL_3;
+        }
+        if !top || !bottom || !near_rect(opaque_bounds, card.shrink(aa)) {
+            return false;
+        }
+        let cross = |a: Vec2, b: Vec2| a.x * b.y - a.y * b.x;
+        let triangles: Vec<_> = mesh.indices.chunks_exact(3).filter_map(|idx| {
+            let [a,b,c] = [idx[0],idx[1],idx[2]].map(|i| mesh.vertices[i as usize]);
+            (a.color.a() == 255 && b.color.a() == 255 && c.color.a() == 255)
+                .then_some([a.pos,b.pos,c.pos])
+        }).collect();
+        let area: f32 = triangles.iter().map(|[a,b,c]| cross(*b-*a,*c-*a).abs()*0.5).sum();
+        let inset = if r == 0.0 { 0.0 } else { pixel };
+        let rounded_area = |rect: Rect, rad: f32| {
+            rect.area() - (4.0 - std::f32::consts::PI) * rad * rad
+        };
+        if area + epsilon < rounded_area(card.shrink(inset), (r-inset).max(0.0))
+            || area > rounded_area(card, r) + epsilon
+        { return false; }
+
+        // Do not accept a pile of disconnected/duplicated triangles whose
+        // total area resembles a cover. Sample the whole interior (and its
+        // currently visible slice), strictly beyond the AA fringe.
+        let covers = |p: egui::Pos2| triangles.iter().any(|[a,b,c]| {
+            let side = cross(*b-*a,*c-*a);
+            if side.abs() < f32::EPSILON { return false; }
+            let u = cross(*b-*a,p-*a)/side;
+            let v = cross(*c-*b,p-*b)/side;
+            let w = cross(*a-*c,p-*c)/side;
+            u >= -0.00001 && v >= -0.00001 && w >= -0.00001
+        });
+        let core = card.shrink(r + pixel);
+        for region in [core, core.intersect(visible)] {
+            if !region.is_positive() { return false; }
+            for y in 0..=8 {
+                for x in 0..=8 {
+                    let p = region.min + region.size() * vec2(x as f32 / 8.0, y as f32 / 8.0);
+                    if !covers(p) { return false; }
+                }
+            }
+        }
+        true
+    };
+    fn count(shape: &egui::Shape, matches: &impl Fn(&egui::Mesh) -> bool) -> usize {
+        match shape {
+            egui::Shape::Vec(children) => children.iter().map(|s| count(s,matches)).sum(),
+            egui::Shape::Mesh(mesh) => usize::from(matches(mesh)),
+            _ => 0,
+        }
+    }
+    shapes.iter()
+        .filter(|s| s.transform_after_tessellation == egui::emath::TSTransform::IDENTITY
+            && s.clip_rect.expand(epsilon).contains_rect(visible))
+        .map(|s| count(&s.shape, &valid_mesh)).sum::<usize>() == 1
+}
+
 fn capsule_default_keyline(width: f32) -> Stroke {
     Stroke::new(width, Color32::from_rgba_unmultiplied(6, 10, 14, 115))
 }
@@ -334,5 +447,78 @@ mod w53_m49x_capsule_matte_tests {
                            "a translucent matte must not darken the card twice");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod m53n_capsule_matte_witness_tests {
+    use super::*;
+
+    #[test]
+    fn obsolete_rect_probe_is_red_and_actual_matte_witness_covers_the_card() {
+        for ppp in [1.0, 1.42, 2.25] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(700.0, 800.0));
+            // Cold unfocused, animated zoom, and fractional measured focus.
+            for (card, r) in [
+                (Rect::from_min_size(egui::pos2(80.0,200.0),vec2(255.0,382.5)), 2),
+                (Rect::from_center_size(egui::pos2(207.5,391.25),vec2(265.2,397.8)), 2),
+                (Rect::from_min_size(egui::pos2(47.37,88.13),vec2(172.0,258.0)), 4),
+            ] {
+                let radius = CornerRadius::same(r);
+                for clip in [screen, Rect::from_min_max(
+                    egui::pos2(card.left()-1.0, card.top()+21.0),
+                    egui::pos2(card.right()+1.0, card.bottom()-31.0))] {
+                    let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                    raw.viewports.entry(egui::ViewportId::ROOT).or_default()
+                        .native_pixels_per_point = Some(ppp);
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        paint_unloaded_capsule_background(&ui.painter().with_clip_rect(clip), card, radius);
+                    });
+                    crate::test_textures::finish_frame(&ctx, &mut out);
+                    assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                        if r.fill == SpPalette::GREYNEUTRAL_6 && r.rect.contains(card.center()))));
+                    assert!(has_capsule_matte(&out.shapes, card, clip, radius, out.pixels_per_point),
+                        "actual rounded shaded mesh must cover {card:?}, DPR {ppp}, clip {clip:?}");
+                    let mat = out.shapes.iter().find(|s| matches!(s.shape, egui::Shape::Mesh(_))).unwrap();
+                    let mesh = match &mat.shape { egui::Shape::Mesh(mesh) => mesh, _ => unreachable!() };
+                    // Negative controls independently defeat geometry/color/coverage/scissor.
+                    let reject = |shape| {
+                        let mut bad = mat.clone();
+                        bad.shape = shape;
+                        assert!(!has_capsule_matte(&[bad], card, clip, radius, out.pixels_per_point));
+                    };
+                    reject(egui::Shape::rect_filled(card, radius, SpPalette::GREYNEUTRAL_6));
+                    let mutated = |f: fn(&mut egui::Mesh)| {
+                        let mut m = (**mesh).clone(); f(&mut m); egui::Shape::mesh(m)
+                    };
+                    reject(mutated(|m| for v in &mut m.vertices { if v.color.a() != 0 { v.color = Color32::BLACK; }}));
+                    reject(mutated(|m| for v in &mut m.vertices { if v.color.a() != 0 { v.color = SpPalette::GREYNEUTRAL_6; }}));
+                    reject(mutated(|m| m.indices.truncate(3)));
+                    reject(mutated(|m| for v in &mut m.vertices { v.pos.x += 5.0; }));
+                    reject(mutated(|m| m.indices.clear()));
+                    let mut narrow = mat.clone();
+                    narrow.clip_rect = Rect::from_center_size(card.center(),vec2(1.0,1.0));
+                    assert!(!has_capsule_matte(&[narrow],card,clip,radius,out.pixels_per_point));
+                    let mut shifted = mat.clone();
+                    shifted.transform_after_tessellation.translation = vec2(5.0, 0.0);
+                    assert!(!has_capsule_matte(&[shifted],card,clip,radius,out.pixels_per_point));
+                    assert!(!has_capsule_matte(&[mat.clone(),mat.clone()],card,clip,radius,out.pixels_per_point));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn square_matte_is_real_gradient_but_cannot_pose_as_a_rounded_cover() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(700.0, 800.0));
+        let card = Rect::from_min_size(egui::pos2(80.0, 200.0), vec2(255.0,382.5));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect:Some(screen), ..Default::default() }, |ui| {
+            paint_unloaded_capsule_background(ui.painter(),card,CornerRadius::ZERO);
+        });
+        crate::test_textures::finish_frame(&ctx,&mut out);
+        assert!(has_capsule_matte(&out.shapes,card,screen,CornerRadius::ZERO,out.pixels_per_point));
+        assert!(!has_capsule_matte(&out.shapes,card,screen,CornerRadius::same(4),out.pixels_per_point));
     }
 }

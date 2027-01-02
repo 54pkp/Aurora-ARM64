@@ -12561,7 +12561,7 @@ mod tests {
                     assert_eq!(bp.focus.current, Some(item.focus_id));
                 });
                 crate::test_textures::finish_frame(&ctx, &mut output);
-                flatten_clipped_shapes(&output.shapes)
+                (flatten_clipped_shapes(&output.shapes), output.shapes)
             };
             let title_count = |shapes: &[Shape]| shapes.iter()
                 .filter(|shape| matches!(shape, Shape::Text(t) if t.galley.text().starts_with("W52 ")))
@@ -12573,29 +12573,30 @@ mod tests {
 
             // A newly exposed row starts as an opaque matte without a title.
             let y = 88.0;
-            let cold = frame(&mut bp, &original, true, 2.0, y);
+            let (cold, cold_paint) = frame(&mut bp, &original, true, 2.0, y);
             let resting = Rect::from_min_size(pos2(left, y), vec2(m.card_w, m.card_h));
             let projected = recent_focus_projection(resting, 1.0, false, dpr);
             let raster = crate::bigpicture::steam_ui::library_material_paint::focused_compositor_rect(projected, dpr);
             let expected = egui::emath::GuiRounding::round_to_pixels(raster, dpr);
             assert_eq!(rim(&cold), expected, "settled pending card already uses the material raster");
             assert_eq!(title_count(&cold), 0);
-            assert!(cold.iter().any(|s| matches!(s, Shape::Rect(r)
-                if r.fill == SpPalette::GREYNEUTRAL_6 && r.rect.contains(resting.center()))));
+            assert!(primitives::has_capsule_matte(&cold_paint, raster, view,
+                primitives::corner_radius(SpMetrics::RADIUS_SM * 1.8), dpr),
+                "cold projected cover needs the complete visible neutral gradient, not merely a center-colored shape");
             assert!(cold.iter().all(|s| s.texture_id() != texture.id()));
 
             ready.store(true, Ordering::Relaxed);
-            let warm = frame(&mut bp, &original, true, 3.0, y);
+            let (warm, _) = frame(&mut bp, &original, true, 3.0, y);
             assert_eq!(rim(&warm), expected);
             assert_eq!(title_count(&warm), 0);
             assert!(warm.iter().any(|s| s.texture_id() == texture.id()));
-            let scrolled = frame(&mut bp, &original, true, 4.0, y - 24.5);
+            let (scrolled, _) = frame(&mut bp, &original, true, 4.0, y - 24.5);
             assert_eq!(title_count(&scrolled), 0);
             assert!(scrolled.iter().any(|s| s.texture_id() == texture.id()));
 
             // Filtering puts a different AppId in the old cell. Only this
             // checked missing portrait can show a title; the warm art is not its fallback.
-            let repacked = frame(&mut bp, &filtered, false, 5.0, y);
+            let (repacked, _) = frame(&mut bp, &filtered, false, 5.0, y);
             assert!(repacked.iter().all(|s| s.texture_id() != texture.id()));
             assert_eq!(title_count(&repacked), 1);
             assert!(repacked.iter().any(|s| matches!(s, Shape::Text(t)
@@ -22280,10 +22281,11 @@ fn m27a_library_download_ring_compat_controller_focus_zoom_and_no_black_flash() 
             && mesh.calc_bounds().center().x > card0.center().x
             && mesh.calc_bounds().center().y > card0.center().y));
     assert!(has_compat_mesh, "focused card compat icon mesh must remain unclipped on zoom overhang");
-    // Unavailable art on card 1 paints neutral matte (GREYNEUTRAL_6) + title, never pure black fill.
+    // Unavailable art on card 1 paints one fully covered rounded neutral
+    // gradient + title, never a black flash or an unrelated intersecting rectangle.
     let card1 = Rect::from_min_size(pos2(left + metrics.card_w + metrics.gap, top), vec2(metrics.card_w, metrics.card_h));
-    assert!(flat.iter().any(|(_, sh)| matches!(sh, Shape::Rect(r)
-        if r.fill == SpPalette::GREYNEUTRAL_6 && r.rect.intersects(card1))));
+    assert!(primitives::has_capsule_matte(&out.shapes, card1, clip,
+        primitives::corner_radius(SpMetrics::RADIUS_SM), out.pixels_per_point));
     assert!(flat.iter().any(|(_, sh)| matches!(sh, Shape::Text(t)
         if t.galley.text() == "Missing Art Game" && card1.contains(t.pos))));
     // A direct identity switch (even without LoggedOut) must retire both

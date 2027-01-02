@@ -6770,10 +6770,9 @@ mod tests {
                 _ => None,
             }).max()
         };
-        let has_matte = |shapes: &[egui::epaint::ClippedShape]| {
-            flatten_clipped_shapes(shapes).into_iter().any(|shape| matches!(shape,
-                egui::Shape::Rect(r) if r.brush.is_none() && r.fill == SpPalette::GREYNEUTRAL_6
-                    && r.rect.contains(resting.center())))
+        let has_matte = |shapes: &[egui::epaint::ClippedShape], glow| {
+            has_capsule_matte(shapes, sp_capsule_card_rect(resting, glow, false),
+                screen, corner_radius(SpMetrics::RADIUS_SM), ctx.pixels_per_point())
         };
         let has_tex = |shapes: &[egui::epaint::ClippedShape]| cover_alpha(shapes).is_some();
 
@@ -6841,13 +6840,13 @@ mod tests {
         // Frame 1: Cold Pending -> dark matte ONLY (0 title glyphs, 0 texture).
         let f1 = run_card(&mut textures, 7, 0.0, &[url], false);
         assert!(!has_title(&f1), "cold Pending must paint 0 title glyphs");
-        assert!(has_matte(&f1) && !has_tex(&f1));
+        assert!(has_matte(&f1, 0.0) && !has_tex(&f1));
 
         // Frame 2: Cold upstream Lookup::Pending (empty urls + upstream_pending=true) -> 0 title glyphs.
         let f2 = run_card(&mut textures, 7, 0.0, &[], true);
         assert!(!has_title(&f2), "cold upstream Lookup::Pending must paint 0 title glyphs");
 
-        assert!(has_matte(&f2) && !has_tex(&f2));
+        assert!(has_matte(&f2, 0.0) && !has_tex(&f2));
 
         // Frame 3: Ready unfocused (glow=0.0) & Frame 4: Ready focused (glow=1.0) -> SAME #sir-fit= URI!
         loader.phase.store(READY, Ordering::Relaxed);
@@ -6855,7 +6854,9 @@ mod tests {
         let f3 = run_card(&mut textures, 7, 0.0, &[url], false);
         let f4 = run_card(&mut textures, 7, 1.0, &[url], false);
         assert!(!has_tex(&f3) && !has_title(&f3), "cold Ready starts on the already-painted matte");
+        assert!(has_matte(&f3, 0.0));
         assert!(has_tex(&f4) && !has_title(&f4));
+        assert!(has_matte(&f4, 1.0), "opacity ramp must still have a full matte beneath it");
         {
             let calls = loader.calls.lock().unwrap();
             assert_eq!(calls.len(), 2);
@@ -6868,13 +6869,13 @@ mod tests {
         assert!(matches!(cover_alpha(&f4), Some(1..=127)));
         loader.phase.store(PENDING, Ordering::Relaxed);
         let early = run_card(&mut textures, 7, 1.0, &[url], false);
-        assert!(has_matte(&early) && !has_tex(&early) && !has_title(&early));
+        assert!(has_matte(&early, 1.0) && !has_tex(&early) && !has_title(&early));
 
         // Restart on the matte and actually paint a settled Ready frame before
         // testing resident retention. Advancing the clock alone is not a paint.
         loader.phase.store(READY, Ordering::Relaxed);
         let restart = run_card(&mut textures, 7, 1.0, &[url], false);
-        assert!(has_matte(&restart) && !has_tex(&restart) && !has_title(&restart));
+        assert!(has_matte(&restart, 1.0) && !has_tex(&restart) && !has_title(&restart));
         clock.set(clock.get() + 0.2);
         let settled = run_card(&mut textures, 7, 1.0, &[url], false);
         assert_eq!(cover_alpha(&settled), Some(255));
@@ -6898,6 +6899,7 @@ mod tests {
                     let cold = run_scoped(&mut textures, 7, 1.0, urls, pending, origin, kind);
                     assert!(!has_tex(&cold), "another source's resident art leaked");
                     assert!(!has_title(&cold), "cold Loading must stay matte, even after a source switch");
+                    assert!(has_matte(&cold, 1.0));
                 }
             }
         }
@@ -6912,6 +6914,7 @@ mod tests {
         let f6 = run_card(&mut textures, 8, 0.0, &[url], false);
         assert!(!has_tex(&f6), "resident retention must be account-scoped");
         assert!(!has_title(&f6), "account 8 cold Pending still paints dark matte only");
+        assert!(has_matte(&f6, 0.0));
 
         // Frame 7: Permanent HTTP 404 (CoverStatus::Missing) paints title fallback cleanly!
         loader.phase.store(MISSING, Ordering::Relaxed);
@@ -6921,6 +6924,7 @@ mod tests {
         let f7 = run_card(&mut textures, 7, 0.0, &[url], false);
         assert!(has_title(&f7), "CoverStatus::Missing must paint title-text fallback");
         assert!(!has_tex(&f7));
+        assert!(has_matte(&f7, 0.0), "confirmed Missing retains the neutral material under the title");
 
         // Frame 8: forget_all_images() invalidates resident cache cleanly.
         loader.phase.store(READY, Ordering::Relaxed);
@@ -6931,7 +6935,7 @@ mod tests {
         let f8 = run_card(&mut textures, 7, 0.0, &[url], false);
         assert!(!has_tex(&f8), "forget_all_images must clear resident cover cache");
         assert!(!has_title(&f8));
-        assert!(has_matte(&f8));
+        assert!(has_matte(&f8, 0.0));
 
         drop(handle);
         let mut released = ctx.run_ui(egui::RawInput { time: Some(clock.get()), ..Default::default() }, |_| {});

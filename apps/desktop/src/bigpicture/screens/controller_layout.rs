@@ -19056,16 +19056,21 @@ mod tests {
         let matching = format!("{title} · Walk");
         let fixture = format!(r##""controller_mappings" {{
             "controller_type" "fixture"
+            "localization" {{
+                "english" {{ "reserved_caption" "#1 · Authored prefix" }}
+            }}
             "actions" {{
                 "Walk" {{ "title" "{title}" }}
                 "Pilot" {{ "title" "{title}" }}
                 "Label" {{ "title" "{matching}" }}
-                "Other" {{ "title" "#1 · Authored prefix" }}
+                "Other" {{ "title" "#reserved_caption" }}
+                "Missing" {{ "title" "#1 · Authored prefix" }}
             }}
             "preset" {{ "name" "Walk" }}
             "preset" {{ "name" "Pilot" }}
             "preset" {{ "name" "Label" }}
             "preset" {{ "name" "Other" }}
+            "preset" {{ "name" "Missing" }}
         }}"##);
         let document = LayoutDocument::parse(&fixture).unwrap();
         let text = document.write();
@@ -19093,6 +19098,16 @@ mod tests {
         }
         assert_eq!(caption(index("Pilot")), format!("{title} · Pilot"));
         assert_eq!(caption(index("Other")), "#1 · Authored prefix");
+        // The displayed authored ordinal must participate in numbering, but
+        // unresolved localization tokens still fall back to their stable key.
+        assert_eq!(caption(index("Missing")), "Missing");
+        assert_eq!(source.sets[index("Other")].title, "#1 · Authored prefix");
+        assert_eq!(source.sets[index("Missing")].title, "Missing");
+        assert_eq!(source.document.mappings().path(&["actions", "Other"]).unwrap().str("title"),
+            Some("#reserved_caption"));
+        assert_eq!(source.document.mappings().path(&["actions", "Missing"]).unwrap().str("title"),
+            Some("#1 · Authored prefix"));
+        assert_eq!(labels.iter().flatten().collect::<BTreeSet<_>>().len(), labels.len());
         let mut ambiguous = source.clone();
         ambiguous.sets.push(source.sets[walk].clone());
         assert!(!ambiguous.presentable(walk));
@@ -19147,6 +19162,13 @@ mod tests {
                             for index in [walk, label] {
                                 assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
                                     if t.galley.text() == caption(index))), "caption {index} at {scale}");
+                                let painted = out.shapes.iter().find_map(|s| match &s.shape {
+                                    egui::Shape::Text(t) if t.galley.text() == caption(index) => Some((t,s.clip_rect)),
+                                    _ => None,
+                                }).expect("exact expanded caption is painted");
+                                assert!(!painted.0.galley.elided);
+                                assert!(painted.1.expand(1.0).contains_rect(
+                                    painted.0.galley.rect.translate(painted.0.pos.to_vec2())));
                             }
                         }
                         if frame < 2 { assert_eq!(action, None); }

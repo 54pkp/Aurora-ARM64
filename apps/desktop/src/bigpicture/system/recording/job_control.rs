@@ -740,8 +740,18 @@ mod tests {
         let current = RecordingScope { session: 4, ..original.clone() };
         let jobs = Mutex::new(AsyncSaveStatus::default());
         let now = Instant::now();
+        let first_arrival = now.checked_sub(Duration::from_secs(30)).unwrap();
         let ring = |name: &str| {
             let ring = Arc::new(ReplayLedger::new(PathBuf::from(name), name.into()));
+            // Drive the real source-frame admission instead of hand-setting
+            // latest_ms/source_pts. The ledger must retain the actual local
+            // arrival witnesses as well as the compositor-relative PTS.
+            // Synthetic monotonic arrivals end exactly at this save cutoff.
+            for ms in (0_u64..30_000).step_by(100).chain([29_980, 30_000]) {
+                ring.note_source_frame(
+                    first_arrival + Duration::from_millis(ms), 1 + ms * 1_000_000,
+                ).unwrap();
+            }
             {
                 let mut state = ring.state.lock().unwrap();
                 let stamp = TrimSourceStamp {
@@ -760,18 +770,27 @@ mod tests {
                         stamp, closed_at: now,
                     },
                 ]);
-                state.origin = Some((now, SystemTime::UNIX_EPOCH));
-                state.last_frame = Some(now);
-                state.source_pts = Some((1, 30_000_000_001));
-                state.accepted_source_ms.extend((0..30_000).step_by(100));
-                state.accepted_source_ms.extend([29_980, 30_000]);
-                state.source_arrivals.push_back((now,30_000));
-                state.latest_ms = 30_000;
+                assert_eq!(state.latest_ms, 30_000);
+                assert_eq!(state.source_pts, Some((1, 30_000_000_001)));
+                assert_eq!(state.source_arrivals.back(), Some(&(now, 30_000)));
                 state.last_end = Some(29_999);
                 state.next_seq = 15;
             }
             ring
         };
+        // Closed receipts and even a fully populated PTS history cannot
+        // substitute for a live arrival witness. Preserve the exact old
+        // fixture's missing-arrival failure as a negative control.
+        let empty_ring = Arc::new(ReplayLedger::new("empty".into(), "empty".into()));
+        assert_eq!(empty_ring.admit_at(30, now).err(),
+            Some("Replay has no live frame timeline yet"));
+        assert_eq!(empty_ring.state.lock().unwrap().readers, 0);
+        let no_arrival = ring("missing-arrivals");
+        no_arrival.state.lock().unwrap().source_arrivals.clear();
+        assert_eq!(no_arrival.admit_at(30, now).err(),
+            Some("Replay has no live frame timeline yet"));
+        assert_eq!(no_arrival.state.lock().unwrap().readers, 0);
+
         let old_ring = ring("old");
         let new_ring = ring("replacement");
         let old_read = old_ring.admit_at(30, now).unwrap();

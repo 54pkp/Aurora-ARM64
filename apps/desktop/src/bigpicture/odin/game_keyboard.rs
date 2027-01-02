@@ -568,6 +568,16 @@ impl GameReleaseOwner {
     }
 }
 
+
+// A retired game frame can still publish the current field geometry for
+// egui's next hit-test. Its response itself has no input authority: the
+// next independent Down must be observed by the current Editor.
+fn game_draft_hit_response(ui: &Ui, rect: Rect, allowed: bool, registration_only: bool) -> Option<egui::Response> {
+    if !allowed && !registration_only { return None; }
+    let response = ui.interact(rect, ui.id().with("game-draft-ink"), egui::Sense::CLICK);
+    (allowed && !registration_only).then_some(response)
+}
+
 pub(super) struct Editor {
     osk: OskState,
     floating_dock: Option<(egui::ViewportId, bool)>,
@@ -1641,11 +1651,13 @@ impl Editor {
         };
         let dock_top = planned_dock.unwrap_or(preferred_dock);
         let mut draft_hit = None;
-        let caret_allowed = game_layer && !self.is_password() && !self.fallback && self.exercise.is_none()
+        let caret_surface_visible = game_layer && !self.is_password() && !self.fallback && self.exercise.is_none()
             && matches!(self.status, Status::Active | Status::Waiting)
             && (self.status == Status::Active || self.is_steamworks_modal())
-            && accept_physical && !physical_typing && !shift_enter && !self.osk.composing()
+            && ui.is_enabled() && ui.is_visible() && super::super::handoff::focused(ui.ctx())
+            && !physical_typing && !shift_enter && !self.osk.composing()
             && !self.osk.has_extended_popup() && !ui.ctx().will_discard();
+        let caret_allowed = caret_surface_visible && accept_physical;
         let (pressed, down, released, clicked, pointer_pos) = ui.input(|i| {
             let pointer = &i.pointer;
             (pointer.primary_pressed(), pointer.primary_down(), pointer.primary_released(),
@@ -1740,10 +1752,11 @@ impl Editor {
                 None
             };
             let rect = inner.intersect(p.clip_rect()).intersect(screen);
-            if caret_allowed && !visible_draft.is_empty() && rect.is_finite() && rect.is_positive()
+            if !visible_draft.is_empty() && rect.is_finite() && rect.is_positive()
                 && inner.width() >= 4.0 && inner.height() >= 4.0
+                && let Some(response) = game_draft_hit_response(ui, rect, caret_allowed,
+                    retired && caret_surface_visible)
             {
-                let response = ui.interact(rect, ui.id().with("game-draft-ink"), egui::Sense::CLICK);
                 let caret = pointer_pos.filter(|&at| rect.contains(at) && response.contains_pointer()
                     && ui.ctx().memory(|m| m.allows_interaction(ui.layer_id())
                         && m.layer_id_at(at).is_none_or(|top| top == ui.layer_id()))).and_then(|at| {
@@ -3681,6 +3694,50 @@ mod tests {
         frame(&mut replacement, vec![edge(false)], true);
         frame(&mut replacement, vec![], false);
         frame(&mut replacement, vec![edge(true), edge(false)], false);
+    }
+
+
+    #[test]
+    fn m53n_retired_draft_registration_admits_only_a_fresh_down() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut owner = GameReleaseOwner::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0));
+        let rect = Rect::from_min_size(pos2(80.0, 80.0), vec2(260.0, 80.0));
+        let at = rect.center();
+        let edge = |pressed| Event::PointerButton {
+            pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let mut now = 1.0;
+        let mut frame = |owner: &mut GameReleaseOwner, events, registration_only: bool| {
+            now += 0.1;
+            let mut observation = None;
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), time: Some(now),
+                focused: true, events, ..Default::default() }, |ui| {
+                let retired = owner.reject_orphan(ui.ctx());
+                let response = game_draft_hit_response(ui, rect, !retired && !registration_only,
+                    retired || registration_only);
+                if ui.ctx().current_pass_index() == 0 {
+                    observation = Some((retired, response.as_ref().is_some_and(|r| r.is_pointer_button_down_on()),
+                        response.as_ref().is_some_and(|r| r.clicked_by(PointerButton::Primary)),
+                        response.is_some()));
+                }
+            });
+            textures.finish(&mut out);
+            observation.expect("real first pass")
+        };
+        frame(&mut owner, vec![], false);
+        // The orphan Up frame is never an authoritative response, but its
+        // actually visible field will be present in the next egui hit map.
+        assert_eq!(frame(&mut owner, vec![edge(false)], false), (true, false, false, false));
+        let fresh = frame(&mut owner, vec![Event::PointerMoved(at), edge(true)], false);
+        assert!(!fresh.0 && fresh.1 && fresh.3, "fresh Down needs prior visible registration");
+        let up = frame(&mut owner, vec![edge(false), Event::PointerGone], false);
+        assert!(!up.0 && up.2, "normal Up followed by Gone is the same fresh tap");
+        owner.retire();
+        assert_eq!(frame(&mut owner, vec![], true), (false, false, false, false));
+        assert_eq!(frame(&mut owner, vec![edge(false)], false), (true, false, false, false));
     }
 
     #[test]
