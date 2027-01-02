@@ -631,25 +631,31 @@ fn choices_for_language(group: Group, m: &LibraryModel, selection: &FilterValues
             rows.extend(language_names::choices(m,selection,lang));
         }
         Group::Genre => {
-            // As in the grid predicate, whitespace is not an active tag and
-            // equivalent tag spellings represent one actual restriction.
+            // Keep the original catalog order and actual action identities.
+            // Localized known tags, retained historical tags and All may
+            // share one caption. Assign cues in canonical-key order before
+            // restoring the product's existing row order.
             let active = &selection.tags;
-            add(
-                Id::unique("gap16-all-genres"),
-                t!("All", @lang lang),
-                active.is_empty(),
-                LibraryAction::ToggleTag(None),
-            );
-            for (tag, on) in effective_genre_choices(&m.available_tags, active) {
-                // An equivalent refreshed label must keep the selected row's
-                // focus identity. Its action is still only "remove this tag".
-                // A retained-only draft is not evidence that this historical
-                // spelling is a current catalogue option. Preserve it verbatim.
-                let label = if m.available_tags.iter().any(|candidate| candidate.as_str() == tag) {
-                    genre_display_label(tag, lang)
-                } else { tag };
-                add(drawer_tag_id(tag), label, on, LibraryAction::ToggleTag(Some(tag.to_owned())));
-            }
+            let all_label = t!("All", @lang lang);
+            add(Id::unique("gap16-all-genres"), all_label, active.is_empty(),
+                LibraryAction::ToggleTag(None));
+            let mut options: Vec<_> = effective_genre_choices(&m.available_tags, active)
+                .into_iter().map(|(tag, checked)| {
+                    let label = if m.available_tags.iter().any(|candidate| candidate.as_str() == tag) {
+                        genre_display_label(tag, lang)
+                    } else { tag };
+                    let id = drawer_tag_id(tag);
+                    (label.to_lowercase(), GenreTags::key(tag), Choice {
+                        id, label: label.to_owned(), checked,
+                        action: Some(LibraryAction::ToggleTag(Some(tag.to_owned()))),
+                    })
+                }).collect();
+            let order: std::collections::HashMap<_, _> = options.iter().enumerate()
+                .map(|(i, (_, _, row))| (row.id, i)).collect();
+            options.sort_unstable_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+            language_names::distinguish_labels(all_label, &mut options, true);
+            options.sort_unstable_by_key(|(_, _, row)| order[&row.id]);
+            rows.extend(options.into_iter().map(|(_, _, row)| row));
         }
     }
     if group == Group::Status
@@ -5802,6 +5808,169 @@ mod m29l_library_facets_tests {
             blank_sel.language = Some("  ".into());
             assert_eq!(choices(Group::Genre, &m, &blank_sel).len(), 2);
             assert_eq!(choices(Group::Language, &m, &blank_sel).len(), 2);
+        }
+    }
+
+    #[test]
+    fn m53h_same_caption_tags_keep_independent_zero_result_and_language_tail() {
+        for css in [1.0_f32, 1.5] {
+        use crate::bigpicture::screens::library_search::LibraryFacetEntry;
+        use i18n::Lang::{English, SimplifiedChinese};
+        let raw_cn = "\u{52a8}\u{4f5c}";
+        let mut m = model(LibraryTab::AllGames, "");
+        // Distinct canonical catalogue and historical keys can share a
+        // translated caption. The real "All" key also collides with Clear.
+        m.available_tags = ["Action", raw_cn, "All", "[1] All", "Strategy"].map(str::to_owned).to_vec();
+        m.gap16_languages = (0..30).map(|n| format!("Unknown dialect {n:02}")).collect();
+        let tail = format!("Zzz dialect {}", "very long regional caption ".repeat(18)).trim_end().to_owned();
+        m.gap16_languages.extend(["english".into(),"schinese".into(),"zh-cn".into(),tail.clone()]);
+        let mut draft = FilterDraft::default();
+        for action in [LibraryAction::SetSteamOsFilter(SteamOsFilter::Compatible),
+            LibraryAction::SetFacetLanguage(Some("schinese".into())),
+            LibraryAction::ToggleTag(Some("Action".into())),
+            LibraryAction::ToggleTag(Some("Strategy".into()))] {
+            draft.stage(action);
+        }
+        let selection = |draft: &FilterDraft| FilterValues {
+            deck: draft.deck_filter, steamos: draft.steamos_filter,
+            controller_full: draft.controller_full_only, install: draft.install_scope,
+            categories: draft.gap16_facets.categories.iter().copied().collect(),
+            played: draft.gap16_facets.played, language: draft.gap16_facets.language.clone(),
+            tags: draft.selected_tags.clone(), ready: Some(draft.ready_only),
+        };
+        let facts = [
+            (1, Some(2), &["schinese"][..], &["Action","Strategy"][..]),
+            (2, Some(2), &["zh-cn"][..], &[raw_cn,"Strategy"][..]),
+            (3, Some(0), &["schinese"][..], &["Action","Strategy"][..]),
+            (4, Some(2), &["english"][..], &["Action","Strategy"][..]),
+            (5, None, &[][..], &[][..]),
+        ];
+        let project = |draft:&FilterDraft| {
+            let f = filter_for_draft(draft, LibrarySortMode::Recent);
+            facts.iter().filter_map(|&(app, steamos_compat, languages, genres_and_tags)| {
+                let langs=languages.iter().map(|v|(*v).to_owned()).collect::<Vec<_>>();
+                (f.extra.catalog_matches(&[], &langs) && f.matches(&LibraryFacetEntry {
+                    steamos_compat, genres_and_tags, ..Default::default()
+                })).then_some(app)
+            }).collect::<Vec<_>>()
+        };
+        let genre = |m: &LibraryModel, d: &FilterDraft, locale| choices_for_language(Group::Genre, m, &selection(d), locale);
+        let en = genre(&m, &draft, English);
+        let zh = genre(&m, &draft, SimplifiedChinese);
+        let a = drawer_tag_id("Action");
+        let c = drawer_tag_id(raw_cn);
+        let sentinel = Id::unique("gap16-all-genres");
+        let all = drawer_tag_id("All");
+        let index = |rows: &[Choice], id| rows.iter().position(|r|r.id==id).unwrap();
+        let row = |rows: &[Choice], id| rows[index(rows,id)].clone();
+        assert_eq!(en.iter().map(|r|r.id).collect::<Vec<_>>(), zh.iter().map(|r|r.id).collect::<Vec<_>>());
+        assert_ne!(row(&zh,a).label, row(&zh,c).label, "different actionable tags have the same localized caption");
+        assert_ne!(row(&en,sentinel).label, row(&en,all).label, "clear and real tag must be distinguishable");
+        assert_eq!(row(&en,sentinel).label, "All");
+        assert_eq!(row(&en,sentinel).action, Some(LibraryAction::ToggleTag(None)));
+        assert_eq!(row(&en,all).action, Some(LibraryAction::ToggleTag(Some("All".into()))));
+        assert_eq!(row(&zh,c).action, Some(LibraryAction::ToggleTag(Some(raw_cn.into()))));
+        assert!(row(&zh,a).checked && !row(&zh,c).checked);
+        assert_eq!(pending_facet_count(&draft,LibrarySortMode::Recent),4);
+        assert_eq!(project(&draft),[1]);
+        let committed=draft.clone();
+        let mut reordered=m.clone();
+        reordered.available_tags.reverse();
+        let refreshed=genre(&reordered,&draft,SimplifiedChinese);
+        for id in [a,c,sentinel] {
+            assert_eq!(row(&zh,id).label,row(&refreshed,id).label,"catalog order changed caption identity");
+        }
+
+        // Actual published checkbox, real Focus and pointer release.
+        let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(440.0,510.0));
+        let clip=Rect::from_min_size(pos2(80.0,84.0),vec2(240.0,170.0));
+        let units=FilterUnits {css,text:1.5};
+        let mut state=LibraryFilterDrawerState::new(1.0);
+        let mut time=1.0;
+        let mut frame=|state:&mut LibraryFilterDrawerState,draft:&FilterDraft,choice:&Choice,
+                       events:Vec<egui::Event>,retire:bool,y:f32|{
+            time+=0.1;
+            let mut observed=None;
+            let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),time:Some(time),
+                focused:true,events,..Default::default()},|ui|{
+                if ui.ctx().current_pass_index()!=0{return;}
+                state.gap16.live_input.begin(ui.ctx().cumulative_frame_nr(),true,&selection(draft));
+                if retire{state.gap16.live_input.retire_layer();}
+                state.focus.current=Some(choice.id);
+                let mut body=ui.new_child(egui::UiBuilder::new().max_rect(clip));
+                body.set_clip_rect(clip);
+                state.focus.begin_drawer(&body,None,false,|_|false,false);
+                let p=body.painter().with_clip_rect(clip);
+                let h=checkbox_height(&p,clip,29.0,units,choice);
+                let rect=FacetCheckboxLayout::new(clip,y,h,units.css).row;
+                let hit=draw_checkbox(state,&body,&p,clip,y,h,units,Color32::WHITE,choice,false);
+                let painted=state.gap16.live_input.painted.contains_key(&choice.id);
+                state.focus.end(&[choice.id],choice.id);
+                observed=Some((rect,hit,painted));
+            });
+            textures.finish(&mut out);
+            let leading=out.shapes.iter().find_map(|shape|match &shape.shape{
+                egui::Shape::Text(t) if t.galley.job.text==choice.label=>Some(t.galley.rows[0].glyphs.iter().map(|g|g.chr).collect::<String>()),
+                _=>None,
+            });
+            (observed.unwrap(),leading)
+        };
+        let x=row(&zh,a);let y=row(&zh,c);
+        let top=clip.top()+3.0;
+        let (r,first)=frame(&mut state,&draft,&x,vec![],false,top);
+        assert!(r.2);
+        let (_,second)=frame(&mut state,&draft,&y,vec![],true,top);
+        assert_ne!(first.unwrap(),second.unwrap(),"first visible painted line must distinguish same caption");
+        let point=pos2(r.0.left()+16.0,top+12.0);
+        let edge=|pressed|vec![egui::Event::PointerMoved(point),egui::Event::PointerButton{
+            pos:point,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}];
+        assert!(!frame(&mut state,&draft,&y,edge(true),false,top).0.1);
+        // Locale/reflow invalidates old press, even at the same physical slot.
+        let en_raw=row(&en,c);
+        assert!(!frame(&mut state,&draft,&en_raw,edge(false),true,top).0.1);
+        assert!(frame(&mut state,&draft,&en_raw,vec![],false,top).0.2);
+        assert!(!frame(&mut state,&draft,&en_raw,edge(true),false,top).0.1);
+        assert!(frame(&mut state,&draft,&en_raw,edge(false),false,top).0.1);
+        draft.stage(en_raw.action.clone().unwrap());
+        assert_eq!(pending_facet_count(&draft,LibrarySortMode::Recent),5);
+        assert!(project(&draft).is_empty(),"three independent tags must intersect");
+        assert_eq!(project(&committed),[1]);
+        let current=genre(&m,&draft,SimplifiedChinese);
+        draft.stage(row(&current,a).action.unwrap());
+        assert_eq!(project(&draft),[2]);
+        assert_eq!(pending_facet_count(&draft,LibrarySortMode::Recent),4);
+
+        // Actual multilingual inventory: the final over-height row's leading
+        // band is revealed by the production scroll helper, then clicks once.
+        let languages=choices_for_language(Group::Language,&m,&selection(&draft),English);
+        let last=languages.last().unwrap();
+        assert_eq!(last.action,Some(LibraryAction::SetFacetLanguage(Some(tail.clone()))));
+        let id=last.id;
+        let (hidden,_)=frame(&mut state,&draft,last,vec![],true,clip.bottom()+1.0);
+        assert!(!hidden.2);
+        let mut scroll=Scroller::default();
+        scroll.pos=630.0;scroll.target=630.0;
+        follow_centered_filter_row(&mut scroll,hidden.0,clip,630.0);
+        let revealed=hidden.0.top()-(scroll.target-630.0);
+        let (visible,_)=frame(&mut state,&draft,last,vec![],true,revealed);
+        assert!(visible.2 && clip.contains_rect(FilterControlPaint::leading_rect(visible.0,clip)));
+        let contact=pos2(visible.0.left()+16.0,visible.0.top()+12.0);
+        let edges=|pressed|vec![egui::Event::PointerMoved(contact),egui::Event::PointerButton{
+            pos:contact,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}];
+        assert!(!frame(&mut state,&draft,last,edges(true),false,revealed).0.1);
+        assert!(frame(&mut state,&draft,last,edges(false),false,revealed).0.1);
+        assert!(!frame(&mut state,&draft,last,vec![],false,revealed).0.1);
+        draft.stage(last.action.clone().unwrap());
+        assert!(project(&draft).is_empty());
+        assert_eq!(pending_facet_count(&draft,LibrarySortMode::Recent),4);
+        assert_eq!(languages.last().unwrap().id,id);
+        draft.stage(LibraryAction::ClearFilters);
+        assert_eq!(pending_facet_count(&draft,LibrarySortMode::Recent),0);
+        assert_eq!(project(&draft),[1,2,3,4,5]);
+        assert_eq!(pending_facet_count(&committed,LibrarySortMode::Recent),4);
+        assert_eq!(project(&committed),[1],"discard leaves committed result untouched");
         }
     }
 }

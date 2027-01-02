@@ -703,4 +703,81 @@ mod tests {
             assert_eq!(std::fs::read(&path).unwrap(), bad);
         }
     }
+
+    #[test]
+    fn m53a_saver_ac_battery_conflict_then_late_save_requires_new_review() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(FILENAME);
+        // A real private file; the two power rows share one confirmed snapshot.
+        std::fs::write(&path, br#"{"version":1,"ac_minutes":5,"battery_minutes":15,"future":7}"#).unwrap();
+        let at = Instant::now();
+        let mut cache = Cache::default();
+        let read = cache.begin_read(at).unwrap();
+        let initial = perform_at(&path, Work::Read);
+        assert!(!initial.failed);
+        assert!(cache.apply_worker_receipt(read, initial, at, 0).0);
+        let review = cache.snapshot(at);
+        let (ac, ac_work) = cache.begin_edit(review, true, 30, at).unwrap();
+        let exact_pair = |snapshot: Snapshot| snapshot.policy.map(|p| (p.minutes(true), p.minutes(false)));
+        // Switching physical power does not retarget the already captured AC edit.
+        assert_eq!(exact_pair(cache.snapshot(at)), Some((5, 15)));
+        assert!(cache.begin_edit(review, false, 60, at).is_none());
+        // Independent external battery change is merged, not rolled back.
+        std::fs::write(&path, br#"{"version":1,"ac_minutes":5,"battery_minutes":10,"future":7}"#).unwrap();
+        let ac_receipt = perform_at(&path, ac_work);
+        assert!(!ac_receipt.failed);
+        assert!(cache.apply_worker_receipt(ac, ac_receipt, at, 0).0);
+        assert_eq!(exact_pair(cache.snapshot(at)), Some((30, 10)));
+        assert!(cache.begin_edit(review, false, 60, at).is_none());
+
+        let reviewed = cache.snapshot(at);
+        let (battery, battery_work) = cache.begin_edit(reviewed, false, 60, at).unwrap();
+        // The same field was updated independently before this private worker.
+        std::fs::write(&path, br#"{"version":1,"ac_minutes":30,"battery_minutes":5,"future":7}"#).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let rejected = perform_at(&path, battery_work);
+        assert!(rejected.failed);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(cache.apply_worker_receipt(battery, rejected, at, 0).0);
+        assert!(cache.snapshot(at).failed);
+        assert_eq!(exact_pair(cache.snapshot(at)), Some((30, 5)));
+        assert!(cache.begin_edit(reviewed, false, 10, at).is_none());
+
+        // A fresh review permits a new explicit choice. A delayed completion
+        // must release only the slot, never manufacture new authority.
+        let new_review = cache.snapshot(at);
+        let (late, late_work) = cache.begin_edit(new_review, false, 10, at).unwrap();
+        assert_eq!(exact_pair(cache.snapshot(at)), Some((30, 5)));
+        let late_receipt = perform_at(&path, late_work);
+        assert!(!late_receipt.failed);
+        let expired = at + MAX_AGE;
+        assert!(cache.begin_read(expired).is_none());
+        assert!(cache.begin_edit(new_review, true, 15, expired).is_none());
+        // Disk may advance again between a worker's readback and its late delivery.
+        std::fs::write(&path, br#"{"version":1,"ac_minutes":60,"battery_minutes":10,"future":7}"#).unwrap();
+        assert!(cache.apply_worker_receipt(late, late_receipt, expired, 0).0);
+        assert_eq!(exact_pair(cache.snapshot(expired)), None);
+        let readback = cache.begin_read(expired).unwrap();
+        let current = perform_at(&path, Work::Read);
+        assert!(cache.apply_worker_receipt(readback, current, expired, 0).0);
+        let fresh = cache.snapshot(expired);
+        assert_eq!(exact_pair(fresh), Some((60, 10)));
+        assert!(!fresh.failed);
+        assert!(cache.begin_edit(new_review, true, 15, expired).is_none());
+
+        // Retired success AND failed responses cannot change the fresh save.
+        let (new_ac, new_work) = cache.begin_edit(fresh, true, 15, expired).unwrap();
+        assert_eq!(cache.apply_worker_receipt(late, late_receipt, expired, 0), (false, false));
+        assert_eq!(cache.apply_worker_receipt(battery, rejected, expired, 0), (false, false));
+        assert!(cache.snapshot(expired).saving);
+        assert_eq!(exact_pair(cache.snapshot(expired)), Some((60, 10)));
+        let result = perform_at(&path, new_work);
+        assert!(!result.failed);
+        assert!(cache.apply_worker_receipt(new_ac, result, expired, 0).0);
+        assert_eq!(exact_pair(cache.snapshot(expired)), Some((15, 10)));
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(raw["future"], 7);
+        assert_eq!(raw["ac_minutes"], 15);
+        assert_eq!(raw["battery_minutes"], 10);
+    }
 }

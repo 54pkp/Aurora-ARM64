@@ -313,4 +313,132 @@ mod tests {
         assert_eq!(after_disk[0], 0);
         assert_ne!(before_disk[0], 0);
     }
+    #[test]
+    fn m53h_long_disk_filter_reorder_empty_and_old_touch_preserve_exact_dlc_child() {
+        use super::super::{dlc_payload_row_id, guarded_complete_property_row, retire_dlc_payload_input, Focus, Place};
+        use egui::{Event, Id, Modifiers, PointerButton, Rect, TouchDeviceId, TouchId, TouchPhase, pos2, vec2};
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let parent = 42;
+        let selected = 1020;
+        let target = dlc_payload_row_id(parent, selected);
+        let search = Id::new("m53h-fixture-search");
+        let rows: Vec<_> = (0..96).map(|i| (1000 + i, format!("Pack {:02}", i % 3))).collect();
+        let mut sizes: Vec<_> = (0..96).map(|i| Some(1000 - i as u64)).collect();
+        let mut cache = ProjectionCache::default();
+        let sort = Sort::DiskDesc;
+        let query = "Pack";
+        let clip = Rect::from_min_size(pos2(40.0, 50.0), vec2(360.0, 240.0));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0));
+        let h = 60.0;
+        let mut time = 1.0;
+        let mut focus = Focus::default();
+        focus.current = Some(target);
+        let mut frame = |focus: &mut Focus, cache: &mut ProjectionCache, sizes: &[Option<u64>],
+                         query: &str, scroll: f32, installed: bool, confirm: bool, events| {
+            let indices = cache.project(&rows, sizes, query, sort);
+            time += 0.1;
+            let mut observed = None;
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(time), events, ..Default::default()
+            }, |ui| {
+                focus.begin(ui, None, confirm);
+                // Same projection/scope ingredients as dlc_view::draw_inner
+                // and the real parent row receipt. Installation readback is
+                // synthetic; record intents only, never apply a DLC action.
+                let scope = (7u64, 11u64, parent, 23u64, 4u64);
+                let identity = Id::new((scope, query, sort, indices.as_ref(),
+                    cache.presented_rows(), true, 1.5f32.to_bits(), ctx.pixels_per_point().to_bits()));
+                let presentation = Id::new("m53h-fixture-content").with((scope.4, ctx.viewport_id(),
+                    "en", true, false, 1u8, identity));
+                let mut intents = Vec::new();
+                for (rank, &index) in indices.iter().enumerate() {
+                    let child = rows[index].0;
+                    let id = dlc_payload_row_id(parent, child);
+                    let rect = Rect::from_min_size(pos2(clip.left(), clip.top() + h * rank as f32 - scroll),
+                        vec2(clip.width(), h));
+                    if !clip.intersects(rect) {
+                        retire_dlc_payload_input(&ctx, id);
+                        focus.item(ui, id, rect, Rect::NOTHING, Place::Page);
+                        continue;
+                    }
+                    let on = child == selected && installed;
+                    let row_scope = presentation.with((scope.0, scope.1, parent, scope.3, child, on));
+                    if guarded_complete_property_row(ui, focus, id, rect, clip, Some(row_scope), |ui, focus| {
+                        // Actual Focus::item is the activation primitive used
+                        // by paint_dlc_toggle_row; color/track drawing is not
+                        // required for this read-only gesture receipt check.
+                        focus.item(ui, id, rect, clip, Place::Page).activated
+                    }) {
+                        intents.push((child, !on));
+                    }
+                }
+                observed = Some((intents, focus.focused().map(|(r, _)| r)));
+            });
+            textures.finish(&mut output);
+            let (intents, focused) = observed.unwrap();
+            (indices, intents, focused)
+        };
+        let rank = |indices: &[usize], child| indices.iter().position(|&i| rows[i].0 == child).unwrap();
+        let before = cache.project(&rows, &sizes, query, sort);
+        assert_eq!(rank(&before, selected), 20);
+        let scroll = 19.0 * h;
+        assert_eq!(frame(&mut focus, &mut cache, &sizes, query, scroll, false, false, vec![]).1, []);
+        let steady = frame(&mut focus, &mut cache, &sizes, query, scroll, false, false, vec![]);
+        let pos = steady.2.unwrap().center();
+        assert!(clip.contains(pos));
+        assert_eq!(frame(&mut focus, &mut cache, &sizes, query, scroll, false, true, vec![]).1,
+            [(selected, true)]);
+        let touch = |pos, pressed| vec![
+            Event::PointerButton { pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE },
+            Event::Touch { device_id: TouchDeviceId(5), id: TouchId(7), pos, force: None,
+                phase: if pressed { TouchPhase::Start } else { TouchPhase::End } },
+        ];
+        frame(&mut focus, &mut cache, &sizes, query, scroll, false, false, vec![Event::PointerMoved(pos)]);
+        assert!(frame(&mut focus, &mut cache, &sizes, query, scroll, false, false, touch(pos, true)).1.is_empty());
+        let old_signature = cache.presented_rows();
+        // Actual installed disk bytes move the same child to the front.
+        sizes[20] = Some(50_000);
+        let changed = frame(&mut focus, &mut cache, &sizes, query, scroll, true, true, touch(pos, false));
+        assert_ne!(cache.presented_rows(), old_signature);
+        assert_eq!(rank(&changed.0, selected), 0);
+        assert_ne!(rows[changed.0[20]].0, selected);
+        assert!(changed.1.is_empty(), "old release and A cannot edit the different child at the recycled rank");
+        assert_eq!(restore_anchor(Some(selected), &rows, &changed.0), Some(selected));
+        // The host resolves the preserved AppId, not the old display rank.
+        // Reveal its new rank in the fixture, then require a neutral paint
+        // before independent real controller input can toggle that child.
+        focus.current = Some(target);
+        assert!(frame(&mut focus, &mut cache, &sizes, query, 0.0, true, true, vec![]).1.is_empty());
+        assert!(frame(&mut focus, &mut cache, &sizes, query, 0.0, true, false, vec![]).1.is_empty());
+        assert_eq!(frame(&mut focus, &mut cache, &sizes, query, 0.0, true, true, vec![]).1,
+            [(selected, false)]);
+
+        let visible = frame(&mut focus, &mut cache, &sizes, query, 0.0, true, false, vec![]);
+        let pos = visible.2.unwrap().center();
+        frame(&mut focus, &mut cache, &sizes, query, 0.0, true, false, vec![Event::PointerMoved(pos)]);
+        assert!(frame(&mut focus, &mut cache, &sizes, query, 0.0, true, false, touch(pos, true)).1.is_empty());
+        focus.current = Some(search);
+        let empty = frame(&mut focus, &mut cache, &sizes, "no match", 0.0, true, true, vec![]);
+        assert_eq!(status(true, rows.len(), empty.0.len()), Status::NoMatch);
+        assert_eq!(restore_anchor(Some(selected), &rows, &empty.0), None);
+        assert!(empty.1.is_empty());
+        focus.current = Some(target);
+        let returned = frame(&mut focus, &mut cache, &sizes, query, 0.0, true, true, touch(pos, false));
+        assert_eq!(restore_anchor(Some(selected), &rows, &returned.0), Some(selected));
+        assert!(returned.1.is_empty(), "a vanished/reappeared row cannot spend the old touch or A");
+        assert!(frame(&mut focus, &mut cache, &sizes, query, 0.0, true, false, vec![]).1.is_empty());
+        frame(&mut focus, &mut cache, &sizes, query, 0.0, true, false, vec![Event::PointerMoved(pos)]);
+        assert!(frame(&mut focus, &mut cache, &sizes, query, 0.0, true, false, touch(pos, true)).1.is_empty());
+        assert_eq!(frame(&mut focus, &mut cache, &sizes, query, 0.0, true, false, touch(pos, false)).1,
+            [(selected, false)]);
+        // Same rank and geometry but a changed checked/readback value is
+        // a new row scope. A repeated A must not spend the former receipt.
+        assert!(frame(&mut focus, &mut cache, &sizes, query, 0.0, false, true, vec![]).1.is_empty());
+        assert!(frame(&mut focus, &mut cache, &sizes, query, 0.0, false, false, vec![]).1.is_empty());
+        assert_eq!(frame(&mut focus, &mut cache, &sizes, query, 0.0, false, true, vec![]).1,
+            [(selected, true)]);
+    }
+
 }

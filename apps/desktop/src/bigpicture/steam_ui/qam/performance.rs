@@ -1067,30 +1067,58 @@ pub(crate) fn paint_performance_slider(
     // Invalid projections must look disabled and issue no focus highlight or
     // input target. Only a normalized finite fraction from the typed host admits a thumb.
     let fraction = fraction.filter(|value| value.is_finite() && (0.0..=1.0).contains(value));
-    let focused = focused && fraction.is_some();
     let s = primitives::sanitize_scale(scale);
     let p = p.with_clip_rect(visible);
     let palette = SteamSkinPalette::steam_deck_dark();
     let contrast = p.ctx().data(|d| {
         d.get_temp::<bool>(egui::Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
     });
-    let idle = !focused && !contrast;
-    let title_ink = if idle { SpPalette::FIELD_LABEL } else { palette.text_primary };
     let (inset_left, inset_right) = performance_rail_insets(rect.width(), s);
     let left = rect.left() + inset_left;
     let right = rect.right() - inset_right;
     let width = right - left;
-    if caption.is_empty() {
-        paint_qam_field_surface(&p, rect, focused, s);
-    } else {
-        paint_stock_performance_surface(&p, rect, focused, s);
-    }
     let radius = 0.5 * SpMetrics::SLIDER_HANDLE_DIAMETER * s;
     let header = measure_paired_header(&p, width, s, title, caption);
     let header_bottom = rect.top() + header.bottom;
     let rail_y = rect.top() + header.rail_y;
     let header_clip = Rect::from_min_max(pos2(left, rect.top()), pos2(right, header_bottom))
         .intersect(visible);
+    let legend_font = w::font_bold(10.0 * s);
+    let legend_h = p.fonts_mut(|fonts| fonts.row_height(&legend_font));
+    let legend_y = rail_y + radius;
+    // The paired FPS control carries the current profile's exact value and
+    // its bounded endpoints. A visible thumb band alone is not a complete
+    // editable row when a scope switch/reflow leaves its caption or range
+    // under a neighboring clip. Keep the current values passively painted,
+    // but retire focus motion and return no edit travel until all are visible.
+    // Empty-caption HUD rails and callers without paired bounds retain their
+    // original independent geometry contract.
+    let complete_value = if !caption.is_empty() && stops.len() == 2 {
+        let title_rect = Align2::LEFT_TOP.anchor_size(
+            pos2(left, rect.top() + header.title_y), header.title.size());
+        let (value_x, align) = if header.stacked { (left, Align2::LEFT_TOP) } else { (right, Align2::RIGHT_TOP) };
+        let value_rect = align.anchor_size(pos2(value_x, rect.top() + header.value_y), header.value.size());
+        let complete_header = !header.title.elided && !header.value.elided
+            && header_clip.expand(0.0001).contains_rect(title_rect)
+            && header_clip.expand(0.0001).contains_rect(value_rect);
+        let complete_bounds = legend_y + legend_h <= rect.bottom()
+            && stops.iter().enumerate().all(|(i, stop)| {
+                let (x, align) = if i == 0 { (left, Align2::LEFT_TOP) } else { (right, Align2::RIGHT_TOP) };
+                let galley = paint::layout_line(&p, stop, legend_font.clone(),
+                    Color32::PLACEHOLDER, 0.45 * width);
+                let bounds = align.anchor_size(pos2(x, legend_y), galley.size());
+                !stop.is_empty() && !galley.elided && visible.expand(0.0001).contains_rect(bounds)
+            });
+        complete_header && complete_bounds
+    } else { true };
+    let focused = focused && fraction.is_some() && complete_value;
+    let idle = !focused && !contrast;
+    let title_ink = if idle { SpPalette::FIELD_LABEL } else { palette.text_primary };
+    if caption.is_empty() {
+        paint_qam_field_surface(&p, rect, focused, s);
+    } else {
+        paint_stock_performance_surface(&p, rect, focused, s);
+    }
     if header_clip.is_positive() {
         let hp = p.with_clip_rect(header_clip);
         paint::line_galley(&hp, pos2(left, rect.top() + header.title_y), Align2::LEFT_TOP,
@@ -1127,9 +1155,6 @@ pub(crate) fn paint_performance_slider(
         rail_painter.rect_filled(rail, paint::radius(track_height * 0.5), SpPalette::SLIDER_TRACK_UNFILLED);
         rail.shrink2(egui::vec2(radius, 0.0))
     };
-    let legend_font = w::font_bold(10.0 * s);
-    let legend_h = p.fonts_mut(|fonts| fonts.row_height(&legend_font));
-    let legend_y = rail_y + radius;
     if (2..=8).contains(&stops.len()) && travel.is_positive()
         && legend_y + legend_h <= rect.bottom()
     {
@@ -1144,7 +1169,7 @@ pub(crate) fn paint_performance_slider(
             paint::line(&p, pos2(x, legend_y), align, stop, legend_font.clone(), ink, text_width);
         }
     }
-    if fraction.is_some() { usable_hud_overlay_travel(travel, rail_clip, radius) }
+    if fraction.is_some() && complete_value { usable_hud_overlay_travel(travel, rail_clip, radius) }
     else { Rect::NOTHING }
 }
 
@@ -3146,4 +3171,172 @@ mod w14_gpu_discrete_paint_contract {
         assert_eq!(gpu_hz_label(0), "0 MHz");
         assert_eq!(gpu_hz_label(1_150_000_000), "1150 MHz");
     }
+
+    #[test]
+    fn m53h_paired_fps_caption_and_bounds_must_survive_visible_scope_reflow() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 1000.0));
+        for (s, width) in [(1.0_f32, 299.0_f32), (1.42, 129.0), (1.5, 299.0)] {
+            for (title, caption, fraction) in [
+                ("FPS limit", "120 FPS (120 Hz)", 1.0_f32),
+                ("Limite de fréquence d’images", "60 FPS (119.88 Hz)", 0.375),
+                ("FPS limit", "24 FPS (60 Hz)", 0.0),
+            ] {
+                let mut shapes = ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()}, |ui| {
+                    let p = ui.painter();
+                    let h = paired_performance_row_height(p, width*s, s, title, caption);
+                    let row = Rect::from_min_size(pos2(50.0,40.0), vec2(width*s,h*s));
+                    let ticks=["24","120"];
+                    let full=paint_performance_slider(p,row,title,caption,Some(fraction),&ticks,true,s,None);
+                    assert!(full.is_positive(), "complete FPS rail s={s} width={width}");
+                    let radius=0.5*SpMetrics::SLIDER_HANDLE_DIAMETER*s;
+                    let band=Rect::from_min_max(pos2(full.left()-radius,full.center().y-radius),
+                        pos2(full.right()+radius,full.center().y+radius));
+                    let top=Rect::from_min_max(pos2(row.left(),band.top()-0.25*s),row.max);
+                    let bottom=Rect::from_min_max(row.min,pos2(row.right(),band.bottom()+0.25*s));
+                    for clip in [top,bottom] {
+                        assert!(clip.contains_rect(band), "full thumb travel still visible");
+                        let cut=paint_performance_slider(&p.with_clip_rect(clip),row,title,caption,
+                            Some(fraction),&ticks,true,s,None);
+                        assert_eq!(cut,Rect::NOTHING,"caption or bounded endpoints cut, no stale focus/edit travel");
+                    }
+                    assert_eq!(paint_performance_slider(p,row,title,"Off",None,&ticks,true,s,None),Rect::NOTHING);
+                    let restored=paint_performance_slider(p,row,title,caption,Some(fraction),&ticks,true,s,None);
+                    assert_eq!(restored,full);
+                    assert!(paint_hud_overlay_slider(p,row,"Overlay level","",0.5,
+                        &["Off","1","2","3","4"],false,s,None).is_positive());
+                });
+                textures.finish(&mut shapes);
+            }
+        }
+    }
+
+    #[test]
+    fn m53h_profile_switch_off_scaling_and_cut_fps_release_keep_each_profile() {
+        use client::perf_profile::{FpsLimit, RefreshTarget, ScalingMode, ProfileStore, ProfileScope};
+        use egui::{Event,Modifiers,PointerButton,RawInput};
+        let mut store=ProfileStore::default();
+        store.update_active(None,|p|{p.fps_limit=FpsLimit::Fps24;p.scaling_mode=ScalingMode::Fit;p.refresh_target=RefreshTarget::Hz60;});
+        for (app,fps,scale,refresh) in [(41,FpsLimit::Fps120,ScalingMode::Fill,RefreshTarget::Hz120),
+            (42,FpsLimit::Fps60,ScalingMode::Integer,RefreshTarget::Hz120)]{
+            assert!(store.set_per_game_enabled(app,true));
+            assert!(store.update_active(Some(app),|p|{p.fps_limit=fps;p.scaling_mode=scale;p.refresh_target=refresh;}));
+        }
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(855.0,682.0));
+        let rowid=Id::unique("m53h-profile-fps");
+        let press=|pos,pressed|Event::PointerButton{pos,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+        let mut paint=|store:&ProfileStore,app,clip_bottom:bool,events:Vec<Event>| {
+            let profile=store.active_profile(app);
+            let cap=profile.fps_limit.as_u32();
+            let fraction=cap.map(|v|(v-24) as f32/96.0);
+            let caption=cap.map_or_else(||"Off".to_owned(),|v|format!("{v} FPS ({} Hz)",profile.refresh_target.as_hz().unwrap()));
+            let mut bar=Rect::NOTHING;
+            let mut full=Rect::NOTHING;
+            let mut result=(false,false);
+            let mut out=ctx.run_ui(RawInput{screen_rect:Some(screen),events,..Default::default()}, |ui|{
+                let p=ui.painter();
+                let title="FPS limit";
+                let h=paired_performance_row_height(p,299.0,1.0,title,&caption);
+                let row=Rect::from_min_size(pos2(48.0,128.0),vec2(299.0,h));
+                let radius=SpMetrics::SLIDER_HANDLE_DIAMETER*0.5;
+                let (left,right)=performance_rail_insets(row.width(),1.0);
+                let header=measure_paired_header(p,row.width()-left-right,1.0,title,&caption);
+                let y=row.top()+header.rail_y;
+                full=Rect::from_min_max(pos2(row.left()+left+radius,y-3.0),pos2(row.right()-right-radius,y+3.0));
+                let clip=if clip_bottom {Rect::from_min_max(row.min,pos2(row.right(),y+radius+0.25))}else{row};
+                bar=paint_performance_slider(&p.with_clip_rect(clip),row,title,&caption,fraction,&["24","120"],true,1.0,None);
+                // Actual shared pointer contact guard: only current painted travel is writable.
+                let hit=if bar.is_positive(){bar.expand(radius).intersect(clip)}else{Rect::NOTHING};
+                let (down,up)=ui.input(|i|(i.pointer.primary_down(),i.pointer.primary_released()));
+                result=primitives::visible_selection_pointer(ui,rowid,hit,clip,bar.is_positive(),up,
+                    down&&ui.rect_contains_pointer(hit));
+            });
+            textures.finish(&mut out);
+            let thumbs:Vec<_>=out.shapes.iter().filter_map(|draw|match &draw.shape{
+                Shape::Circle(c) if c.fill==SpPalette::FOCUS_BG=>Some(c.center),_=>None}).collect();
+            if let Some(frac)=fraction {
+                assert_eq!(thumbs.len(),1);
+                let target=pos2(full.left()+full.width()*frac,full.center().y);
+                assert!(thumbs[0].distance(target)<0.01,"readback uses only new profile");
+            }else{assert!(thumbs.is_empty());assert_eq!(bar,Rect::NOTHING);}
+            if clip_bottom {assert_eq!(bar,Rect::NOTHING);}
+            else{assert!(out.shapes.iter().any(|draw|matches!(&draw.shape,Shape::Text(t) if t.galley.text()==caption&&!t.galley.elided)));}
+            (bar,result)
+        };
+        let full=paint(&store,Some(41),false,vec![]).0;
+        assert!(full.is_positive());
+        let contact=full.right_center();
+        assert_eq!(paint(&store,Some(41),false,vec![Event::PointerMoved(contact),press(contact,true)]).1,(false,true));
+        assert_eq!(store.active_scope(Some(42)),ProfileScope::PerGame(42));
+        assert_eq!(store.active_profile(Some(42)).scaling_mode,ScalingMode::Integer);
+        assert_eq!(paint(&store,Some(42),true,vec![]).1,(false,false));
+        assert_eq!(paint(&store,Some(42),false,vec![press(contact,false)]).1,(false,false));
+        assert_eq!(store.active_profile(Some(42)).fps_limit,FpsLimit::Fps60);
+        assert!(store.update_active(Some(41),|p|p.fps_limit=FpsLimit::Off));
+        assert_eq!(store.remembered_fps(Some(41)),Some(FpsLimit::Fps120));
+        assert_eq!(paint(&store,Some(41),false,vec![]).0,Rect::NOTHING);
+        assert!(store.set_per_game_enabled(41,false));
+        assert_eq!(store.active_scope(Some(41)),ProfileScope::Global);
+        assert_eq!(store.active_profile(Some(41)).scaling_mode,ScalingMode::Fit);
+        let global=paint(&store,None,false,vec![]).0;
+        let fresh=global.left_center();
+        assert_eq!(paint(&store,None,false,vec![Event::PointerMoved(fresh),press(fresh,true)]).1,(false,true));
+        assert_eq!(paint(&store,None,false,vec![press(fresh,false)]).1,(true,false));
+        assert_eq!(store.active_profile(None).fps_limit,FpsLimit::Fps24);
+        assert_eq!(store.active_profile(Some(42)).fps_limit,FpsLimit::Fps60);
+        assert!(store.set_per_game_enabled(41,true));
+        assert_eq!(store.active_profile(Some(41)).scaling_mode,ScalingMode::Fill);
+        assert_eq!(store.active_profile(Some(41)).fps_limit,FpsLimit::Off);
+    }
+    #[test]
+    fn m53h_cut_range_retires_the_old_focus_pop_without_erasing_new_readback() {
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(855.0,682.0));
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let mut now=1.0;
+        let mut frame=|caption:&str,frac:f32,cut:bool|{
+            let mut bar=Rect::NOTHING;
+            let mut raw=egui::RawInput{screen_rect:Some(screen),time:Some(now),focused:true,..Default::default()};
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused=Some(true);
+            now+=0.05;
+            let mut out=ctx.run_ui(raw,|ui|{
+                let p=ui.painter();
+                let title="FPS limit";
+                let h=paired_performance_row_height(p,299.0,1.0,title,caption);
+                let row=Rect::from_min_size(pos2(48.0,128.0),vec2(299.0,h));
+                let (left,right)=performance_rail_insets(row.width(),1.0);
+                let header=measure_paired_header(p,row.width()-left-right,1.0,title,caption);
+                let radius=SpMetrics::SLIDER_HANDLE_DIAMETER*0.5;
+                let clip=if cut {Rect::from_min_max(row.min,pos2(row.right(),row.top()+header.rail_y+radius+0.25))}else{row};
+                bar=paint_performance_slider(&p.with_clip_rect(clip),row,title,caption,
+                    Some(frac),&["24","120"],true,1.0,
+                    Some(primitives::SpSliderFocus{id:Id::unique("m53h-focus-motion"),animate:true}));
+            });
+            textures.finish(&mut out);
+            let focus=out.shapes.iter().any(|shape|matches!(&shape.shape,Shape::Rect(r)
+                if r.fill==SpPalette::GREYNEUTRAL_8&&r.stroke.color==SpPalette::FOCUS_BG));
+            let thumb=out.shapes.iter().find_map(|shape|match &shape.shape{
+                Shape::Circle(c) if c.fill==SpPalette::FOCUS_BG=>Some((c.center,c.radius)),
+                _=>None}).expect("current thumb remains readable");
+            (bar,focus,thumb)
+        };
+        let (a,focused,(_,r))=frame("120 FPS (120 Hz)",1.0,false);
+        assert!(a.is_positive()&&focused&&r>12.0);
+        let (cut,focused,(_,radius))=frame("60 FPS (120 Hz)",0.375,true);
+        assert!(!focused,"a clipped paired range cannot paint the prior focus face");
+        assert_eq!(cut,Rect::NOTHING);
+        assert!((radius-12.0).abs()<0.001,"old focus pop must retire, but not paint a stale value");
+        let (b,focused,(center,new_radius))=frame("60 FPS (120 Hz)",0.375,false);
+        assert!(b.is_positive()&&focused);
+        assert!((new_radius-r).abs()<0.001,"fresh visible scope focus pop may start independently");
+        assert!(center.distance(pos2(b.left()+0.375*b.width(),b.center().y))<0.01);
+    }
+
+
 }

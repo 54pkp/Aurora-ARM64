@@ -1598,6 +1598,103 @@ mod tests {
     }
 
     #[test]
+    fn m53h_paused_queue_handoff_same_tuple_requires_fresh_successor_eta() {
+        use crate::builtin::downloads::{NativeQueueFrame, NativeTransfer};
+        use super::super::download_rate::{observed_rate_label_in, cap_milli_per_kib};
+        use i18n::Lang::{English, French};
+        // A capped rate is deliberately identical on two different jobs.
+        // Tuple inequality cannot be the only test of the job boundary.
+        let speed = 256 * client::download::BYTES_PER_KIB;
+        let first_status = DownloadStatus {
+            app_id: 41, phase: Phase::Downloading, downloaded: 400_000,
+            download_total: 924_288, disk_done: 40, disk_total: 200,
+            speed, disk_speed: 7, ..Default::default()
+        };
+        let tuple = Some((speed, 7));
+        let first = NativeTransfer {
+            owner: 7, login_epoch: 12, app: 41, job: 9,
+            metrics: transfer_readback(&first_status, true, None),
+            cancellable: true, pausable: true, resumable: false,
+        };
+        let mut frame = NativeQueueFrame {
+            worker: Some((41, 9)), current: Some(first), upcoming: vec![42],
+            queue_published: true, catalog_ready: true, last_result: None,
+        };
+        let ready = SnapshotMode::Ready;
+        assert_eq!(current_worker_readback(&frame, 7, 12, ready, true, |_| tuple)
+            .unwrap().eta_seconds, Some(2));
+        assert_eq!(cap_milli_per_kib(false) * 256, speed);
+        assert_eq!(cap_milli_per_kib(true) * 256, speed * 8);
+        assert_eq!(observed_rate_label_in(speed, false, English), "262.1 KB/s");
+        assert_eq!(observed_rate_label_in(speed, true, English), "2.1 Mbps");
+        assert_eq!(observed_rate_label_in(speed, true, French), "2,1 Mbps");
+
+        let paused_status = DownloadStatus { paused: true, ..first_status.clone() };
+        frame.current = Some(NativeTransfer {
+            metrics: transfer_readback(&paused_status, true, None),
+            pausable: false, resumable: true, ..first
+        });
+        let paused = current_worker_readback(&frame, 7, 12, ready, true,
+            |_| panic!("paused worker requested a rate")).unwrap();
+        assert_eq!((paused.network_bps, paused.disk_bps, paused.eta_seconds), (0, 0, None));
+        assert_eq!(paused.network, first.metrics.network);
+
+        // Scheduler switches before the successor's first publication.
+        frame.worker = Some((42, 10));
+        frame.upcoming.clear();
+        assert!(current_worker_readback(&frame, 7, 12, ready, true,
+            |_| panic!("torn handoff consulted old worker")).is_none());
+
+        let mut second = DownloadStatus {
+            app_id: 42, downloaded: 10, download_total: 1_048_586,
+            disk_done: 2, disk_total: 300, ..first_status
+        };
+        let next = NativeTransfer {
+            app: 42, job: 10, metrics: transfer_readback(&second, true, None), ..first
+        };
+        frame.current = Some(next);
+        let read = |frame: &NativeQueueFrame, online, witness| {
+            current_worker_readback(frame, 7, 12, ready, online, |job| {
+                assert_eq!((job.owner, job.login_epoch, job.app, job.job), (7, 12, 42, 10));
+                witness
+            }).unwrap()
+        };
+        let unmeasured = read(&frame, true, None);
+        assert_eq!((unmeasured.network_bps, unmeasured.disk_bps, unmeasured.eta_seconds), (0, 0, None));
+        assert_eq!(unmeasured.network, next.metrics.network);
+        let current = read(&frame, true, tuple);
+        assert_eq!(current.eta_seconds, Some(4));
+        assert_ne!(current.eta_seconds, first.metrics.eta_seconds);
+
+        let offline = current_worker_readback(&frame, 7, 12, ready, false,
+            |_| panic!("offline requested cached online throughput")).unwrap();
+        assert_eq!(offline.phase, TransferActivity::Offline);
+        assert_eq!((offline.network_bps, offline.disk_bps, offline.eta_seconds), (0, 0, None));
+        assert_eq!(offline.network, next.metrics.network);
+        assert_eq!(read(&frame, true, None).eta_seconds, None);
+
+        // Rewind/replan while the numerical rate remains unchanged. A missing
+        // receipt (including a retired clock era) cannot revive the ETA.
+        second.downloaded = 2;
+        second.download_total = 2 + speed * 8;
+        second.disk_done = 1;
+        frame.current = Some(NativeTransfer {
+            metrics: transfer_readback(&second, true, None), ..next
+        });
+        for _ in 0..9 {
+            let pending = read(&frame, true, None);
+            assert_eq!((pending.network_bps, pending.disk_bps, pending.eta_seconds), (0, 0, None));
+            assert_eq!(pending.network.done, 2);
+            assert_eq!(pending.network.total, Some(2 + speed * 8));
+        }
+        let recovered = read(&frame, true, tuple);
+        assert_eq!(recovered.eta_seconds, Some(8));
+        assert_eq!(recovered.disk.done, 1);
+        assert_eq!(observed_rate_label_in(recovered.network_bps, true, English), "2.1 Mbps");
+        assert_eq!(observed_rate_label_in(recovered.network_bps, false, English), "262.1 KB/s");
+    }
+
+    #[test]
     fn w52_m12r_shared_rates_keep_paused_amounts_even_with_matching_stale_speeds() {
         let status = DownloadStatus {
             app_id: 41, phase: Phase::Downloading, downloaded: 30, download_total: 100,

@@ -4257,6 +4257,125 @@ mod tests {
     }
 
     #[test]
+    fn m53h_empty_same_day_long_timeline_back_and_first_read_removal_keep_tail_target() {
+        use crate::bigpicture::focus::Dir;
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+        let pane = Rect::from_min_max(pos2(780.0, 60.0), pos2(1170.0, 740.0));
+        let span = Rangef::new(800.0, 1150.0);
+        let settings = qa_id("notification-preferences");
+        let mut focus = Focus::default();
+        focus.current = Some(settings);
+        let mut inbox = model::Notifications::default();
+        let title = "Very long synthetic notification title with repeated words ".repeat(8);
+        let mut time = 1.0;
+        let mut frame = |focus: &mut Focus, inbox: &model::Notifications,
+                         start_y, refresh, shown: bool, direction, confirm, events| {
+            time += 0.1;
+            let window = NoticeWindow::new(Some(inbox));
+            let mut m = w27_live_notice_fixture();
+            m.items = window.rows().map(|(index, n)| NotificationRowItem {
+                id: n.id, index, time: n.time, read: n.read, is_chat: false,
+                invite_identity: None, preview_text: n.text.clone().unwrap_or_default(),
+                age_label: "synthetic age".into(),
+            }).collect();
+            m.unread = inbox.unread;
+            m.refresh = refresh;
+            m.can_mark_all = window.complete_unread();
+            let mut observed = None;
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(time), events, ..Default::default()
+            }, |ui| {
+                if !shown { return; } // B: host removes the notice drawer subtree.
+                focus.begin(ui, direction, confirm);
+                let mut pictures = Vec::new();
+                let action = draw_notifications_in_window(ui, focus, pane, span, start_y, 1.5,
+                    true, Place::Page, &m, &window, false,
+                    |_, id, index, rect| pictures.push((id, index, rect))).1;
+                observed = Some((action, pictures, focus.focused().map(|r| r.0),
+                    existing_notice_press(ui).map(|p| p.0)));
+            });
+            let empty = output.shapes.iter().any(|entry| has_text(&entry.shape, "You're all caught up."));
+            let long_title = observed.as_ref().and_then(|row| row.2).is_some_and(|row| output.shapes.iter().any(|entry| row.contains_rect(entry.clip_rect) && has_text(&entry.shape, &title)));
+            textures.finish(&mut output);
+            (observed, empty, long_title)
+        };
+        let mut start = pane.top();
+        let (initial, empty, _) = frame(&mut focus, &inbox, start, 1, true, None, false, vec![]);
+        assert!(empty && initial.unwrap().1.is_empty());
+        for id in 1000..1032 {
+            inbox.items.push(model::Notification {
+                id, time: 1_767_225_602, text: Some(title.clone()), ..Default::default()
+            });
+        }
+        inbox.unread = 32;
+        let (arrived, empty, _) = frame(&mut focus, &inbox, start, 2, true, None, true, vec![]);
+        assert!(!empty);
+        assert_eq!(arrived.unwrap().0, None, "arrival consumes the previous empty-page edge");
+        assert_eq!(focus.current, Some(settings));
+        // Real directional navigation visits every distinct row despite
+        // equal timestamps and identical long titles in one date group.
+        for index in 0..32 {
+            let (moved, _, _) = frame(&mut focus, &inbox, start, 2, true, Some(Dir::Down), false, vec![]);
+            let moved = moved.unwrap();
+            assert_eq!(moved.0, None);
+            assert_eq!(focus.current, Some(notice_id(1000 + index as u64, index)));
+            let rect = moved.2.unwrap();
+            if !pane.contains_rect(rect) {
+                start -= rect.center().y - pane.center().y;
+                let (settled, _, _) = frame(&mut focus, &inbox, start, 2, true, None, false, vec![]);
+                assert!(pane.contains_rect(settled.unwrap().2.unwrap()));
+            }
+        }
+        let (tail, _, drawn_title) = frame(&mut focus, &inbox, start, 2, true, None, false, vec![]);
+        let tail = tail.unwrap();
+        assert!(drawn_title, "long title must be painted, not only registered");
+        let pos = tail.2.unwrap().center();
+        assert!(tail.1.iter().any(|(id, index, rect)| (*id, *index) == (1031, 31) && pane.contains_rect(*rect)));
+        let touch = |pos, pressed| vec![
+            Event::PointerButton { pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE },
+            Event::Touch { device_id: TouchDeviceId(9), id: TouchId(4), pos, force: None,
+                phase: if pressed { TouchPhase::Start } else { TouchPhase::End } },
+        ];
+        frame(&mut focus, &inbox, start, 2, true, None, false, vec![Event::PointerMoved(pos)]);
+        let (down, _, _) = frame(&mut focus, &inbox, start, 2, true, None, false, touch(pos, true));
+        assert_eq!(down.unwrap().3, Some(notice_id(1031, 31)));
+        assert!(frame(&mut focus, &inbox, start, 2, false, None, false, vec![]).0.is_none());
+        // While the drawer is closed, the first event is read/removed and
+        // a different same-group event appears at its old end. No event
+        // may inherit the old tail's physical contact or original slot.
+        inbox.items[0].read = true;
+        inbox.items.remove(0);
+        inbox.items.push(model::Notification {
+            id: 2000, time: 1_767_225_602, text: Some(title.clone()), ..Default::default()
+        });
+        assert!(matching_visible_notice(true, &inbox.items, 1031, 31).is_none());
+        assert_eq!(matching_visible_notice(true, &inbox.items, 1031, 30).map(|n| n.id), Some(1031));
+        let (reopened, _, _) = frame(&mut focus, &inbox, start, 3, true, None, true, touch(pos, false));
+        let reopened = reopened.unwrap();
+        assert_eq!((reopened.0, reopened.3), (None, None));
+        assert_eq!(focus.current, Some(notice_id(1031, 30)));
+        start -= reopened.2.unwrap().center().y - pane.center().y;
+        let (settled, _, _) = frame(&mut focus, &inbox, start, 3, true, None, false, vec![]);
+        let settled = settled.unwrap();
+        let pos = settled.2.unwrap().center();
+        assert!(settled.1.iter().any(|(id, index, rect)| (*id, *index) == (1031, 30) && pane.contains_rect(*rect)));
+        // Fresh controller confirm and a separate pointer sequence both
+        // emit only the verified ID and current original service slot.
+        let (confirm, _, _) = frame(&mut focus, &inbox, start, 3, true, None, true, vec![]);
+        assert_eq!(confirm.unwrap().0, Some(ActivityAction::OpenNotification { id: 1031, index: 30 }));
+        frame(&mut focus, &inbox, start, 3, true, None, false, vec![Event::PointerMoved(pos)]);
+        assert_eq!(frame(&mut focus, &inbox, start, 3, true, None, false, touch(pos, true)).0.unwrap().3,
+            Some(notice_id(1031, 30)));
+        assert_eq!(frame(&mut focus, &inbox, start, 3, true, None, false, touch(pos, false)).0.unwrap().0,
+            Some(ActivityAction::OpenNotification { id: 1031, index: 30 }));
+    }
+
+    #[test]
     fn m46n_qam_last_unread_cancel_recovers_empty_and_requires_fresh_confirm() {
         use crate::bigpicture::focus::Dir;
         use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};

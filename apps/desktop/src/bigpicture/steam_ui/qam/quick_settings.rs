@@ -1049,6 +1049,48 @@ fn observe_target<T: Copy + Send + Sync + 'static>(
     })
 }
 
+#[allow(clippy::type_complexity)]
+fn observe_level_step(
+    ui: &Ui, id: Id, frame: u64, step_target: Option<LevelStepTarget>, scoped: bool,
+) -> (Option<Option<LevelStepTarget>>, bool, Id) {
+    // The step belongs to a logical stock rail in this viewport, not to
+    // its transient child Ui. A replacement child must see the old scoped
+    // target (or the missing frame), so a held direction cannot begin a
+    // new output/microphone action just because its widget namespace changed.
+    // Legacy projections without a live scope retain their local behavior.
+    let step_key = if scoped {
+        Id::new(("qam-quick-level-scoped-step", ui.ctx().viewport_id(), id))
+    } else {
+        ui.id().with("qam-quick-level-step").with(id)
+    };
+    let prior_step = observe_target(ui.ctx(), step_key, frame, step_target);
+    let step_matches = prior_step.is_none_or(|previous| previous == step_target);
+    let fresh_key = step_key.with("fresh-direction-required");
+    if prior_step.is_some_and(|previous| match (previous, step_target) {
+        (Some(before), Some(now)) => !before.same_owner(now),
+        (None, None) => false,
+        _ => true,
+    }) {
+        ui.ctx().data_mut(|data| data.insert_temp(fresh_key, true));
+    }
+    (prior_step, step_matches, fresh_key)
+}
+fn admitted_level_step(
+    ui: &Ui, frame: u64, fresh_key: Id, step_target: Option<LevelStepTarget>,
+    pct: u8, min_pct: u8, delta: i32,
+) -> Option<u8> {
+    if delta == 0 {
+        return None;
+    }
+    if ui.ctx().data(|data| data.get_temp::<bool>(fresh_key)).unwrap_or(false) {
+        if step_target.is_none() || ui.ctx().will_discard() || !fresh_level_direction(ui.ctx(), frame, delta) {
+            return None;
+        }
+        ui.ctx().data_mut(|data| data.remove::<bool>(fresh_key));
+    }
+    stepped_level_percent(pct, min_pct, delta)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NightInteraction {
     pub revision: u64,
@@ -2254,17 +2296,8 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         } else {
             None
         };
-        let step_key = ui.id().with("qam-quick-level-step").with(id);
-        let prior_step = observe_target(ui.ctx(), step_key, frame, step_target);
-        let step_matches = prior_step.is_none_or(|previous| previous == step_target);
-        let fresh_key = step_key.with("fresh-direction-required");
-        if prior_step.is_some_and(|previous| match (previous, step_target) {
-            (Some(before), Some(now)) => !before.same_owner(now),
-            (None, None) => false,
-            _ => true,
-        }) {
-            ui.ctx().data_mut(|data| data.insert_temp(fresh_key, true));
-        }
+        let (prior_step, step_matches, fresh_key) =
+            observe_level_step(ui, id, frame, step_target, drag_scope.is_some());
         let stable_nav = nav_target.is_some() && prior_nav == Some(nav_target);
         let old_icon_press = take_quick_toggle_press(ui.ctx(), nav_key.with("icon-press"));
         // A touch on the actual painted icon is a navigation contact. The
@@ -2413,16 +2446,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         let delta = if step_matches && step_item == Some(id) && focus.current == Some(id)
             && !pointer_down && !pointer_pressed && !pointer_released
         { step_delta } else { 0 };
-        if delta == 0 {
-            return None;
-        }
-        if ui.ctx().data(|data| data.get_temp::<bool>(fresh_key)).unwrap_or(false) {
-            if step_target.is_none() || ui.ctx().will_discard() || !fresh_level_direction(ui.ctx(), frame, delta) {
-                return None;
-            }
-            ui.ctx().data_mut(|data| data.remove::<bool>(fresh_key));
-        }
-        let next = stepped_level_percent(pct, min_pct, delta)?;
+        let next = admitted_level_step(ui, frame, fresh_key, step_target, pct, min_pct, delta)?;
         if key == "brightness" && keep_backlight_focus
             && let (Some(scope), Some(endpoint)) = (drag_scope, endpoint)
         {
@@ -3841,6 +3865,168 @@ mod tests {
                 Some(QuickSettingsSectionIntent::ToggleBluetooth(false)));
             assert_eq!(h.frame(0.0, None, false, false).2, None);
         }
+    }
+
+
+    #[test]
+    fn w53_qam_scoped_steps_cannot_follow_reparented_same_name_output_or_mic() {
+        use egui::{Event, Key, Modifiers, UiBuilder};
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 500.0));
+        let row = Rect::from_min_size(egui::pos2(20.0, 80.0), egui::vec2(420.0, 64.0));
+        for (kind, cache_row, icon) in [("volume", "output", QamRowIcon::VolumeSpeaker),
+            ("microphone", "microphone", QamRowIcon::Microphone)] {
+            for (skip_paint, keyboard) in [(false, false), (true, true)] {
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let scope = QuickSettingsDragScope {account:1,login:2,launch_epoch:3,game:Some(42),
+                    launch_revision:4,drawer:5,visit:6,page_visit:7,configure:Some(8),
+                    viewport:egui::ViewportId::ROOT,pixels_per_point:1.0f32.to_bits(),bounds:screen};
+                let identity_a = (11_u64, 43_u32, 21_u64, "Twin");
+                let identity_b = (12_u64, 45_u32, 22_u64, "Twin");
+                let endpoint_a = observe_qam_endpoint(&ctx, cache_row, Some(&identity_a)).unwrap();
+                let endpoint_b = observe_qam_endpoint(&ctx, cache_row, Some(&identity_b)).unwrap();
+                assert_ne!(endpoint_a, endpoint_b);
+                let geometry = panel_paint::qam_slider_geometry(row, egui::Rangef::new(row.left()+12.0,row.right()-12.0),icon,1.0);
+                let mut frame = |child: u64, target: Option<LevelStepTarget>, delta: i32, stamp: Option<i32>, events: Vec<Event>, render: bool| {
+                    let mut result = None;
+                    let mut out = ctx.run_ui(egui::RawInput {screen_rect:Some(screen),focused:true,events,..Default::default()}, |ui| {
+                        if let Some(stamp)=stamp {
+                            let frame=ctx.cumulative_frame_nr();
+                            ctx.data_mut(|d|d.insert_temp(Id::new("qam-fresh-game-gain-direction"),(frame,stamp)));
+                        }
+                        let ui = ui.new_child(UiBuilder::new().id_salt(("same-qam-row-child",child)).max_rect(screen));
+                        if render {
+                            let f = ctx.cumulative_frame_nr();
+                            let (_, stable, fresh) = observe_level_step(&ui,row_id(kind),f,target,true);
+                            let proposed = admitted_level_step(&ui,f,fresh,target,50,0,if stable {delta} else {0});
+                            result = proposed.map(|value| (target.unwrap().endpoint,value));
+                        }
+                    });
+                    textures.finish(&mut out);
+                    result
+                };
+                let old = LevelStepTarget {scope,endpoint:endpoint_a,geometry,muted:Some(false)};
+                let new = LevelStepTarget {scope:QuickSettingsDragScope {visit:scope.visit+1,
+                    page_visit:scope.page_visit+1,configure:Some(9),..scope},endpoint:endpoint_b,..old};
+                assert_eq!(frame(1,Some(old),0,None,vec![],true),None);
+                let key = |pressed,repeat| Event::Key {key:Key::ArrowRight,physical_key:Some(Key::ArrowRight),
+                    pressed,repeat,modifiers:Modifiers::NONE};
+                let initial = if keyboard {vec![key(true,false)]} else {vec![]};
+                assert_eq!(frame(1,Some(old),1,Some(1),initial,true),Some((endpoint_a,55)));
+                if skip_paint {
+                    assert_eq!(frame(1,None,0,None,vec![],false),None); // closed panel
+                }
+                // New Ui id with the same logical gain row; the caller's old
+                // stock focus and held Step must not choose a replacement.
+                assert_eq!(frame(2,Some(new),1,None,vec![],true),None,
+                    "first paint of replacement child inherited a stale horizontal step");
+                let repeats = if keyboard {vec![key(true,true)]} else {vec![]};
+                assert_eq!(frame(2,Some(new),1,None,repeats,true),None);
+                assert_eq!(frame(2,Some(new),1,Some(-1),vec![],true),None);
+                if keyboard {
+                    assert_eq!(frame(2,Some(new),0,None,vec![key(false,false)],true),None);
+                    assert_eq!(frame(2,Some(new),1,None,vec![key(true,false)],true),Some((endpoint_b,55)));
+                } else {
+                    assert_eq!(frame(2,Some(new),1,Some(1),vec![],true),Some((endpoint_b,55)));
+                }
+                assert_eq!(frame(2,Some(new),1,None,vec![],true),Some((endpoint_b,55)));
+            }
+        }
+    }
+
+    #[test]
+    fn w53_qam_reparented_output_request_does_not_own_new_same_label_contact() {
+        use egui::UiBuilder;
+        let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let screen=Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(600.0,500.0));
+        let row=Rect::from_min_size(egui::pos2(20.0,80.0),egui::vec2(420.0,64.0));
+        let geometry=panel_paint::qam_slider_geometry(row,egui::Rangef::new(32.0,428.0),QamRowIcon::VolumeSpeaker,1.0);
+        let base_scope=QuickSettingsDragScope {account:1,login:2,launch_epoch:3,game:Some(42),launch_revision:4,
+            drawer:5,visit:6,page_visit:7,configure:Some(8),viewport:egui::ViewportId::ROOT,
+            pixels_per_point:1.0f32.to_bits(),bounds:screen};
+        let named_a=(41_u64,17_u32,59_u64,"Twin");
+        let named_b=(44_u64,18_u32,63_u64,"Twin");
+        let gen_a=observe_qam_endpoint(&ctx,"output",Some(&named_a)).unwrap();
+        let gen_b=observe_qam_endpoint(&ctx,"output",Some(&named_b)).unwrap();
+        let mut frame=|id:u8,generation:u64,visit:u64,request:u64,old_receipt:u64| {
+            let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui|{
+                let ui=ui.new_child(UiBuilder::new().id_salt(("qam-contact-child",id)).max_rect(screen));
+                let key=ui.id().with("qam-quick-level-pointer");
+                // The real renderer forms this ticket from an admitted
+                // synthetic rail contact. No actual request is submitted.
+                let ticket=QamLevelDrag {row:row_id("volume"),endpoint:generation,
+                    scope:QuickSettingsDragScope {visit,..base_scope},geometry,contact:QamContact::Mouse,
+                    position:geometry.thumb_center(0.75),observed:50,muted:Some(false),
+                    request:None,frame:ctx.cumulative_frame_nr()};
+                ctx.data_mut(|d|d.insert_temp(key,ticket));
+                bind_quick_level_drag(&ui,"volume",request);
+                assert_eq!(ctx.data(|d|d.get_temp::<QamLevelDrag>(key)).unwrap().request,Some(request));
+                retire_quick_level_drag(&ui,"volume",Some(old_receipt));
+                assert_eq!(ctx.data(|d|d.get_temp::<QamLevelDrag>(key)).unwrap().endpoint,generation);
+                retire_quick_level_drag(&ui,"microphone",Some(request));
+                assert_eq!(ctx.data(|d|d.get_temp::<QamLevelDrag>(key)).unwrap().request,Some(request));
+                retire_quick_level_drag(&ui,"volume",Some(request));
+                assert!(ctx.data(|d|d.get_temp::<QamLevelDrag>(key)).is_none());
+            });
+            textures.finish(&mut out);
+        };
+        frame(1,gen_a,6,100,99);
+        frame(2,gen_b,7,101,100); // same label and new child, stale failure cannot retire
+        assert!(qam_endpoint_generation(&ctx,"output",Some(&named_a)).is_none());
+        assert_eq!(qam_endpoint_generation(&ctx,"output",Some(&named_b)),Some(gen_b));
+    }
+
+
+    #[test]
+    fn w53_qam_real_stock_slider_reparent_never_steps_same_name_replacement() {
+        let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(800.0,700.0));
+        let pane=Rect::from_min_size(egui::pos2(300.0,0.0),vec2(380.0,700.0));
+        let model=QuickSettingsSectionsModel {
+            brightness_pct:Some(50),can_set_brightness:true,volume_pct:Some(50),
+            volume_muted:false,can_set_volume:true,microphone_pct:Some(50),
+            airplane_mode:Some(false),wifi_enabled:Some(false),bluetooth_enabled:Some(false),
+            night_mode:Some(false),auto_scale_ui:Some(false),
+        };
+        let mut focus=Focus::default();
+        let mut frame=|child:u64,visit:u64,endpoint:u64,step:i32,fresh:bool,render:bool| {
+            let mut intent=None;
+            let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),focused:true,..Default::default()}, |ui| {
+                if fresh {
+                    crate::bigpicture::quick_access::app_volume_target::stamp_gain_direction(&ctx,step);
+                }
+                let body=ui.new_child(egui::UiBuilder::new().id_salt(("scoped-stock-slider-child",child)).max_rect(pane));
+                if render {
+                    focus.current=Some(row_id("volume"));
+                    focus.begin(&body,None,false);
+                    let scope=QuickSettingsDragScope {account:1,login:2,launch_epoch:3,game:Some(42),
+                        launch_revision:4,drawer:5,visit,page_visit:visit,configure:Some(visit),
+                        viewport:ctx.viewport_id(),pixels_per_point:ctx.pixels_per_point().to_bits(),bounds:screen};
+                    (_,intent)=draw_scoped_quick_settings_sections(&body,&mut focus,Some(row_id("volume")),
+                        step,pane,screen,20.0,1.0,true,false,Place::Page,&model,
+                        QuickSettingsAvailability::default(),QuickSettingsDragTargets {
+                            scope:Some(scope),volume:Some(endpoint),..Default::default()
+                        });
+                    assert!(focus.exists(row_id("volume")));
+                }
+            });
+            textures.finish(&mut out);
+            intent
+        };
+        let old_identity=(101_u64,41_u32,1_u64,"Twin");
+        let new_identity=(102_u64,44_u32,2_u64,"Twin");
+        let old=observe_qam_endpoint(&ctx,"output",Some(&old_identity)).unwrap();
+        assert_eq!(frame(1,1,old,0,false,true),None);
+        assert_eq!(frame(1,1,old,1,true,true),Some(QuickSettingsSectionIntent::SetVolume(55)));
+        assert_eq!(frame(1,1,old,0,false,false),None);
+        let new=observe_qam_endpoint(&ctx,"output",Some(&new_identity)).unwrap();
+        assert_ne!(new,old);
+        assert_eq!(frame(2,2,new,1,false,true),None);
+        assert_eq!(frame(2,2,new,1,false,true),None);
+        assert_eq!(frame(2,2,new,1,true,true),Some(QuickSettingsSectionIntent::SetVolume(55)));
+        assert_eq!(model.volume_pct,Some(50),"renderer intents never mutate readback");
     }
 
     #[test]

@@ -20,7 +20,7 @@ fn key_cue(key: &str) -> String {
     cue
 }
 
-fn distinguish_labels(all_label: &str, options: &mut [(String, String, Choice)]) {
+pub(super) fn distinguish_labels(all_label: &str, options: &mut [(String, String, Choice)], prefer_leading: bool) {
     let all_order = all_label.to_lowercase();
     let mut counts = HashMap::from([(all_order.clone(), 1usize)]);
     for (order, _, _) in options.iter() {
@@ -40,7 +40,7 @@ fn distinguish_labels(all_label: &str, options: &mut [(String, String, Choice)])
         // In particular the clear row can be visibly identical to a real
         // option at the viewport edge, even if both captions are short.
         // Mark that option in its first band; keep the clear caption unchanged.
-        if *order == all_order || row.label.chars().chain(cue.chars()).nth(32).is_some() {
+        if prefer_leading || *order == all_order || row.label.chars().chain(cue.chars()).nth(32).is_some() {
             let slot = leading_slots.entry(order.as_str()).or_default();
             loop {
                 // Choices are already sorted by original caption and canonical
@@ -113,7 +113,7 @@ fn choices_from_inventory(
     // Keep the translated base caption order and its canonical-key tie break,
     // even when an extra cue is needed to tell two keys apart.
     options.sort_unstable_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
-    distinguish_labels(&rows[0].label, &mut options);
+    distinguish_labels(&rows[0].label, &mut options, false);
     rows.extend(options.into_iter().map(|(_, _, row)| row));
     rows
 }
