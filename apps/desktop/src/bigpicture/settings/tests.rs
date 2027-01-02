@@ -5903,11 +5903,17 @@ fn draw_open_settings_rail(ctx: &egui::Context, textures: &mut FrameTextures, ap
     // while it owns focus. An incoming held direction must not enter its body.
     draw(ctx, textures, app, bp, Some(Dir::Right), now);
     assert_eq!(bp.focus.current, Some(rail), "opening must not replay an old directional edge");
-    // A separate neutral, real render registers the newly focused rail and
-    // releases the restoration/held-direction fence. The caller's next Right
-    // is an independent fresh edge, not a retry or a forced focus assignment.
-    draw(ctx, textures, app, bp, None, now);
+    // Registration, not elapsed time, ends the reveal. A repeated Right on
+    // that paint must not enter the body, even if it now paints the whole rail row.
+    let revealed = draw_visible_focus(ctx, textures, app, bp, Some(Dir::Right), now);
+    assert_eq!(bp.focus.current, Some(rail), "the held Right must not enter on reveal");
+    assert_eq!(revealed, Some(rail), "the actual rail row must finish its reveal");
+    // Neutral on the reveal paint cannot retire the mapped direction: Focus
+    // observes input before that row registers. Release on a distinct frame
+    // after reveal; the caller's next Right is an independent fresh edge.
+    let released = draw_visible_focus(ctx, textures, app, bp, None, now);
     assert_eq!(bp.focus.current, Some(rail));
+    assert_eq!(released, Some(rail), "the selected rail must stay wholly visible on release");
     assert!(bp.focus.exists(rail));
     assert!(bp.focus.focused().is_some_and(|(rect, place)|
         place == Place::Bar && rect.intersect(ctx.content_rect()).is_positive()),
