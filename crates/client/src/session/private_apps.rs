@@ -667,4 +667,109 @@ mod tests {
         assert!(gate.current.is_none() && gate.scope.is_none());
         assert!(matches!(watch.state(), PrivateAppViewState::Unavailable(PrivateAppActorError::NotCurrent)));
     }
+
+    #[tokio::test]
+    async fn m54w_closed_view_wins_over_ready_group_readback_before_reconnect() {
+        let (mut gate, watch, scope, old) = ready_fixture();
+        let (request, mut rx) = PrivateAppRequest::set(old.confirm_change(false).unwrap());
+        let Intent::Change { confirmed, reply } = request.take().unwrap() else {
+            panic!("an explicit whole-selection intent is required");
+        };
+        assert!(confirmed.dlc.is_none());
+        assert!(!confirmed.private);
+        assert!(gate.current_snapshot(confirmed.readback(), &scope));
+
+        // Inject only the worker response; no Connection or account service.
+        gate.current = None;
+        let view = gate.view.as_ref().unwrap();
+        view.publish(PrivateAppViewState::Applying);
+        let guard = Guard::new();
+        for _ in 0..3 {
+            assert!(guard.permit(view, Some(&reply), true));
+        }
+        let all_public = rpc::fixture_snapshot(scope.clone(), &[]);
+        gate.flight = Some(Flight {
+            guard,
+            reply: Some(reply),
+            job: Box::pin(std::future::ready(WorkerResult::Change(Ok(all_public)))),
+        });
+
+        // A successful Get response and the view closing are both ready in
+        // the same poll, not sequential completions synthesized after close.
+        drop(watch);
+        let next = gate.next().await;
+        assert!(matches!(next, Next::ViewClosed), "close must win the ready tie");
+        gate.complete(next, Some(&scope));
+        assert!(matches!(rx.try_recv().unwrap(), Err(PrivateAppActorError::NotCurrent)));
+        assert!(gate.current.is_none());
+        assert!(old.confirm_change(false).is_none());
+
+        let late = gate.next().await;
+        assert!(matches!(late, Next::Finished(WorkerResult::Change(Ok(_)))));
+        let new_selection = selection(8, 20, 22);
+        let new_scope = new_selection.scope(21).unwrap();
+        gate.complete(late, Some(&new_scope));
+        assert!(gate.current.is_none());
+        assert!(gate.flight.is_none());
+
+        // The successor has the same IDs, but only a new explicit Get can
+        // make its distinct owner and mixed result visible.
+        let (read, new_watch) = PrivateAppRequest::watch(new_selection);
+        let Intent::Read { view, .. } = read.take().unwrap() else {
+            panic!("the new view must explicitly read");
+        };
+        gate.scope = Some(new_scope.clone());
+        gate.view = Some(view);
+        gate.flight = Some(pending(None));
+        assert!(matches!(new_watch.state(), PrivateAppViewState::Loading));
+        gate.complete(
+            Next::Finished(WorkerResult::Read(Ok(rpc::fixture_snapshot(new_scope.clone(), &[100])))),
+            Some(&new_scope),
+        );
+        let PrivateAppViewState::Ready(fresh) = new_watch.state() else {
+            panic!("only the current explicit Get may become Ready");
+        };
+        assert_eq!(fresh.owner(), 8);
+        assert_eq!(fresh.app_ids(), Some(&[42, 100][..]));
+        assert_eq!(fresh.is_private(42), Some(false));
+        assert_eq!(fresh.is_private(100), Some(true));
+        assert!(!old.same_observation(&fresh));
+    }
+
+    #[test]
+    fn m54w_matching_scope_and_values_do_not_transfer_row_or_group_approval() {
+        let (mut old_gate, _old_watch, scope, old) = ready_fixture();
+        let (new_gate, _new_watch, successor, fresh) = ready_fixture();
+        assert!(scope == successor);
+        assert_eq!(old.app_ids(), fresh.app_ids());
+        assert_eq!(old.is_private(100), fresh.is_private(100));
+        assert!(!old.same_observation(&fresh));
+
+        // Even a still-observed proof with the same owner, generation, IDs
+        // and displayed values cannot authorize a distinct gate. Exercise
+        // each arm of the real one-use queue with conflicting desired values.
+        for intent in [old.confirm_dlc_change(100, true), old.confirm_change(false)] {
+            let (request, mut reply) = PrivateAppRequest::set(intent.unwrap());
+            let queued_duplicate = request.clone();
+            let Intent::Change { confirmed, reply: sender } = request.take().unwrap() else {
+                panic!("a confirmed edit should enter the queue");
+            };
+            assert!(old_gate.current_snapshot(confirmed.readback(), &scope));
+            assert!(!new_gate.current_snapshot(confirmed.readback(), &successor),
+                "a different live witness must not inherit either confirmation");
+            sender.finish(Err(PrivateAppActorError::StaleSnapshot));
+            assert!(queued_duplicate.take().is_none(), "a cloned command has one use");
+            assert!(matches!(reply.try_recv().unwrap(), Err(PrivateAppActorError::StaleSnapshot)));
+        }
+
+        old_gate.retire();
+        assert!(old.is_private(100).is_none());
+        assert!(old.confirm_dlc_change(100, true).is_none());
+        assert!(old.confirm_change(false).is_none());
+        let current = fresh.confirm_dlc_change(100, true).unwrap();
+        assert!(new_gate.current_snapshot(current.readback(), &successor));
+        assert_eq!(current.dlc, Some(100));
+        assert!(current.private);
+    }
+
 }

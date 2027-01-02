@@ -707,4 +707,103 @@ mod tests {
             assert!(!valid(text));
         }
     }
+
+    #[test]
+    fn m54s_refresh_failure_retry_and_same_visible_phrases_never_rearm_old_stamp() {
+        let en = i18n::Lang::English;
+        let zh = i18n::Lang::SimplifiedChinese;
+        let now = Instant::now();
+        let owner = 17;
+        let mut cache = Cache::default();
+        cache.select(owner);
+        let epoch = cache.epoch;
+
+        // Entirely synthetic literals deliberately survive translation.
+        // Equal labels cannot stand in for a current provenance witness.
+        let blank = store::Record::blank(owner);
+        let shown = blank.snapshot(epoch, en);
+        let mut literal = shown.clone();
+        literal.slots = std::array::from_fn(|i| format!("#synthetic slot {i} / e\u{301}"));
+        let original = blank.edited(&shown, &literal).unwrap().unwrap();
+
+        let queue = |cache: &mut Cache, at: Instant| {
+            assert!(cache.queue(at));
+            let Some(WorkerRequest::Load { owner, epoch, generation }) = cache.pending.take()
+            else { panic!("refresh must issue a read only"); };
+            (owner, epoch, generation)
+        };
+        let complete = |cache: &mut Cache, ticket: (u64,u64,u64), result, at| {
+            cache.finish_load(ticket.0, ticket.1, ticket.2, result, at);
+        };
+
+        let first = queue(&mut cache, now);
+        complete(&mut cache, first, Ok(original.clone()), now);
+        let old = cache.ready(en).unwrap();
+
+        // A changed then restored numbered phrase has the same visible text,
+        // but is a different durable revision and cannot own an old picker.
+        let mut changed = old.clone();
+        changed.slots[3] = "temporary synthetic edit".into();
+        let middle = original.edited(&old, &changed).unwrap().unwrap();
+        let middle_view = middle.snapshot(epoch, en);
+        let mut restored = middle_view.clone();
+        restored.slots[3] = old.slots[3].clone();
+        let newest = middle.edited(&middle_view, &restored).unwrap().unwrap();
+
+        let cancelled = VisitRead::default();
+        assert!(cache.begin_visit_read(&cancelled));
+        let retired = queue(&mut cache, now);
+        let fresh_visit = VisitRead::default();
+        assert!(cache.begin_visit_read(&fresh_visit));
+        let fresh = queue(&mut cache, now);
+        assert!(!cache.begin_visit_read(&cancelled));
+        complete(&mut cache, retired, Ok(middle.clone()), now);
+        assert!(cache.ready(en).is_none());
+
+        // Malformed or missing backing record fails closed. A retired
+        // result that arrives during the retry interval cannot rearm it.
+        complete(&mut cache, fresh, Err(denied(io::ErrorKind::InvalidData)), now);
+        complete(&mut cache, retired, Ok(original.clone()), now);
+        assert!(cache.ready(en).is_none());
+        assert!(cache.ready(zh).is_none());
+        assert!(!cache.queue(now + RETRY - Duration::from_millis(1)));
+        assert!(matches!(cache.prepare_save(owner, &old, &old, en),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+
+        let retry = queue(&mut cache, now + RETRY);
+        complete(&mut cache, fresh, Ok(middle), now + RETRY);
+        assert!(cache.ready(en).is_none());
+        complete(&mut cache, retry, Ok(newest.clone()), now + RETRY);
+        let live_en = cache.ready(en).unwrap();
+        assert_eq!(live_en.slots, old.slots);
+        assert_ne!(live_en, old, "equal labels after edit/revert do not revive old revision");
+        assert!(matches!(cache.prepare_save(owner, &old, &old, en),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+
+        let live_zh = cache.ready(zh).unwrap();
+        assert_eq!(live_zh.slots, live_en.slots);
+        assert_ne!(live_zh, live_en, "identical literals do not revive former language witness");
+        assert!(matches!(cache.prepare_save(owner, &live_en, &live_en, zh),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+
+        // A read from the same numeric owner after a context/account
+        // transition (A -> logged out -> B -> A) has a new epoch.
+        cache.select(0);
+        assert!(cache.ready(en).is_none());
+        cache.select(29);
+        let other = queue(&mut cache, now + RETRY);
+        cache.select(owner);
+        let back = queue(&mut cache, now + RETRY);
+        complete(&mut cache, other, Ok(store::Record::blank(29)), now + RETRY);
+        complete(&mut cache, retry, Ok(newest.clone()), now + RETRY);
+        assert!(cache.ready(zh).is_none());
+        complete(&mut cache, back, Ok(newest), now + RETRY);
+        let reopened = cache.ready(zh).unwrap();
+        assert_eq!(reopened.slots, live_zh.slots);
+        assert_ne!(reopened, live_zh, "same owner and revision after return requires a fresh epoch");
+        assert!(matches!(cache.prepare_save(owner, &live_zh, &live_zh, zh),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        let (_, desired, _) = cache.prepare_save(owner, &reopened, &reopened, zh).unwrap();
+        assert!(desired.is_none(), "new unchanged snapshot does not manufacture a write");
+    }
 }

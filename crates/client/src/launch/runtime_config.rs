@@ -7897,4 +7897,135 @@ mod tests {
         assert!(!spec.env.contains_key(ENV_PROTON_ENABLE_WAYLAND));
         assert!(!spec.env.contains_key(ENV_DISABLE_WINE_WAYLAND_OVERLAY));
     }
+
+    #[test]
+    fn w54w_override_lifecycle_is_local() {
+        // Real per-app envelope transactions, an explicitly supplied synthetic root.
+        // App identifiers are local fixture values, never installed games.
+        let root = tempfile::tempdir().unwrap();
+        let (steam, shortcut, android): (AppId, AppId, AppId) = (11, 0x8000_0012, 0x8000_0013);
+        let mut tools = sample_tools();
+        let arm = "proton_11-arm64";
+        let wc = "WC-Proton-GE-10";
+        let android_pin = "lepton_armada";
+        let installed = AppRuntimeConfig {
+            compat_tool: Some(wc.into()), prefer_wayland_proton: true,
+            resolution_override: Some("1280x720".into()), ..Default::default()
+        };
+        save_to(root.path(), steam, &installed).unwrap();
+        save_to(root.path(), shortcut, &AppRuntimeConfig {
+            compat_tool: Some(arm.into()), ..Default::default()
+        }).unwrap();
+        save_to(root.path(), android, &AppRuntimeConfig {
+            compat_tool: Some(android_pin.into()), ..Default::default()
+        }).unwrap();
+        let other_bytes = |id| std::fs::read(config_path_in(root.path(), id)).unwrap();
+        let shortcut_bytes = other_bytes(shortcut);
+        let android_bytes = other_bytes(android);
+        let unchanged_others = || {
+            assert_eq!(other_bytes(shortcut), shortcut_bytes);
+            assert_eq!(other_bytes(android), android_bytes);
+            assert_eq!(load_from(root.path(), shortcut).compat_tool.as_deref(), Some(arm));
+            assert_eq!(load_from(root.path(), android).compat_tool.as_deref(), Some(android_pin));
+        };
+        let resolve = |cfg: &AppRuntimeConfig, global: Option<&str>, mapped: Option<&str>, roster: &[DiscoveredTool] | {
+            let mut input = windows_input(BinaryKind::WindowsX64ViaProtonFex, cfg, roster);
+            input.global_proton = global;
+            input.steam_default_tool = mapped;
+            resolve_runtime(&input, true)
+        };
+        let key = |res: RuntimeResolution| match res.effective {
+            EffectiveRuntime::WindowsViaProton { tool_name, .. } => tool_name,
+            other => panic!("expected Proton tool, got {other:?}"),
+        };
+        // An exact saved per-game pin wins even if the global choice becomes unavailable.
+        for global in [None, Some(arm), Some("removed-global")] {
+            assert_eq!(key(resolve(&load_from(root.path(), steam), global, Some(arm), &tools)), wc);
+            unchanged_others();
+        }
+        // Registry removal must not silently switch a pinned title to a valid
+        // global or Steam mapping. Keep settings intact and expose recovery.
+        tools.retain(|t| t.name != wc);
+        let before = other_bytes(steam);
+        let stale = load_from(root.path(), steam);
+        let unavailable = resolve(&stale, Some(arm), Some(arm), &tools);
+        assert!(!unavailable.selected_tool_valid);
+        assert!(matches!(&unavailable.effective, EffectiveRuntime::Unavailable { reason } if reason.contains(wc)));
+        let diagnostic = diagnose_runtime_resolution(&unavailable, &stale).unwrap();
+        assert_eq!(diagnostic.fault, OrdinaryLaunchFault::MissingCompatTool);
+        assert!(diagnostic.full_message().contains(wc));
+        assert!(!diagnostic.should_request_steam_handoff && !diagnostic.may_start_steam_or_host && !diagnostic.mutates_steam_vdf);
+        let rejected = update_file_checked(root.path(), steam, |file| {
+            apply_compat_tool_choice(&mut file.runtime.compat_tool, Some(Some(wc)), Some("removed-tool"),
+                true, || tools.clone())
+        });
+        assert!(rejected.is_err());
+        assert_eq!(other_bytes(steam), before);
+        unchanged_others();
+
+        // Reset explicitly, never as a side effect of failure. Preserve remaining
+        // per-game fields and other titles; the next resolve observes current global.
+        let reset = reset_compat_preference_in(root.path(), steam).unwrap();
+        assert_eq!(reset, AppRuntimeConfig { compat_tool: None, ..installed.clone() });
+        assert_eq!(load_from(root.path(), steam), reset);
+        assert_eq!(key(resolve(&reset, Some(arm), None, &tools)), arm);
+        let global_missing = resolve(&reset, Some("removed-global"), Some(arm), &tools);
+        assert!(matches!(&global_missing.effective, EffectiveRuntime::Unavailable { reason } if reason.contains("Settings")));
+        let diagnostic = diagnose_runtime_resolution(&global_missing, &reset).unwrap();
+        assert_eq!(diagnostic.fault, OrdinaryLaunchFault::MissingCompatTool);
+        assert!(diagnostic.full_message().contains("removed-global"));
+        assert!(!diagnostic.should_request_steam_handoff && !diagnostic.may_start_steam_or_host && !diagnostic.mutates_steam_vdf);
+        assert_eq!(key(resolve(&reset, None, Some("4628740"), &tools)), arm);
+        assert_eq!(load_from(root.path(), steam), reset);
+        unchanged_others();
+
+        // A dual-build title uses its native ARM binary despite a stale Windows
+        // default unless the explicit Steam policy forces the Windows build.
+        let mut dual = windows_input(BinaryKind::NativeArm64, &reset, &tools);
+        dual.has_native_build = true;
+        dual.global_proton = Some("removed-global");
+        assert_eq!(resolve_runtime(&dual, true).effective, EffectiveRuntime::NativeArm64);
+        dual.steam_forced_tool = true;
+        dual.binary = BinaryKind::WindowsX64ViaProtonFex;
+        assert!(matches!(resolve_runtime(&dual, true).effective, EffectiveRuntime::Unavailable { .. }));
+        dual.global_proton = None;
+        dual.steam_default_tool = Some("4628740");
+        assert_eq!(key(resolve_runtime(&dual, true)), arm);
+        unchanged_others();
+    }
+
+
+    #[test]
+    fn w54w_scoped_shortcuts_do_not_inherit_other_app_pins() {
+        let root = tempfile::tempdir().unwrap();
+        let (windows, android): (AppId, AppId) = (0x8000_0021, 0x8000_0022);
+        for (id, pin) in [(windows, "proton_11-arm64"), (android, "lepton_armada")] {
+            save_to(root.path(), id, &AppRuntimeConfig {
+                compat_tool: Some(pin.into()), ..Default::default()
+            }).unwrap();
+        }
+        let saved = |id| load_from(root.path(), id).compat_tool;
+        use super::super::shortcut_compat_choice as pin;
+        use super::super::non_steam_shortcut_compat_pin as route;
+        // The live shortcut path uses the caller's scoped choice rather than
+        // falling back to a coincidentally matching numeric shortcut id.
+        let win = pin(Some(Some("proton_11-arm64")), || saved(android));
+        assert_eq!(route(true, win.as_deref()), Ok(Some(Some("proton_11-arm64"))));
+        let apk = pin(Some(Some("lepton_armada")), || saved(windows));
+        assert_eq!(route(false, apk.as_deref()), Ok(Some(Some("lepton_armada"))));
+        let automatic_win = pin(Some(None), || saved(android));
+        assert_eq!(route(true, automatic_win.as_deref()), Ok(Some(None)));
+        let automatic_apk = pin(Some(None), || saved(windows));
+        assert_eq!(route(false, automatic_apk.as_deref()), Ok(None));
+        let legacy_win = pin(None, || saved(windows));
+        assert_eq!(route(true, legacy_win.as_deref()), Ok(Some(Some("proton_11-arm64"))));
+        let legacy_apk = pin(None, || saved(android));
+        assert_eq!(route(false, legacy_apk.as_deref()), Ok(Some(Some("lepton_armada"))));
+        let apk_bytes = std::fs::read(config_path_in(root.path(), android)).unwrap();
+        reset_compat_preference_in(root.path(), windows).unwrap();
+        assert_eq!(saved(windows), None);
+        assert_eq!(saved(android).as_deref(), Some("lepton_armada"));
+        assert_eq!(std::fs::read(config_path_in(root.path(), android)).unwrap(), apk_bytes);
+    }
+
 }

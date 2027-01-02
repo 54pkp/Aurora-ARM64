@@ -424,6 +424,98 @@ mod tests {
         }
     }
 
+    // Build independent GET fixtures by reordering whole protobuf fields,
+    // including the self witness. Never compare response bytes to SET bytes.
+    fn m54w_self_read(flags: &Flags, omit: Option<u64>, extra: &[u8], order: usize) -> Readback {
+        let encoded = flags.encode_to_vec();
+        let mut cursor = encoded.as_slice();
+        let mut fields = vec![&[0xa8, 1, 1][..], &[0x0a, 2, 0xff, 0xfe][..]];
+        while !cursor.is_empty() {
+            let start = cursor;
+            let key = varint(&mut cursor).unwrap();
+            assert_eq!(key & 7, 0);
+            varint(&mut cursor).unwrap();
+            if Some(key >> 3) != omit {
+                fields.push(&start[..start.len() - cursor.len()]);
+            }
+        }
+        fields.insert(order % (fields.len() + 1), extra);
+        let rotation = order % fields.len();
+        fields.rotate_right(rotation);
+        if order % 2 == 0 {
+            fields.reverse();
+        }
+        decode(&fields.concat()).expect("well-formed synthetic self GET")
+    }
+
+    #[test]
+    fn m54w_email_same_family_reordered_reads_keep_unselected_flags() {
+        use EmailOption::{WishlistDemoReleases, WishlistReleases, WishlistSales};
+        let now = std::time::Instant::now();
+        let baseline = fixture();
+        // Three distinct options in the same family, including one opt-in.
+        let actions = [(WishlistSales, true), (WishlistReleases, false), (WishlistDemoReleases, true)];
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let mut expected = baseline.flags.clone();
+            expected.next_fest_starts = Some(true);
+            expected.theme_sale_starts = Some(true);
+            let mut offered = m54w_self_read(&expected, None, &[], 0);
+            for (i, index) in order.into_iter().enumerate() {
+                let (option, value) = actions[index];
+                let preflight = m54w_self_read(&expected, None, &[], 2 * i + 1);
+                let Some(sent) = super::super::match_preflight(&offered, &preflight, now, now, option, value)
+                else { panic!("complete reordered pre-read rejected on step {i}") };
+                match option {
+                    WishlistSales => expected.wishlist_sales = Some(true),
+                    WishlistReleases => expected.wishlist_releases = Some(false),
+                    WishlistDemoReleases => expected.wishlist_demo_releases = Some(true),
+                    _ => unreachable!(),
+                }
+                assert_eq!(Flags::decode(sent.encode_to_vec().as_slice()).unwrap(), expected);
+                assert!(!offered.confirms(&sent), "an older snapshot cannot confirm this change");
+                offered = m54w_self_read(&expected, None, &[], 2 * i + 2);
+                assert!(offered.confirms(&sent), "field order must not affect confirmation");
+            }
+        }
+    }
+
+    #[test]
+    fn m54w_email_incomplete_or_future_same_family_read_requires_new_verification() {
+        use EmailOption::{WishlistDemoReleases, WishlistReleases, WishlistSales};
+        let now = std::time::Instant::now();
+        let baseline = fixture();
+        let first = baseline.change(WishlistSales, true).unwrap();
+        let match_demo = |before: &Readback, current: &Readback| -> Option<Flags> {
+            super::super::match_preflight(before, current, now, now, WishlistDemoReleases, true)
+        };
+        // Before applying another wishlist option, an omitted
+        // releases value must never be mistaken for explicit false.
+        let cases = [
+            (Some(5), &[][..], EmailOptionsAvailability::Incomplete),
+            (None, &[0xb2, 1, 2, 0xff, 0xfe][..], EmailOptionsAvailability::AdditionalOptionsUnverified),
+            (Some(5), &[0xb2, 1, 2, 0xff, 0xfe][..], EmailOptionsAvailability::AdditionalOptionsUnverified),
+        ];
+        let clean = m54w_self_read(&first, None, &[], 9);
+        for (omitted, extra, availability) in cases {
+            for order in [0, 1, 9, 19] {
+                let suspect = m54w_self_read(&first, omitted, extra, order);
+                assert_eq!(suspect.opted_out(WishlistSales), Some(true));
+                assert_eq!(suspect.opted_out(WishlistReleases), if omitted.is_some() { None } else { Some(true) });
+                assert_eq!(suspect.availability(), availability);
+                assert!(!suspect.confirms(&first));
+                assert!(match_demo(&clean, &suspect).is_none(), "bad independent pre-read");
+                assert!(match_demo(&suspect, &clean).is_none(), "unverified offered snapshot");
+                assert!(match_demo(&suspect, &suspect).is_none(), "matching bad snapshots");
+                assert!(match_demo(&baseline, &clean).is_none(), "pre-action snapshot is stale");
+                let next = match_demo(&clean, &m54w_self_read(&first, None, &[], order)).unwrap();
+                let mut expected = first.clone();
+                expected.wishlist_demo_releases = Some(true);
+                assert_eq!(Flags::decode(next.encode_to_vec().as_slice()).unwrap(), expected);
+                assert!(m54w_self_read(&expected, None, &[], order + 1).confirms(&next));
+            }
+        }
+    }
+
     // The wire has more flags than selectable categories. Every singular
     // bool, including the non-editable flags and self evidence, must reject
     // repeated encoding and non-Boolean values rather than prost last-wins.

@@ -698,4 +698,82 @@ mod tests {
         assert_eq!(set_reply(&p,7),Err(unconfirmed()));
     }
 
+    #[test]
+    fn m54w_authenticated_pref_ack_cannot_reauthorize_retired_review() {
+        // Offline synthetic account settings, not group membership or a mutating RPC.
+        let wake: std::sync::Arc<crate::chat_policy::Wake> = std::sync::Arc::new(|| {});
+        let mut lane = Lane::default();
+        let mut words_lane = WordsLane::default();
+        let src = WordsSource { owner: 7, login_epoch: 9, generation: 31 };
+        let other_src = WordsSource { generation: 32, ..src };
+        let words = words_lane.reads.admit(&wake).unwrap();
+        let mut hint = Packet { emsg: emsg::SERVICE_METHOD,
+            header: proto::CMsgProtoBufHeader { steamid: Some(7),
+                target_job_name: Some("PlayerClient.NotifyTextFilterWordsChanged#1".into()),
+                ..Default::default() },
+            body: vec![10, 2, 24, 5] };
+        assert!(words_lane.notice(&hint, src));
+        assert!(!words.admission.current());
+        drop(words);
+        let fresh_words = words_lane.reads.admit(&wake).unwrap();
+        // A same-owner notification with another transport generation can't retire the live words observation.
+        assert!(!words_lane.notice(&hint, other_src));
+        assert!(fresh_words.admission.current());
+
+        let before = [0x18, 7, 0x20, 1, 0x28, 1, 0x30, 0, 0x38, 5, 0x42, 2, 0xaa, 0xbb];
+        let prior = decode_fields(&before).unwrap();
+        let edit = ChatPolicyEdit::ExcludeFriends(true);
+        let expected = edit_message(&before, prior, edit).unwrap();
+        let mut read = lane.admit(&wake).unwrap();
+        read.admission.set_readback(Some(13), wire_witness(&before));
+        let old_review = read.admission.clone();
+        assert!(old_review.same_wire(wire_witness(&before).unwrap()));
+        drop(read);
+        let pending = lane.admit_edit(&old_review, &wake).unwrap();
+        assert!(!old_review.current());
+        assert!(fresh_words.admission.current(), "separate words lane must not be invalidated by a preference edit");
+
+        let mut ack = Packet { emsg: emsg::SERVICE_METHOD_RESPONSE,
+            header: proto::CMsgProtoBufHeader { steamid: Some(8), eresult: Some(eresult::OK),
+                ..Default::default() }, body: vec![] };
+        assert_eq!(set_reply(&ack, 7), Err(ChatPolicyStatus::SessionChanged));
+        ack.header.steamid = Some(7);
+        assert_eq!(set_reply(&ack, 7), Ok(()));
+        // The ACK is only transport success. A concurrent authenticated policy-change hint
+        // retires this admission before its delayed readback; another account cannot do so.
+        hint.header.target_job_name = Some("PlayerClient.NotifyCommunityPreferencesChanged#1".into());
+        hint.header.steamid = Some(8);
+        hint.body = vec![255];
+        assert!(!changed_hint(&hint, 7));
+        assert!(pending.admission.current());
+        hint.header.steamid = Some(7);
+        assert!(changed_hint(&hint, 7));
+        lane.changed();
+        assert!(!pending.admission.current());
+        assert!(fresh_words.admission.current());
+        // A valid readback from the old edit is not sufficient to restore that retired authority.
+        assert!(matches_readback(&before, &expected, prior, edit));
+        let mut stale = expected.clone();
+        stale[9] = 6; // independently changed word revision, selected setting unchanged
+        assert!(!matches_readback(&before, &stale, prior, edit));
+        drop(pending);
+        assert!(lane.admit_edit(&old_review, &wake).is_none());
+
+        // Same visible settings after a reconnect are not the same admission.
+        let mut last = lane.admit(&wake).unwrap();
+        last.admission.set_readback(Some(13), wire_witness(&before));
+        let last_review = last.admission.clone();
+        drop(last);
+        lane.retire();
+        words_lane.retire();
+        assert!(!fresh_words.admission.current());
+        let mut reopened = lane.admit(&wake).unwrap();
+        reopened.admission.set_readback(Some(14), wire_witness(&before));
+        let reopened_review = reopened.admission.clone();
+        drop(reopened);
+        assert!(!last_review.current());
+        assert!(lane.admit_edit(&last_review, &wake).is_none());
+        assert!(lane.admit_edit(&reopened_review, &wake).is_some());
+    }
+
 }

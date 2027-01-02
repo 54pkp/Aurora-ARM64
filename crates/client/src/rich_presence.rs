@@ -823,4 +823,69 @@ mod tests {
             || async { Some(Tokens::from([("#status".into(), "Recovered".into())])) }).await.unwrap();
         assert_eq!(result["#status"], "Recovered");
     }
+
+
+    #[tokio::test]
+    async fn m54w_expired_game_refresh_never_reuses_previous_text_or_raw_template() {
+        let cache = RichPresenceCache::default();
+        let start = Instant::now();
+        let a = cache_key(42, "en-US").unwrap();
+        let b = cache_key(43, "english").unwrap();
+        let dictionary = |app, template: &str| LocalizationResponse {
+            appid: app,
+            token_lists: vec![LanguageTokens {
+                language: "en-GB".into(),
+                tokens: vec![WireToken { name: "#status".into(), value: template.into() }],
+            }],
+        };
+        let render = |status: &str, params: &[(&str, &str)], tokens: &Tokens| {
+            let args = params.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            resolve_rich_presence(status, &args, tokens)
+        };
+        let old = cache.fetch_with(a.clone(), FETCH_BUDGET, || start, || async {
+            select_dictionary(dictionary(42, "Previous %room%"), 42, "english")
+        }).await.unwrap();
+        assert_eq!(render("#status", &[("room", "old room")], &old).as_deref(), Some("Previous old room"));
+
+        // A different game owns the same dictionary key. It remains fresh even
+        // when the previous game's cache lifetime ends, independent of retries.
+        let before_expiry = start + CACHE_TTL - Duration::from_secs(1);
+        let other = cache.fetch_with(b.clone(), FETCH_BUDGET, || before_expiry, || async {
+            select_dictionary(dictionary(43, "Other %room%"), 43, "english")
+        }).await.unwrap();
+        assert_eq!(render("#status", &[("room", "other room")], &other).as_deref(), Some("Other other room"));
+
+        // Revisit A after expiration: a delayed B response with the same token
+        // spelling cannot replace A's dictionary, nor may stale A text survive.
+        let expired = start + CACHE_TTL;
+        let invalid = cache.fetch_with(a.clone(), FETCH_BUDGET, || expired, || async {
+            select_dictionary(dictionary(43, "Other %room%"), 42, "english")
+        }).await;
+        assert!(invalid.is_none(), "expired A cannot use stale A or B data");
+        assert!(cache.fetch_with(a.clone(), FETCH_BUDGET, || expired,
+            || unexpected_load("invalid identity enters cooldown")).await.is_none());
+        assert!(Arc::ptr_eq(&other, &cache.fetch_with(b, FETCH_BUDGET, || expired,
+            || unexpected_load("A's failure must not retire B's fresh dictionary")).await.unwrap()));
+
+        // Temporary empty success is not a positive cache hit or proof to show
+        // prior text. Recovery requires another fresh dictionary and parameters.
+        let retry = expired + RETRY_BACKOFF;
+        assert!(cache.fetch_with(a.clone(), FETCH_BUDGET, || retry,
+            || async { Some(Tokens::new()) }).await.is_none());
+        let recovered = cache.fetch_with(a.clone(), FETCH_BUDGET, || retry + RETRY_BACKOFF, || async {
+            select_dictionary(dictionary(42, "Current %mode% {#room_%mode%}"), 42, "english")
+                .map(|mut tokens| { tokens.insert("#room_coop".into(), "%room%".into()); tokens })
+        }).await.unwrap();
+        assert!(!Arc::ptr_eq(&old, &recovered));
+        assert_eq!(render("#status", &[("room", "stale")], &recovered), None,
+            "missing current mode must not publish a partial/raw token");
+        assert_eq!(render("#status", &[("mode", "coop")], &recovered), None,
+            "missing current room must not reuse previous text");
+        assert_eq!(render("#status", &[("mode", "coop"), ("room", "new room")], &recovered).as_deref(),
+            Some("Current coop new room"));
+        assert_eq!(render(" ", &[("mode", "coop"), ("room", "new room")], &recovered), None);
+        assert_eq!(render("#missing", &[("mode", "coop")], &recovered), None);
+        assert_eq!(render("#status", &[("mode", "coop"), ("room", "newer room")], &recovered).as_deref(),
+            Some("Current coop newer room"));
+    }
 }

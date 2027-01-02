@@ -576,4 +576,180 @@ mod tests {
         sample(120,26_214, 22_937, 28_835, false, 0, a | b | up | x | y); // genuinely new pair
         sample(130,    0,      0,      0, false, 0, 0);
     }
+    #[test]
+    fn m54s_diagonal_jitter_unbind_and_rebind_do_not_repeat_an_old_ring_pair() {
+        use super::super::{
+            ActionDeviceDuration, ActionDeviceInstant, NativeActivator, NativeCommand,
+            NativeCommandBank, NativeCommandProgram, NativeSourceGate, NativeTarget,
+            haptics::apply_stick_curve,
+        };
+        use crate::vpad::VirtualPadState;
+        use std::collections::BTreeMap;
+
+        let [left, right] = NativeSource::RINGS;
+        let entries = BTreeMap::from([(right, NativeTarget::X)]);
+        let unbound = NativeCommandBank::new();
+        let commands = NativeCommandBank::from([(
+            left,
+            NativeCommandProgram {
+                commands: vec![
+                    NativeCommand { id: 1, target: NativeTarget::A,
+                        activator: NativeActivator::Press, subcommands: vec![] },
+                    NativeCommand { id: 2, target: NativeTarget::B,
+                        activator: NativeActivator::DoublePress { window_ms: 200 },
+                        subcommands: vec![] },
+                ],
+            },
+        )]);
+        let scope = serde_json::json!({"preset": 4});
+        let route = |enabled| {
+            let bank = if enabled { &commands } else { &unbound };
+            Some(((1, 2, 3, 4), Some(7), Some((&scope, None)), &entries, bank))
+        };
+        let linear = StickCurveConfig { inner_deadzone: 0.0, outer_deadzone: 1.0, ..Default::default() };
+        let (a, b, x) = (NativeTarget::A.mask(), NativeTarget::B.mask(), NativeTarget::X.mask());
+        let both = left.bit() | right.bit();
+
+        // The calibrated pair is before scoped continuous-axis inversion.
+        // Compare both physical polarities as well as asymmetric MIN/MAX.
+        for (sx, sy) in [(1_i16, 1_i16), (-1, 1), (1, -1), (-1, -1)] {
+            let mut gate = NativeSourceGate::default();
+            let start = ActionDeviceInstant::now();
+            let mut rising_edges = vec![];
+            let mut prior = 0;
+            let mut sample = |ms, pair: [i16; 2], right_held, enabled, expected_blocked, expected| {
+                let [px, py] = pair;
+                let [rx, ry] = if right_held { [i16::MIN, i16::MAX] } else { [0, 0] };
+                let quantized = |x: i16, y: i16| {
+                    let axis = |v| (f32::from(v) / 32767.0).clamp(-1.0, 1.0);
+                    let (x, y) = apply_stick_curve(axis(x), axis(y), &linear);
+                    [(x * 32767.0).round() as i16, (y * 32767.0).round() as i16]
+                };
+                let [lx, ly] = quantized(px, py);
+                let [qx, qy] = quantized(rx, ry);
+                let analog = VirtualPadState { lx, ly, rx: qx, ry: qy, ..Default::default() };
+                let now = start + ActionDeviceDuration::from_millis(ms);
+                let route = route(enabled);
+                let (levels, blocked) = gate.sample_stick_rings(
+                    route, [px, py, rx, ry], analog, 0, now, [linear; 2],
+                );
+                let mut out = analog;
+                gate.project_programs(route, levels, blocked, now).apply(&mut out);
+                assert_eq!(blocked, expected_blocked, "frame {ms}: re-arm witness");
+                assert_eq!(out.buttons, expected, "frame {ms}: no stale or duplicate target");
+                assert_eq!([out.lx, out.ly, out.rx, out.ry], [lx, ly, qx, qy]);
+                if out.buttons & !prior != 0 {
+                    rising_edges.push((ms, out.buttons & !prior));
+                }
+                prior = out.buttons;
+            };
+            let diagonal = |n| [sx * n, sy * n];
+            sample(0, [0, 0], false, true, both, 0);
+            sample(10, diagonal(18_535), true, true, 0, x); // one count below enter
+            sample(20, diagonal(18_536), true, true, 0, a | x);
+            sample(30, diagonal(18_535), true, true, 0, a | x); // enter jitter stays held
+            sample(40, [i16::MIN, i16::MAX], true, true, 0, a | x);
+            sample(50, diagonal(-16_219), true, true, 0, a | x); // reversed, above exit
+            sample(60, diagonal(-16_218), true, true, 0, x); // real release primes old pair
+            sample(70, diagonal(18_536), true, false, 0, x); // remove only left mapping
+            sample(80, diagonal(-18_536), true, false, 0, x);
+            sample(90, diagonal(18_536), true, true, left.bit(), x); // rebind while held
+            sample(100, diagonal(4_634), true, true, left.bit(), x); // above physical neutral
+            sample(110, diagonal(18_536), true, true, left.bit(), x);
+            sample(120, diagonal(4_633), true, true, left.bit(), x); // inert neutral witness
+            sample(130, [0, 0], true, true, 0, x);
+            sample(140, diagonal(-18_535), true, true, 0, x);
+            sample(150, diagonal(-18_536), true, true, 0, a | x); // no old double-press
+            sample(160, diagonal(-16_219), true, true, 0, a | x);
+            sample(170, diagonal(-16_218), true, true, 0, x);
+            sample(180, diagonal(18_536), true, true, 0, a | b | x);
+            sample(190, diagonal(18_535), true, true, 0, a | b | x);
+            sample(200, [0, 0], false, true, 0, 0);
+            assert_eq!(rising_edges, [(10, x), (20, a), (150, a), (180, a | b)]);
+        }
+    }
+
+
+    #[test]
+    fn m54s_scope_axis_inversion_and_disable_do_not_retrigger_the_physical_ring() {
+        use super::super::{
+            ActionDeviceDuration, ActionDeviceInstant, NativeCommandBank, NativeSourceGate,
+            NativeStickMode, NativeTarget, PadCalibration, ScopedAxisTuning,
+            apply_stick_ergonomics, axis_controls::StickGate, configured_stick_response,
+            haptics::ControllerErgonomicsProfile,
+        };
+        use crate::vpad::VirtualPadState;
+        use std::collections::BTreeMap;
+
+        let [left, right] = NativeSource::RINGS;
+        let entries = BTreeMap::from([(left, NativeTarget::A), (right, NativeTarget::X)]);
+        let commands = NativeCommandBank::new();
+        let generation = (1, 2, 3, 4);
+        let route = Some((generation, Some(7), None, &entries, &commands));
+        let mut normal = ScopedAxisTuning::default();
+        // Keep the genuine two-axis path active even when left inversion is off.
+        normal.right_stick.invert_x = true;
+        let mut inverted = normal;
+        inverted.left_stick.invert_x = true;
+        let mut disabled = inverted;
+        disabled.left_stick.mode = NativeStickMode::Disabled;
+        let cal = PadCalibration::default();
+        let ergonomics = ControllerErgonomicsProfile::default();
+        let response = [
+            configured_stick_response(cal.left_deadzone, ergonomics.left_stick, None),
+            configured_stick_response(cal.right_deadzone, ergonomics.right_stick, None),
+        ];
+        let mut stick_gate = StickGate::default();
+        let mut source_gate = NativeSourceGate::default();
+        let start = ActionDeviceInstant::now();
+        let (a, x) = (NativeTarget::A.mask(), NativeTarget::X.mask());
+        let mut prior = 0;
+        let mut edges = vec![];
+        let mut sample = |ms, raw: [i16; 4], tuning, expected_left_out: Option<bool>, expected_buttons| {
+            let shape = |index: usize, floor, curve| {
+                let axis = |v| (f32::from(v) / 32767.0).clamp(-1.0, 1.0);
+                let (x, y) = apply_stick_ergonomics(
+                    axis(raw[index]), axis(raw[index + 1]), floor, curve, None,
+                );
+                [(x * 32767.0).round() as i16, (y * 32767.0).round() as i16]
+            };
+            let [lx, ly] = shape(0, cal.left_deadzone, ergonomics.left_stick);
+            let [rx, ry] = shape(2, cal.right_deadzone, ergonomics.right_stick);
+            let original = VirtualPadState { lx, ly, rx, ry, ..Default::default() };
+            let mut out = original;
+            stick_gate.project(Some((generation, tuning)), raw, &cal, &ergonomics, None, 0, &original, &mut out);
+            let now = start + ActionDeviceDuration::from_millis(ms);
+            // Match the live caller: analog writes out, ring samples original.
+            let (levels, blocked) = source_gate.sample_stick_rings(route, raw, original, 0, now, response);
+            source_gate.project_programs(route, levels, blocked, now).apply(&mut out);
+            assert_eq!(out.buttons, expected_buttons, "frame {ms}: physical ring buttons");
+            let pair = match expected_left_out {
+                None => [0, 0],
+                Some(false) => [lx, ly],
+                Some(true) => [-lx, ly],
+            };
+            assert_eq!([out.lx, out.ly], pair, "frame {ms}: analog left output");
+            if out.buttons & !prior != 0 {
+                edges.push((ms, out.buttons & !prior));
+            }
+            prior = out.buttons;
+        };
+
+        let held = [i16::MAX, i16::MIN, 25_000, -25_000];
+        let other_held = [0, 0, held[2], held[3]];
+        sample(0, [0; 4], normal, None, 0);
+        sample(10, held, normal, Some(false), a | x);
+        sample(20, held, inverted, None, a | x); // analog side requires center, digital never drops
+        sample(30, held, inverted, None, a | x);
+        sample(40, other_held, inverted, None, x);
+        sample(50, held, inverted, Some(true), a | x);
+        sample(60, held, disabled, None, a | x); // analog Disabled does not unbind the ring
+        sample(70, other_held, disabled, None, x);
+        sample(80, held, disabled, None, a | x);
+        sample(90, held, inverted, None, a | x); // re-enable does not fabricate another press
+        sample(100, other_held, inverted, None, x);
+        sample(110, held, inverted, Some(true), a | x);
+        sample(120, [0; 4], inverted, None, 0);
+        assert_eq!(edges, [(10, a | x), (50, a), (80, a), (110, a)]);
+    }
 }

@@ -673,6 +673,98 @@ mod move_stop_ticket_tests {
     }
 
     #[test]
+    fn volume_available_spaced_sibling_cannot_replace_selected_destination() {
+        let root = Path::new(if cfg!(windows) { "X:/" } else { "/" });
+        let card = root.join("run/media/player/Portable Card");
+        let from = root.join("Home Library");
+        let to = card.join("Primary Games");
+        let sibling = card.join("Secondary Games");
+        let replacement = card.join("Same Label New Device");
+        let id = |path: &Path, mount_point: &Path, mount: u64, unique: u64, inode: u64| {
+            serde_json::from_value::<LibraryId>(serde_json::json!({
+                "root": path, "canonical": path, "boot": "fixture-boot",
+                "mount": mount, "unique_mount": unique, "mount_point": mount_point,
+                "device": unique, "root_inode": inode, "apps_inode": inode + 1,
+                "apps_device": unique
+            }))
+            .unwrap()
+        };
+        let internal = id(&from, root, 10, 100, 11);
+        let selected = id(&to, &card, 20, 200, 21);
+        let other = id(&sibling, &card, 20, 200, 23);
+        let new_card = id(&to, &card, 20, 201, 31);
+        let new_other = id(&replacement, &card, 20, 201, 33);
+        let source = model::InstalledGame {
+            app_id: 42,
+            name: "Fixture".into(),
+            install_dir: from.join("steamapps/common/Game With Spaces"),
+            library: from.clone(),
+            size_on_disk: 32,
+            last_updated: None,
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: model::InstallState::Installed,
+        };
+        let old = MoveTicket::new(
+            10,
+            3,
+            42,
+            9,
+            Selection::selected(internal.clone(), selected.clone()).unwrap(),
+            &source,
+        );
+        let observe =
+            |ticket: &MoveTicket, visible: &[PathBuf], at_selected: Option<&LibraryId>| {
+                ticket.observed_mounts_with(visible, &[], |path| {
+                    if path == from {
+                        Ok(internal.clone())
+                    } else if path == to {
+                        at_selected.cloned().ok_or(StorageError::Unavailable)
+                    } else if path == sibling {
+                        Ok(other.clone())
+                    } else if path == replacement {
+                        Ok(new_other.clone())
+                    } else {
+                        Err(StorageError::Unavailable)
+                    }
+                })
+            };
+        let present = MoveMountProofs {
+            source: true,
+            destination: true,
+        };
+        let absent = MoveMountProofs {
+            source: true,
+            destination: false,
+        };
+        let both = [from.clone(), sibling.clone(), to.clone()];
+        assert_eq!(observe(&old, &both, Some(&selected)), present);
+        // Disappeared from inventory even though the older lookup still knows the path.
+        assert_eq!(
+            observe(&old, &[from.clone(), sibling.clone()], Some(&selected)),
+            absent
+        );
+        // A second root on that very mount cannot stand in for the selected root.
+        assert_eq!(observe(&old, &both, Some(&other)), absent);
+        assert_eq!(observe(&old, &[from.clone()], None), absent);
+
+        // Same label, path and legacy mount ID, but a new unique mount/device.
+        let replaced = [from.clone(), replacement.clone(), to.clone()];
+        assert_eq!(observe(&old, &replaced, Some(&new_card)), absent);
+        let reviewed = MoveTicket::new(
+            10,
+            3,
+            42,
+            10,
+            Selection::selected(internal.clone(), new_card.clone()).unwrap(),
+            &source,
+        );
+        assert_eq!(observe(&reviewed, &replaced, Some(&new_card)), present);
+        assert_eq!(observe(&reviewed, &both, Some(&selected)), absent);
+    }
+
+    #[test]
     fn w53_move_completion_copy_and_report_keep_exact_requested_destination() {
         let source = model::InstalledGame {
             app_id: 42, name: "Fixture".into(), library: "/fixture/source".into(),

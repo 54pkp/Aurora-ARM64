@@ -965,6 +965,87 @@ mod tests {
     }
 
     #[test]
+    fn m54w_list_receipts_keep_item_identity_visibility_and_fresh_tail() {
+        // Two works may have the same visible title. A repeated wire row is
+        // not a second work, and title equality is not item identity.
+        let first = PublishedFileDetails {
+            result: Some(eresult::OK as u32),
+            visibility: Some(0),
+            workshop_accepted: Some(true),
+            ..list_row(101, Some(42), "Same title")
+        };
+        let second = PublishedFileDetails {
+            result: Some(eresult::OK as u32),
+            visibility: Some(0),
+            workshop_accepted: Some(true),
+            ..list_row(102, Some(42), "Same title")
+        };
+        let Reply::UgcResults { eresult, total, items, cursor } =
+            query_list_reply(42, 51, &[first.clone(), second.clone(), first.clone()], "old-page-2".into())
+        else {
+            panic!("expected UGC list");
+        };
+        assert_eq!((eresult, total, cursor.as_str()), (eresult::OK, 51, "old-page-2"));
+        assert!(items.iter().map(|i| (i.id, i.title.as_str())).eq([(101, "Same title"), (102, "Same title")]));
+
+        // A new service receipt is authoritative for its own page only. The
+        // older version of the same ID cannot win a contradictory mixed reply.
+        let hidden = PublishedFileDetails {
+            visibility: Some(2),
+            workshop_accepted: Some(false),
+            ..second.clone()
+        };
+        for rows in [[second.clone(), hidden.clone()], [hidden.clone(), second.clone()]] {
+            assert!(matches!(
+                query_list_reply(42, 51, &rows, "contradictory".into()),
+                Reply::UgcResults { eresult: eresult::FAIL, total: 0, items, cursor }
+                    if items.is_empty() && cursor.is_empty()
+            ));
+        }
+
+        // After a filter/refresh, ID 101 no longer occurs; the new page may
+        // carry an explicit unavailable row (not a successful visible item).
+        // Preserve the ABI row result and visibility, not a guessed removal
+        // or a cached title from the earlier list.
+        let denied = PublishedFileDetails {
+            result: Some(eresult::ACCESS_DENIED as u32),
+            publishedfileid: Some(103),
+            ..Default::default()
+        };
+        let new_public = PublishedFileDetails {
+            result: Some(eresult::OK as u32),
+            visibility: Some(0),
+            workshop_accepted: Some(true),
+            ..list_row(104, Some(42), "Same title")
+        };
+        let Reply::UgcResults { eresult, total, items, cursor } =
+            query_list_reply(42, 3, &[hidden.clone(), denied.clone(), new_public.clone(), hidden], "fresh-tail".into())
+        else {
+            panic!("expected refreshed UGC list");
+        };
+        assert_eq!((eresult, total, cursor.as_str()), (eresult::OK, 3, "fresh-tail"));
+        assert!(items.iter().map(|i| i.id).eq([102, 103, 104]));
+        assert_eq!((items[0].result, items[0].visibility, items[0].accepted), (eresult::OK, 2, false));
+        assert_eq!((items[1].result, items[1].title.as_str()), (eresult::ACCESS_DENIED, ""));
+        assert_eq!((items[2].result, items[2].visibility, items[2].accepted), (eresult::OK, 0, true));
+
+        // An empty intermediate or terminal page must publish no stale item;
+        // the opaque server cursor and total are independent of returned rows.
+        for (total, next) in [(3, "after-empty"), (3, ""), (0, "")] {
+            assert!(matches!(
+                query_list_reply(42, total, &[], next.into()),
+                Reply::UgcResults { eresult: eresult::OK, total: t, items, cursor }
+                    if t == total && items.is_empty() && cursor == next
+            ));
+        }
+        assert!(matches!(
+            query_list_reply(42, 1, &[new_public], String::new()),
+            Reply::UgcResults { eresult: eresult::OK, total: 1, items, cursor }
+                if items.len() == 1 && items[0].id == 104 && cursor.is_empty()
+        ));
+    }
+
+    #[test]
     fn maps_steamworks_enums() {
         assert_eq!(file_type(0), 0);
         assert_eq!(file_type(3), 1);

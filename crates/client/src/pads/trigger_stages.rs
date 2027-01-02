@@ -711,4 +711,80 @@ mod tests {
         check(160, full_out, held, true, true, ls | rs, 0, a | x);
         check(161, 0, 0, true, true, 0, 0, 0);
     }
+
+    #[test]
+    fn m54s_live_trigger_thresholds_and_action_set_switch_preserve_exact_edges() {
+        let first = serde_json::json!({"device":"synthetic","set":"first"});
+        let second = serde_json::json!({"device":"synthetic","set":"second"});
+        let entries = std::collections::BTreeMap::new();
+        let program = |id, target| NativeCommandProgram {
+            commands: vec![NativeCommand {
+                id, target, activator: NativeActivator::Press, subcommands: vec![],
+            }],
+        };
+        let right_soft = program(3, T::Rb);
+        let right_full = program(4, T::Lb);
+        let first_bank = NativeCommandBank::from([
+            (S::LtSoft, program(1, T::A)), (S::LtFull, program(2, T::B)),
+            (S::RtSoft, right_soft.clone()), (S::RtFull, right_full.clone()),
+        ]);
+        let second_bank = NativeCommandBank::from([
+            (S::LtSoft, program(5, T::X)), (S::LtFull, program(6, T::Y)),
+            (S::RtSoft, right_soft), (S::RtFull, right_full),
+        ]);
+        let first_route = Some(((1, 2, 3, 4), Some(7), Some((&first, None)), &entries, &first_bank));
+        let second_route = Some(((1, 2, 3, 4), Some(7), Some((&second, None)), &entries, &second_bank));
+        let original = [config(Mode::SimpleThreshold); 2];
+        // Raise soft and lower full together, on the left side only.
+        let changed = [DualStageTriggerConfig {
+            soft_pull_threshold: 0.40, full_pull_threshold: 0.70, ..original[0]
+        }, original[1]];
+        let ls = S::LtSoft.bit();
+        let left = ls | S::LtFull.bit();
+        let rs = S::RtSoft.bit();
+        let right = rs | S::RtFull.bit();
+        let [a, b, x, y, rb, lb] = [T::A, T::B, T::X, T::Y, T::Rb, T::Lb].map(T::mask);
+        let cases = [
+            (0, 0.00, 0.00, 0, left | right, 0),
+            (10, 0.95, 0.60, left | rs, 0, a | b | rb),
+            (20, 0.95, 0.60, left | rs, 0, a | b | rb),
+            (30, 0.95, 0.60, rs, left, rb), // Shifting the live thresholds retires left only.
+            (40, 0.45, 0.60, rs, left, rb),
+            (50, 0.00, 0.60, rs, left, rb), // Return to neutral: re-arm the next sample.
+            (60, 0.72, 0.60, left | rs, 0, a | b | rb), // One sample crosses both new thresholds.
+            (70, 0.62, 0.60, ls | rs, 0, a | rb),
+            (80, 0.30, 0.60, rs, 0, rb), // Above the old soft threshold, below the new release point.
+            (90, 0.72, 0.60, left | rs, 0, a | b | rb),
+            (100, 0.59, 0.60, 0, left | right, 0), // Same endpoint, different action set while falling.
+            (110, 0.23, 0.60, 0, left | right, 0), // Falling below both stages is not neutral.
+            (120, 0.00, 0.60, 0, left | right, 0),
+            (130, 0.72, 0.60, left, right, x | y),
+            (140, 0.62, 0.00, ls, right, x),
+            (150, 0.00, 0.95, right, 0, rb | lb),
+            (160, 0.00, 0.00, 0, 0, 0),
+        ];
+        let mut gate = NativeSourceGate::default();
+        let epoch = ActionDeviceInstant::now();
+        let mut previous = 0_u16;
+        let mut edges = [(0, 0); 6];
+        for (ms, l, r, down, blocked, buttons) in cases {
+            let route = if ms < 100 { first_route } else { second_route };
+            let cfg = if ms < 30 { original } else { changed };
+            let now = epoch + ActionDeviceDuration::from_millis(ms);
+            let sampled = gate.sample_native_sources(
+                route, 0, [raw(l), raw(r)], cfg, 0.10, [Default::default(); 2],
+                [None; 2], [true; 2], now,
+            );
+            assert_eq!(sampled, (down, blocked), "frame {ms}: exact down and reserved bits");
+            let mut pad = crate::vpad::VirtualPadState { lt: 61, rt: 117, ..Default::default() };
+            gate.project_programs(route, sampled.0, sampled.1, now).apply(&mut pad);
+            assert_eq!((pad.buttons, pad.lt, pad.rt), (buttons, 61, 117), "frame {ms}: projected state");
+            for (edges, mask) in edges.iter_mut().zip([a, b, x, y, rb, lb]) {
+                edges.0 += u8::from((pad.buttons & !previous & mask) != 0);
+                edges.1 += u8::from((previous & !pad.buttons & mask) != 0);
+            }
+            previous = pad.buttons;
+        }
+        assert_eq!(edges, [(3, 3), (3, 3), (1, 1), (1, 1), (2, 2), (1, 1)]);
+    }
 }

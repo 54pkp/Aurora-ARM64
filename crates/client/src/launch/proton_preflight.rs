@@ -284,7 +284,8 @@ pub struct ToolPreflightInput {
     /// Optional path to the game executable being launched (used for arch detection
     /// and `%command%` substitution).
     pub target_binary: Option<PathBuf>,
-    /// Fallback target architecture when `target_binary` is absent or cannot be inspected.
+    /// Fallback target architecture if no target is supplied or an existing
+    /// regular file has an unrecognized/undetectable architecture.
     pub target_arch: BinaryArch,
     /// User custom launch options string (supports `KEY=VALUE`, quotes, `%command%`).
     pub launch_options: String,
@@ -356,6 +357,10 @@ pub enum ToolPreflightError {
     MissingRuntimeEntry,
     /// Access failures do not establish that a tool or its runtime is absent.
     EntryAccess,
+    /// The explicitly supplied game executable no longer names a regular file.
+    TargetUnavailable,
+    /// Access failures do not prove that the selected game copy is missing.
+    TargetAccess,
     /// Entry binary exists, but is not executable (missing execute bits or invalid file).
     EntryNotExecutable {
         tool_name: String,
@@ -387,6 +392,8 @@ impl ToolPreflightError {
             Self::MissingEntryBinary { .. } => "G05.03_ENTRY_MISSING",
             Self::MissingRuntimeEntry => "G05.03_RUNTIME_ENTRY_MISSING",
             Self::EntryAccess => "G05.03_ENTRY_ACCESS",
+            Self::TargetUnavailable => "G05.03_TARGET_UNAVAILABLE",
+            Self::TargetAccess => "G05.03_TARGET_ACCESS",
             Self::EntryNotExecutable { .. } => "G05.03_ENTRY_NOT_EXECUTABLE",
             Self::MissingArm64TranslationLayer { .. } => "G05.04_ARM64_TRANSLATION_MISSING",
             Self::ToolArchMismatch { .. } => "G05.04_TOOL_ARCH_MISMATCH",
@@ -408,6 +415,10 @@ impl ToolPreflightError {
                 "The selected Proton version requires a missing Steam Linux Runtime. Check the library drive and installed tools.".into(),
             Self::EntryAccess =>
                 "Cannot read the compatibility tool or its runtime. Check library permissions and refresh.".into(),
+            Self::TargetUnavailable =>
+                "The selected game executable is unavailable. Reconnect its game library or verify the installation, then retry.".into(),
+            Self::TargetAccess =>
+                "Cannot check the selected game executable. Check game library permissions and retry.".into(),
             Self::EntryNotExecutable { .. } =>
                 "The compatibility tool cannot be executed. Check the library mount and file permissions, or reinstall the selected tool.".into(),
             Self::MissingArm64TranslationLayer { .. } =>
@@ -438,6 +449,10 @@ impl ToolPreflightError {
                 "所选 Proton 依赖的 Steam Linux Runtime 入口不可用。先挂载原游戏库；若该依赖未安装，请联网安装后重试。离线首次启动不能补齐缺失的依赖。".into(),
             Self::EntryAccess =>
                 "无法检查兼容工具或其运行时的入口。请确认原游戏库已挂载并可读取，然后重试。".into(),
+            Self::TargetUnavailable =>
+                "当前游戏的启动文件不可用。请重新挂载原游戏库或验证游戏安装，然后重试。".into(),
+            Self::TargetAccess =>
+                "无法检查当前游戏的启动文件。请确认原游戏库已挂载且权限允许读取，然后重试。".into(),
             Self::EntryNotExecutable { tool_name, .. } => format!(
                 "兼容工具“{}”的启动入口文件不可执行。\n\
                  建议操作：检查存储卷是否使用了 noexec 挂载，或重新安装该工具；在 Linux 上，确认入口可信且仅缺少执行位时才使用 chmod +x。\n\
@@ -544,6 +559,19 @@ pub fn validate_compat_tool_launch(
         &input.tool_dir,
         &entry_binary,
     );
+
+    // A failed header probe may select the default architecture for an
+    // existing file, but a vanished game copy must not become a successful
+    // preflight merely because the separately mounted runtime survives.
+    if let Some(target) = &input.target_binary {
+        match target.metadata() {
+            Ok(metadata) if metadata.is_file() => {}
+            Err(error) if !matches!(error.kind(), NotFound | NotADirectory) => {
+                return Err(ToolPreflightError::TargetAccess);
+            }
+            _ => return Err(ToolPreflightError::TargetUnavailable),
+        }
+    }
 
     let target_arch = input
         .target_binary
@@ -1791,5 +1819,98 @@ mod tests {
             assert_eq!(arch.label(), en);
             assert_eq!(arch.label_zh(), zh);
         }
+    }
+
+    #[test]
+    fn m54s_same_game_remount_rechecks_runtime_and_target_without_switching_tool() {
+        let tmp = tempfile::tempdir().unwrap();
+        let card = tmp.path().join("fixture-card");
+        let unmounted = tmp.path().join("fixture-card-offline");
+        let shared = tmp.path().join("fixture-runtime");
+        let shared_offline = tmp.path().join("fixture-runtime-offline");
+        let tool_dir = card.join("compat/GE");
+        let script = tool_dir.join("proton");
+        let runtime = shared.join("_v2-entry-point");
+        let target = card.join("game/Game.exe");
+        let vdf = tmp.path().join("config.vdf");
+        create_file(&script, b"#!/bin/sh\n", true);
+        create_file(&runtime, b"#!/bin/sh\n", true);
+        create_file(&target, &fake_pe(0x8664), false);
+        create_file(&vdf, b"fixture pinned GE, other game unchanged", false);
+
+        // Same game, same explicitly selected tool/entry/launch options throughout.
+        let mut input = ToolPreflightInput::new("GE Fixture", &tool_dir);
+        input.entry_binary = Some(runtime.clone());
+        input.target_binary = Some(target.clone());
+        input.target_arch = BinaryArch::X86_64;
+        input.host_probe = x86_64_host_probe();
+        input.launch_options = "%command% --fixture".into();
+        let check = || validate_compat_tool_launch(&input);
+        let original = check().unwrap();
+        assert_eq!(original.entry_binary, runtime);
+        assert_eq!(original.target_arch, BinaryArch::X86_64);
+
+        fs::rename(&card, &unmounted).unwrap();
+        let missing_tool = check().unwrap_err();
+        assert_eq!(missing_tool.code(), "G05.03_TOOL_DIR_MISSING");
+        assert_eq!(missing_compat_tool_name(&missing_tool.ui_message()), Some("GE Fixture"));
+        fs::rename(&unmounted, &card).unwrap();
+
+        fs::rename(&shared, &shared_offline).unwrap();
+        let missing_runtime = check().unwrap_err();
+        assert_eq!(missing_runtime.code(), "G05.03_RUNTIME_ENTRY_MISSING");
+        assert!(missing_runtime.ui_message().contains("Steam Linux Runtime"));
+        assert_eq!(missing_compat_tool_name(&missing_runtime.ui_message()), None);
+        fs::rename(&shared_offline, &shared).unwrap();
+
+        // Tool and shared runtime survive; the game's directory did not remount.
+        let game_offline = card.join("game-offline");
+        fs::rename(target.parent().unwrap(), &game_offline).unwrap();
+        let lost_target = check().expect_err("present runtime but removed target must not report successful preflight");
+        assert_eq!(lost_target.code(), "G05.03_TARGET_UNAVAILABLE");
+        assert!(lost_target.ui_message().contains("game executable"));
+        assert!(lost_target.diagnostic_zh().contains("游戏库"));
+        assert_eq!(missing_compat_tool_name(&lost_target.ui_message()), None);
+        for msg in [lost_target.ui_message(), lost_target.diagnostic_zh(), lost_target.to_string()] {
+            assert!(!msg.contains("fixture-card"), "private fixture path leaked");
+        }
+
+        // Reappearance as a directory is not evidence of a valid executable.
+        fs::create_dir_all(&target).unwrap();
+        assert_eq!(check().unwrap_err().code(), "G05.03_TARGET_UNAVAILABLE");
+        fs::remove_dir(&target).unwrap();
+        fs::remove_dir(target.parent().unwrap()).unwrap();
+        fs::rename(&game_offline, target.parent().unwrap()).unwrap();
+
+        let restored = check().unwrap();
+        assert_eq!(restored, original);
+        assert_eq!(fs::read(vdf).unwrap(), b"fixture pinned GE, other game unchanged");
+    }
+
+    #[test]
+    fn m54s_target_access_and_unknown_arch_have_distinct_outcomes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tool_dir = tmp.path().join("GE");
+        create_file(&tool_dir.join("proton"), b"#!/bin/sh\n", true);
+        let target = tmp.path().join("game.opaque");
+        create_file(&target, b"opaque existing file", false);
+        let mut input = ToolPreflightInput::new("GE Fixture", &tool_dir);
+        input.host_probe = x86_64_host_probe();
+        input.target_arch = BinaryArch::X86;
+        input.target_binary = Some(target);
+        assert_eq!(validate_compat_tool_launch(&input).unwrap().target_arch, BinaryArch::X86);
+        input.target_binary = None;
+        assert_eq!(validate_compat_tool_launch(&input).unwrap().target_arch, BinaryArch::X86);
+
+        let inaccessible = tmp.path().join("fixture-private\0game");
+        assert_eq!(fs::metadata(&inaccessible).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        input.target_binary = Some(inaccessible);
+        let err = validate_compat_tool_launch(&input)
+            .expect_err("failed metadata probe cannot be a successful game executable");
+        assert_eq!(err.code(), "G05.03_TARGET_ACCESS");
+        assert!(err.ui_message().contains("permissions"));
+        assert_eq!(missing_compat_tool_name(&err.ui_message()), None);
+        assert!(!err.ui_message().contains("fixture-private"));
+        assert!(!err.diagnostic_zh().contains("fixture-private"));
     }
 }

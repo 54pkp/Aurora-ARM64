@@ -291,7 +291,10 @@ where R:FnMut()->RF, RF:Future<Output=Result<Rows,E>>,
     if !current(){return WriteOutcome::error(E::WriteUnconfirmed);}
     let result=if sent.is_err(){Err(E::WriteUnconfirmed)}
         else if !same_snapshot(&after,&expected) {Err(E::ReadbackMismatch)} else {Ok(())};
-    WriteOutcome{rows:Some(after),result}
+    // A failed or mismatched write readback is not an authoritative
+    // directory: it may omit untouched rows or carry their older metadata.
+    // Withhold the Ready witness and recover by an explicit fresh read.
+    WriteOutcome{rows:result.is_ok().then_some(after),result}
 }
 
 pub(super) enum Outcome { Read(Result<Rows,E>), Members(Result<(Rows,Membership),E>), Write(WriteOutcome) }
@@ -653,5 +656,103 @@ mod tests {
         assert!(prove_membership(&survivors,&[3,29],vec![(3,vec![9]),(29,vec![11])]).is_err());
         let groups=prove_membership(&survivors,&[3,29],vec![(29,vec![11]),(3,vec![7])]).unwrap();
         assert_eq!(groups[&7],[3]);assert_eq!(groups[&11],[29]);
+    }
+
+    #[tokio::test]
+    async fn m54w_late_renamed_directory_and_short_reply_cannot_replace_readback() {
+        let original = vec![row(7, "old label", true), row(9, "shared", false), row(11, "unrelated", true)];
+        let mut edited = original.clone();
+        edited[0].name = "intermediate label".into();
+        let mut before = edited.clone();
+        before[0].name = "shared".into();
+        before.reverse();
+        let edit = WishlistCategoryEdit::Flip(9);
+        let mut full_readback = before.clone();
+        full_readback[1].notification_opt_in = true;
+        full_readback.rotate_left(1);
+
+        let mut stale = full_readback.clone();
+        stale.iter_mut().find(|r| r.id == 7).unwrap().name = edited[0].name.clone();
+        let mut short = full_readback.clone();
+        short.retain(|r| r.id != 11);
+        let mut overlapping = short.clone();
+        overlapping.push(short[0].clone());
+        let mut observed = Vec::new();
+        for (after, result) in [
+            (Ok(stale), Err(E::ReadbackMismatch)),
+            (Ok(short), Err(E::ReadbackMismatch)),
+            (decode_categories(overlapping.len(), overlapping.into_iter()
+                .map(|r| wire(r.id, &r.name, r.notification_opt_in)).collect()), Err(E::WriteUnconfirmed)),
+            (Ok(full_readback.clone()), Ok(())),
+        ] {
+            let mut preflight = before.clone();
+            preflight.rotate_right(1);
+            let reads = RefCell::new([Ok(preflight), after].into_iter());
+            let outcome = run_write(|| std::future::ready(reads.borrow_mut().next().unwrap()),
+                |settings| {
+                    observed.push(settings.iter().map(|s| (s.categoryid, s.notification_opt_in)).collect::<Vec<_>>());
+                    std::future::ready(Ok(()))
+                }, || true, &before, edit).await;
+            assert_eq!(outcome.result, result);
+            assert_eq!(outcome.rows, result.is_ok().then(|| full_readback.clone()));
+        }
+        assert_eq!(observed, vec![vec![(Some(9), Some(true))]; 4]);
+        assert_eq!(full_readback.iter().find(|r| r.id == 7), before.iter().find(|r| r.id == 7));
+        assert_eq!(full_readback.iter().find(|r| r.id == 11), before.iter().find(|r| r.id == 11));
+    }
+
+    #[tokio::test]
+    async fn m54w_partial_disable_or_lost_ack_cannot_publish_a_new_edit_snapshot() {
+        let before = vec![row(7, "same", true), row(9, "same", true), row(11, "unrelated", false)];
+        let mut partial = before.clone();
+        partial[0].notification_opt_in = false;
+        let mut full = partial.clone();
+        full[1].notification_opt_in = false;
+        for (after, transport, expected) in [
+            (partial.clone(), Ok(()), Err(E::ReadbackMismatch)),
+            (partial, Err(E::TimedOut), Err(E::WriteUnconfirmed)),
+            (full.clone(), Err(E::TimedOut), Err(E::WriteUnconfirmed)),
+            (full.clone(), Ok(()), Ok(())),
+        ] {
+            let reads = RefCell::new([before.clone(), after].into_iter());
+            let writes = Cell::new(0);
+            let outcome = run_write(|| std::future::ready(Ok(reads.borrow_mut().next().unwrap())),
+                |settings| {
+                    writes.set(writes.get()+1);
+                    assert_eq!(settings.iter().map(|s| (s.categoryid, s.notification_opt_in)).collect::<Vec<_>>(),
+                        [(Some(7), Some(false)), (Some(9), Some(false))]);
+                    std::future::ready(transport)
+                }, || true, &before, WishlistCategoryEdit::DisableAllOptedIn).await;
+            assert_eq!(writes.get(), 1);
+            assert_eq!(outcome.result, expected);
+            assert_eq!(outcome.rows, expected.is_ok().then(|| full.clone()));
+        }
+        assert_eq!(full[2], before[2]);
+    }
+
+    #[tokio::test]
+    async fn m54w_cancelled_after_readback_cannot_publish_even_an_exact_snapshot() {
+        let before = vec![row(7, "same", true), row(9, "same", false)];
+        let mut after = before.clone();
+        after[1].notification_opt_in = true;
+        let reads = Cell::new(0);
+        let live = Cell::new(true);
+        let writes = Cell::new(0);
+        let outcome = run_write(|| {
+            let n = reads.get();
+            reads.set(n+1);
+            if n == 0 { return std::future::ready(Ok(before.clone())); }
+            live.set(false);
+            std::future::ready(Ok(after.clone()))
+        }, |settings| {
+            writes.set(writes.get()+1);
+            assert_eq!(settings.len(), 1);
+            assert_eq!(settings[0].categoryid, Some(9));
+            std::future::ready(Ok(()))
+        }, || live.get(), &before, WishlistCategoryEdit::Flip(9)).await;
+        assert_eq!(reads.get(), 2);
+        assert_eq!(writes.get(), 1);
+        assert_eq!(outcome.result, Err(E::WriteUnconfirmed));
+        assert!(outcome.rows.is_none());
     }
 }
