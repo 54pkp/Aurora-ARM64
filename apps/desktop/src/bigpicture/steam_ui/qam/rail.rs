@@ -2313,3 +2313,120 @@ mod m54g_return {
         }}}
     }
 }
+
+
+#[cfg(test)]
+mod m56n_voice_reflow {
+    use super::*;
+    use super::super::panel_paint::{DEFAULT_RAIL_TABS_7, QamTabIcon, paint_qam_rail_tab_scaled};
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, ViewportId, vec2};
+
+    #[test]
+    fn optional_voice_reflows_painted_plugin_band_without_inheriting_old_contact() {
+        for game in [false, true] {
+            for ppp in [1.42_f32, 2.0] {
+                let full = Rect::from_min_size(Pos2::ZERO, vec2(960.0 / ppp, 420.0 / ppp));
+                let body = Rect::from_min_max(pos2(0.0, 56.8 / ppp),
+                    pos2(full.right(), full.bottom() - 59.0 / ppp));
+                let (layout, scale) = if game {
+                    compute_calibrated_qam_layout(full, 1.9 / ppp, ppp, 150, false, 1.0, true)
+                } else {
+                    LauncherQamFrame { full, body, picture_scale: 1.42 / ppp, auto_view: true }
+                        .layout(ppp, 150, false, 1.0)
+                };
+                let old = DEFAULT_RAIL_TABS_7.to_vec();
+                let mut offered = old.clone();
+                offered.insert(6, QamTabIcon::Voice);
+                let ids = |icons: &[QamTabIcon]| icons.iter().map(|&icon|
+                    Id::new(("m56n-voice", icon as u8))).collect::<Vec<_>>();
+                let old_ids = ids(&old);
+                let new_ids = ids(&offered);
+                let plugin = *old_ids.last().unwrap();
+                let help = old_ids[5];
+                let old_slots = compute_calibrated_rail_slots(layout.rail_rect, &old_ids, scale);
+                let new_slots = compute_calibrated_rail_slots(layout.rail_rect, &new_ids, scale);
+                let old_hit = old_slots.last().unwrap().rect;
+                let new_hit = new_slots.last().unwrap().rect;
+                let shared = old_hit.intersect(new_hit);
+                assert!(shared.is_positive() && old_hit != new_hit);
+                let pos = shared.center(); // still the physical Plugin band after reflow
+                let ctx = egui::Context::default();
+                let mut fonts = egui::FontDefinitions::default();
+                let numeric = fonts.families[&egui::FontFamily::Proportional].clone();
+                fonts.families.insert(egui::FontFamily::Name("bold".into()), numeric);
+                ctx.set_fonts(fonts);
+                let mut focus = Focus::default();
+                focus.current = Some(plugin);
+                let mut presentation = RailPresentation::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut time = 0.0;
+                let scope = Id::new(("voice-reflow", game));
+                let mut frame = |icons: &[QamTabIcon], selected, a, step: Option<i32>, events:Vec<Event>| {
+                    time += 0.1;
+                    let tabs = ids(icons);
+                    let slots = compute_calibrated_rail_slots(layout.rail_rect, &tabs, scale);
+                    let mut raw = RawInput { screen_rect: Some(full), time: Some(time),
+                        focused: true, events, ..Default::default() };
+                    raw.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+                    let mut receipt = None;
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        let clip = layout.visible_panel().intersect(ui.clip_rect());
+                        let (ready, _) = presentation.observe(scope, 1, ui.ctx().cumulative_frame_nr(),
+                            clip, slots.clone(), true);
+                        begin_focus(ui, &mut focus, RailInput { preferred_entry: &[],
+                            visible_tabs: &tabs, active_tab: selected, decky_subpage: false,
+                            dir: None, pressed: a && ready, active: true });
+                        if !ready { focus.retire_drawer_pointer_for_repaint(); focus.take_press(); }
+                        let mut actions = Vec::new();
+                        let mut tail = None;
+                        let mut complete = Vec::new();
+                        for (slot, icon) in slots.iter().zip(icons) {
+                            let (hit, whole) = register_rail_slot(ui, &mut focus, slot.tab, slot.rect, clip, clip, true);
+                            if whole { complete.push(slot.tab); }
+                            if hit.activated && whole { actions.push(slot.tab); }
+                            if slot.tab == plugin { tail = hit.response.as_ref().map(|r| r.interact_rect); }
+                            paint_qam_rail_tab_scaled(&ui.painter().with_clip_rect(clip), slot.rect,
+                                *icon, slot.tab == selected, hit.focused, *icon == QamTabIcon::Plugins,
+                                if *icon == QamTabIcon::Notifications {127} else {0}, scale,
+                                if hit.focused {26.5 / 24.0} else {1.0});
+                        }
+                        let next = step.filter(|_| ready).and_then(|delta|
+                            presented_neighbor(&tabs, selected, delta, |id| complete.contains(&id)));
+                        focus.end(&[selected], selected);
+                        if let Some(next) = next { focus.current = Some(next); focus.by_pointer = false; }
+                        receipt = Some((ready, actions, tail, next, complete));
+                    });
+                    textures.finish(&mut out);
+                    let result = receipt.unwrap();
+                    assert_eq!(result.4, tabs, "all actual offered slots must be whole");
+                    if result.0 {
+                        assert_eq!(result.2, Some(slots.last().unwrap().rect));
+                    } else if let Some(rect) = result.2 {
+                        assert_eq!(rect, slots.last().unwrap().rect);
+                    }
+                    result
+                };
+                let edge = |pressed| Event::PointerButton { pos, button: PointerButton::Primary,
+                    pressed, modifiers: Modifiers::NONE };
+                assert!(!frame(&old, plugin, false, None, vec![]).0);
+                assert!(frame(&old, plugin, false, None, vec![Event::PointerMoved(pos), edge(true)]).0);
+                let changed = frame(&offered, plugin, true, Some(-1), vec![edge(false)]);
+                assert!(!changed.0 && changed.1.is_empty() && changed.3.is_none(),
+                    "new Voice tile invalidates held Plugin contact and controller intent");
+                let routed = frame(&offered, plugin, false, Some(-1), vec![]);
+                let voice = new_ids[6];
+                assert_eq!(routed.3, Some(voice));
+                assert_eq!(frame(&offered, voice, false, Some(1), vec![]).3, Some(plugin));
+                assert_eq!(frame(&offered, plugin, true, None, vec![]).1, vec![plugin]);
+                assert!(frame(&offered, plugin, false, None, vec![Event::PointerMoved(pos), edge(true)]).1.is_empty());
+                assert!(frame(&old, plugin, true, None, vec![edge(false)]).1.is_empty());
+                assert_eq!(frame(&old, plugin, false, Some(-1), vec![]).3, Some(help));
+                assert_eq!(frame(&old, help, false, Some(1), vec![]).3, Some(plugin));
+                assert_eq!(frame(&old, plugin, true, None, vec![]).1, vec![plugin]);
+                assert!(frame(&old, plugin, false, None, vec![Event::PointerMoved(pos), edge(true)]).1.is_empty());
+                assert_eq!(frame(&old, plugin, false, None, vec![edge(false)]).1, vec![plugin],
+                    "fresh pointer contact remains actionable after returning from controller input");
+            }
+        }
+    }
+}

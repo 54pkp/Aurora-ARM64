@@ -3482,6 +3482,126 @@ fn w41_hud_selection_reads_only_this_profile_draw_and_does_not_guess_off() {
     }
 }
 
+#[test]
+fn m56n_qam_level_does_not_revive_retired_game_or_replace_live_view() {
+    use super::super::perf_hud_layout::{
+        HudCorner, paint_perf_hud_for_managed_game_avoiding_menu, paint_qam_layout_preview,
+    };
+    use super::super::level_hud::publish_native_passive_text_factor;
+    use egui::{Color32, Context, RawInput, Rect, Sense, ViewportId, vec2, pos2};
+    let origin=Instant::now();
+    let wall=std::time::UNIX_EPOCH+Duration::from_secs(100);
+    let a=QamFrameGenKey{owner:11,login_epoch:7,launch:(42,8),viewport:ViewportId::ROOT,configure:5,page:3};
+    let b=QamFrameGenKey{launch:(43,10),..a};
+    let timing_key=egui::Id::unique(super::framegen_status::TIMING_SAMPLE_KEY);
+    let selected_key=egui::Id::unique("aurora_perf_overlay_level");
+    let control=egui::Id::unique("m56n-foreground-control");
+    let screen=Rect::from_min_size(pos2(0.,0.),vec2(1280.,720.));
+    let menu=Rect::from_min_size(pos2(0.,0.),vec2(460.,320.));
+    let preview=Rect::from_min_size(pos2(35.,120.),vec2(405.,190.));
+    for level in PerfOverlayLevel::ALL {
+        let ctx=Context::default();
+        ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let mut panel=Panel::default();
+        panel.observe_readback_owner(Some((a.owner,a.login_epoch)));
+        panel.observe_playing_at(Some(a.launch.0),a.launch.1,origin,wall);
+        panel.observe_framegen_visit(Some(a),1,wall);
+        for phase in 0..5 {
+            let at=origin+Duration::from_secs(phase*5);
+            let clock=wall+Duration::from_secs(phase*5);
+            match phase {
+                0 => {
+                    panel.snapshot=Some(TelemetrySnapshot{
+                        thermals:ThermalTelemetry{cpu_tenths_c:Some(645),gpu_tenths_c:Some(612)},
+                        thermal_observed_at:Some(at),
+                        display:DisplayTelemetry{topology:DisplayTopology::Internal{refresh_mhz:Some(120_000)},..Default::default()},
+                        ..Default::default()
+                    });
+                    panel.last_updated=Some(at);
+                }
+                1 => {
+                    // A new non-thermal subsystem receipt cannot make the old heat measurement current.
+                    panel.last_updated=Some(at);
+                }
+                2 => {
+                    panel.observe_playing_at(None,a.launch.1+1,at,clock);
+                    assert!(panel.snapshot.is_none()&&panel.last_updated.is_none());
+                    assert!(ctx.data(|d|d.get_temp::<TimingSample>(timing_key)).is_none());
+                }
+                3 => {
+                    panel.observe_playing_at(Some(b.launch.0),b.launch.1,at,clock);
+                    panel.observe_framegen_visit(Some(b),4,clock);
+                    panel.snapshot=Some(TelemetrySnapshot::default());
+                    panel.last_updated=Some(at);
+                }
+                _ => {
+                    panel.snapshot=Some(TelemetrySnapshot{
+                        thermals:ThermalTelemetry{cpu_tenths_c:Some(713),gpu_tenths_c:None},
+                        thermal_observed_at:Some(at),..Default::default()
+                    });
+                    panel.last_updated=Some(at);
+                }
+            }
+            let mut view=panel.snapshot.clone().unwrap_or_default();
+            view.thermals=panel.thermal_readback_at(at).map(|(t,_)|t).unwrap_or_default();
+            let timing=panel.timing_sample(&view,at,true);
+            panel.publish_timing(&ctx,timing);
+            match phase {
+                0|1=>assert_eq!(timing.unwrap().app,Some(a.launch.0)),
+                2=>assert!(timing.is_none()),
+                _=>{let t=timing.unwrap();assert_eq!((t.app,t.revision,t.refresh_mhz),(Some(b.launch.0),b.launch.1,None));}
+            }
+            let main=if phase==0 {build_perf_hud_snapshot(&view,Some(60.),Some(120.),Some(16.7))}
+                else {build_perf_hud_snapshot(&view,None,None,None)};
+            if phase!=0 {
+                assert!(main.sanitized_native_fps().is_none()&&main.sanitized_framegen_fps().is_none());
+                assert!(main.sanitized_frametime_ms().is_none()&&main.frametime_history.is_empty());
+                assert_eq!((main.cpu_temp_c,main.gpu_temp_c),(if phase==4{Some(71.3)}else{None},None));
+            }
+            let mut output=ctx.run_ui(RawInput{screen_rect:Some(screen),focused:true,time:Some(phase as f64+1.),..Default::default()},|ui|{
+                publish_native_passive_text_factor(ui.ctx(),1.25);
+                let button=ui.interact(Rect::from_min_size(pos2(20.,20.),vec2(300.,50.)),control,Sense::click());
+                button.request_focus();
+                ui.painter().rect_filled(button.rect,0.,Color32::WHITE);
+                // A retired selection receipt is cleared; the current profile draw
+                // alone may publish a real level. No publisher is not Off.
+                ctx.data_mut(|d|d.insert_temp(selected_key,PerfOverlayLevel::FullVertical));
+                let (expanded,current)=draw_with_current_hud_selection(&ctx,||{
+                    if phase!=2{ctx.data_mut(|d|d.insert_temp(selected_key,level));}
+                    true
+                });
+                assert!(expanded);
+                assert_eq!(current,if phase==2{None}else{Some(level)});
+                let layout=paint_qam_layout_preview(ui.painter(),preview,level,1.,HudLocale::En);
+                assert_eq!(layout.is_some(),level.is_visible());
+                if let Some(preview)=layout {
+                    let text=preview.rows.iter().map(|r|r.joined()).collect::<Vec<_>>().join(" ");
+                    assert!(!text.contains("65°C")&&!text.contains("61°C")&&!text.contains("71°C")&&!text.contains("16.7"));
+                }
+                let layout=paint_perf_hud_for_managed_game_avoiding_menu(&ctx,current.unwrap_or(PerfOverlayLevel::Off),
+                    &main,HudCorner::TopLeft,if phase<=1{a.launch}else{b.launch},[Some(menu),None]);
+                assert_eq!(layout.is_some(),phase!=2&&level.is_visible());
+                if let Some(layout)=layout {
+                    assert!(!layout.panel_rect.intersects(menu),"interactive view must retain paint and hit area");
+                    assert!(screen.contains_rect(layout.panel_rect));
+                    let rows=layout.rows.iter().map(|r|r.joined()).collect::<Vec<_>>().join(" ");
+                    if phase!=0 {
+                        assert!(!rows.contains("16.7")&&!rows.contains("65°C")&&!rows.contains("61°C"),"{rows}");
+                        assert!(rows.contains("--"),"{rows}");
+                        assert!(layout.sparkline_rect.is_none(),"unknown FPS must not invent a plot");
+                    }
+                    if level>=PerfOverlayLevel::HorizontalBar&&phase==4{assert!(rows.contains("71°C"),"{rows}");}
+                }
+                assert!(ctx.memory(|m|m.has_focus(control)),"passive HUD cannot replace foreground focus");
+            });
+            textures.finish(&mut output);
+            assert!(ctx.memory(|m|m.has_focus(control)));
+        }
+    }
+}
+
+
 /// Consume only the profile value written by this heading's current draw.
 fn draw_with_current_hud_selection<R>(ctx: &egui::Context, draw: impl FnOnce() -> R)
     -> (R, Option<PerfOverlayLevel>)
