@@ -1246,6 +1246,97 @@ mod tests {
     }
 
     #[test]
+    fn m57c_overnight_clock_loss_retires_readout_and_held_wake_before_rebook() {
+        use crate::{HeldReconnectOutcome::{Settled, WindowNotCommitted}, Link, ReconnectSweep};
+        const DAY: i64 = 86_400;
+        const OLD_OPEN: i64 = DAY - 30 * 60;
+        const OLD_CLOSE: i64 = DAY + 15 * 60;
+        const NEW_OPEN: i64 = DAY + 30 * 60;
+        let utc = |_| Some(0);
+        let west = |_| Some(-3600);
+        let no_clock = |_| None;
+        let missing_future = |unix| if unix == NEW_OPEN { None } else { Some(-3600) };
+        let policy = ThrottlePolicy {
+            allowed_window: Some(ScheduleWindow::new(
+                LocalClockTime::new(23, 30), LocalClockTime::new(0, 15),
+            )),
+            ..Default::default()
+        };
+        let rule = (&policy, 7);
+        let scope = sample_scope();
+        let release = release(77);
+        let mut book = AutomaticUpdateBook::default();
+        let intent = book.publish(scope.owner, scope.login_epoch, 42, Some(release.clone())).unwrap();
+        let mut candidate = DeferredAutomatic::new(scope, intent.clone(), native_request(), release.clone());
+        let readout = |now, offset: fn(i64) -> Option<i32>| {
+            book.booked(scope.owner, scope.login_epoch, 42, Path::new("fixture-library"), &release, rule, now, offset)
+                .map(|plan| plan.opening.unix)
+        };
+        let deadline = |unix| std::time::UNIX_EPOCH + std::time::Duration::from_secs(unix as u64);
+        let observed = OLD_OPEN - 120;
+        assert!(candidate.arm(rule, observed, utc));
+        assert_eq!(readout(observed, utc), Some(OLD_OPEN));
+        assert_eq!(candidate.deadline(), Some(deadline(OLD_OPEN)));
+
+        // A held transfer has a separate, single-window reconnect capability.
+        const TICKET: u64 = 17;
+        let mut sweep = ReconnectSweep::default();
+        sweep.link(scope.owner, Link::Online, None, None, []);
+        sweep.link(scope.owner, Link::Reconnecting { attempt: 1, retry_in: 1 }, None, None, []);
+        sweep.link(scope.owner, Link::Online, None, Some(scope.generation), [TICKET]);
+        sweep.logged_in(scope.owner, Some(scope.generation));
+        let poll_held = |sweep: &mut ReconnectSweep, now, offset: fn(i64) -> Option<i32>| {
+            sweep.issue(scope.owner, scope.login_epoch, 2, |ticket| ticket == TICKET,
+                |held| held.phase(&policy, rule.1, now, offset))
+        };
+        let initial = poll_held(&mut sweep, observed, utc).unwrap();
+        let receipt = reconnect_admission_at(&policy, rule.1, initial.reopening, Some(observed), utc,
+            || -> () { panic!("closed reconnect is not a write") });
+        assert!(matches!(&receipt, Err(WindowNotCommitted(_))));
+        sweep.receive(initial, receipt.unwrap_err());
+
+        // While the old timer would otherwise be valid, hide it and remove
+        // the actor's wake on clock loss without consuming the live offer.
+        let lost = OLD_OPEN - 1;
+        assert_eq!(readout(lost, no_clock), None);
+        assert!(!candidate.arm(rule, lost, no_clock));
+        assert_eq!(candidate.deadline(), None, "unreadable clock must retire the old actor timer");
+        assert!(intent.current(scope, 42, Some(&release)));
+        assert!(poll_held(&mut sweep, lost, no_clock).is_none());
+        assert!(poll_held(&mut sweep, OLD_OPEN, utc).is_none(),
+            "a recovered clock within the retired interval cannot revive its held ticket");
+        let spent = Cell::new(0);
+        let attempt = |clock| intent.admit(scope, 42, Some(&release), || {
+            super::admit(&policy, || clock, || spent.set(spent.get() + 1)).is_some()
+        });
+        assert!(!attempt(None));
+
+        // Recovery missed the original window. A revised, known current
+        // offset is not enough when sampling the next opening still fails.
+        assert!(!candidate.arm(rule, OLD_CLOSE, missing_future));
+        assert_eq!(candidate.deadline(), None);
+        assert_eq!(readout(OLD_CLOSE, missing_future), None);
+        assert!(!attempt(clock(23, 15)));
+        assert_eq!(spent.get(), 0);
+        assert!(candidate.arm(rule, OLD_CLOSE, west));
+        assert_eq!(readout(OLD_CLOSE, west), Some(NEW_OPEN));
+        assert_eq!(candidate.deadline(), Some(deadline(NEW_OPEN)));
+        assert!(!candidate.arm(rule, NEW_OPEN, west));
+        assert_eq!(readout(NEW_OPEN, west), None);
+        assert!(attempt(clock(23, 30)));
+        assert!(!attempt(clock(0, 0)));
+        assert!(poll_held(&mut sweep, NEW_OPEN, west).is_none());
+        // A later clock correction back into the original UTC window may not
+        // resurrect the retired held attempt or the consumed automatic offer.
+        assert!(poll_held(&mut sweep, OLD_OPEN, utc).is_none());
+        assert!(!candidate.arm(rule, lost, utc));
+        assert_eq!(candidate.deadline(), None);
+        assert_eq!(spent.get(), 1);
+        assert_eq!(reconnect_admission_at(&policy, rule.1, None, None, no_clock,
+            || -> () { panic!("unreadable civil time grants no reconnect") }), Err(Settled));
+    }
+
+    #[test]
     fn m48j_revoked_publication_does_not_supply_actor_deadline_across_week() {
         // Sunday 2027-01-03 UTC, followed by Monday; the policy is daily.
         const H: i64 = 3600;

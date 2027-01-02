@@ -2161,6 +2161,100 @@ mod tests {
         assert!(policy.allows_sound(next[0].kind.category(), true));
     }
 
+
+    #[test]
+    fn m56t_mixed_presence_edges_and_quiet_categories_preserve_independent_choices() {
+        use client::Event;
+        use model::{PersonaState::{Offline, Online}, Relationship};
+        use NotificationCategory::*;
+        use PresentationChannel::*;
+
+        let mut state = client::State::default();
+        let mut feed = FriendPresenceFeed::default();
+        w41_log_in(&mut feed, &mut state, 7, 1);
+        let roster = Event::Friends(vec![(9, Relationship::Friend), (10, Relationship::Friend)]);
+        assert!(w41_apply_presence(&mut feed, &mut state, roster).is_empty());
+
+        let first_app = AppNotificationKey::new(7, 31).unwrap();
+        let second_app = AppNotificationKey::new(7, 32).unwrap();
+        let mut policy = NotificationPolicy::default();
+        assert!(policy.toggle_cell(DownloadComplete, Popup));
+        assert!(policy.toggle_cell(FriendOnline, Sound));
+        policy.app_rules.entry(first_app.storage_key()).or_default().insert(
+            AchievementUnlocked, AppCategoryOverride { show_toast: Some(false), ..Default::default() },
+        );
+        policy.app_rules.entry(first_app.storage_key()).or_default().insert(
+            RecordingSaved, AppCategoryOverride { show_in_game: Some(false), ..Default::default() },
+        );
+        let stored = policy.clone();
+        let channels = |p: &NotificationPolicy, kind, key| {
+            (p.allows_category_for(kind, true, key), p.allows_sound_for(kind, true, key))
+        };
+        let expected = |p: &NotificationPolicy| {
+            assert_eq!(channels(p, AchievementUnlocked, Some(first_app)), (false, true));
+            assert_eq!(channels(p, AchievementUnlocked, Some(second_app)), (true, true));
+            assert_eq!(channels(p, DownloadComplete, None), (false, true));
+            assert_eq!(channels(p, RecordingSaved, Some(first_app)), (false, false));
+            assert_eq!(channels(p, RecordingSaved, Some(second_app)), (true, true));
+            assert_eq!(channels(p, FriendOnline, None), (true, true));
+            assert_eq!(channels(p, FriendInGame, Some(first_app)), (true, false));
+        };
+        expected(&policy);
+
+        // Consume two different friends' offline-to-online cycles under DND.
+        // Equal logoff stamps and the same app must not share receipt identity.
+        policy.set_popup_schedule(PopupSchedule::Never);
+        let a_off = Event::Personas(vec![w41_persona(9, Offline, None)]);
+        assert!(w41_apply_presence(&mut feed, &mut state, a_off).is_empty());
+        let a_live = w41_persona(9, Online, Some(31));
+        let a = w41_apply_presence(&mut feed, &mut state, Event::Personas(vec![a_live.clone(), a_live.clone()]));
+        assert_eq!(a.len(), 2);
+        assert!(w41_apply_presence(&mut feed, &mut state, Event::Personas(vec![w41_persona(10, Offline, None)])).is_empty());
+        let b_live = w41_persona(10, Online, Some(31));
+        let b = w41_apply_presence(&mut feed, &mut state, Event::Personas(vec![b_live.clone(), b_live.clone()]));
+        assert_eq!(b.len(), 2);
+        for (notices, friend) in [(&a, 9), (&b, 10)] {
+            assert_eq!(notices.iter().map(|n| (n.friend, n.kind)).collect::<Vec<_>>(),
+                [(friend, FriendPresenceKind::Online), (friend, FriendPresenceKind::InGame(31))]);
+            assert!(notices.iter().all(|n| channels(&policy, n.kind.category(), Some(first_app)) == (false, false)));
+        }
+        assert_eq!(channels(&policy, AchievementUnlocked, Some(second_app)), (false, false));
+        assert_eq!(channels(&policy, DownloadComplete, None), (false, false));
+        assert_eq!(channels(&policy, RecordingSaved, Some(first_app)), (false, false));
+        assert_eq!(channels(&policy, RecordingSaved, Some(second_app)), (true, false));
+
+        // Resuming presentation never reissues the same accepted feed event;
+        // all user channel choices, including intentional mutes, survive.
+        policy.set_popup_schedule(PopupSchedule::Always);
+        assert_eq!(policy, stored);
+        expected(&policy);
+        assert!(w41_apply_presence(&mut feed, &mut state, Event::Personas(vec![a_live.clone(), b_live.clone()])).is_empty());
+
+        // Only a new, confirmed edge may consume a new presentation slot.
+        let a_new = w41_persona(9, Online, Some(32));
+        let next = w41_apply_presence(&mut feed, &mut state, Event::Personas(vec![a_new.clone(), b_live.clone(), a_new]));
+        assert_eq!(next.len(), 1);
+        assert_eq!((next[0].friend, next[0].kind), (9, FriendPresenceKind::InGame(32)));
+        assert!(!feed.keeps_visible(&state, a[1]));
+        assert!(feed.keeps_visible(&state, next[0]));
+        assert!(feed.keeps_visible(&state, a[0]));
+        assert!(b.iter().all(|&n| feed.keeps_visible(&state, n)));
+
+        // A same-stamp stale logoff cannot retire the other still-live cards.
+        assert!(w41_apply_presence(&mut feed, &mut state, Event::Personas(vec![w41_persona(10, Offline, None)])).is_empty());
+        assert!(b.iter().all(|&n| feed.keeps_visible(&state, n)));
+        let new_offline = model::Persona { last_logoff: Some(51), ..w41_persona(9, Offline, None) };
+        assert!(w41_apply_presence(&mut feed, &mut state, Event::Personas(vec![new_offline])).is_empty());
+        assert!(!feed.keeps_visible(&state, a[0]));
+        assert!(!feed.keeps_visible(&state, next[0]));
+        assert!(b.iter().all(|&n| feed.keeps_visible(&state, n)));
+        let fresh = w41_apply_presence(&mut feed, &mut state, Event::Personas(vec![a_live, b_live]));
+        assert_eq!(fresh.len(), 2);
+        assert!(fresh.iter().all(|&n| n.friend == 9 && feed.keeps_visible(&state, n)));
+        assert!(!feed.keeps_visible(&state, a[0]));
+        assert!(!feed.keeps_visible(&state, a[1]));
+    }
+
     #[test]
     fn w41_named_partial_and_old_logoff_do_not_create_false_online_edges() {
         use client::Event;

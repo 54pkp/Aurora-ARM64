@@ -14,9 +14,10 @@ use std::sync::{Mutex, OnceLock};
 
 // Some legacy controller-detail surfaces have no action sink here and ignore
 // the setter's return. Keep one bounded failure receipt tied to the visit and
-// the binding that actually remained saved; never reuse it after a replacement.
+// the binding that actually remained saved, and the exact failed catalog item.
+// Retire it on selection of a different layout, even if both labels match.
 thread_local! {
-    static LAYOUT_SAVE_FAILURE: std::cell::RefCell<Option<(Visit, BindingChoice)>> =
+    static LAYOUT_SAVE_FAILURE: std::cell::RefCell<Option<(Visit, BindingChoice, Item)>> =
         const { std::cell::RefCell::new(None) };
     static GAME_SAVE_FAILURE: std::cell::Cell<Option<model::AppId>> = const { std::cell::Cell::new(None) };
 }
@@ -47,7 +48,7 @@ fn layout_save_failure_current(
 ) -> bool {
     LAYOUT_SAVE_FAILURE.with(|receipt| {
         let mut receipt = receipt.borrow_mut();
-        let Some((origin, saved)) = receipt.as_ref() else { return false };
+        let Some((origin, saved, _)) = receipt.as_ref() else { return false };
         if *origin != visit {
             return false;
         }
@@ -724,6 +725,73 @@ mod property_io {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn m56t_failed_reset_does_not_replay_and_fresh_retry_inherits_current_value() {
+            use FaceButtonLayout::{NintendoABXY, XboxABXY};
+            let ctx = egui::Context::default();
+            let mailbox = SyntheticPolicy::install(&ctx);
+            let a = Scope { visit: egui::Id::unique("fixture-game-copy"), app: 42,
+                revision: client::preferences_revision() };
+            // A reused presentation ID does not make two different apps equivalent.
+            let b = Scope { app: 77, ..a };
+            {
+                let mut state = mailbox.0.lock().unwrap();
+                state.store.global_face_layout = NintendoABXY;
+                assert!(state.store.set_face_layout(a.app, NintendoABXY));
+                assert!(state.store.set_face_layout(b.app, NintendoABXY));
+            }
+            let paint = |scope, decide_now, read: Option<&Arc<PolicyRead>>, choice| {
+                let mut next = None;
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let current = view(ui.ctx(), Some(scope), true);
+                    let accepted = decide_now && decide(ui.ctx(), scope, read, choice);
+                    next = Some((current, accepted));
+                });
+                crate::test_textures::finish_frame(&ctx, &mut output);
+                next.unwrap()
+            };
+            let reset = Some(VirtualReviewChoice::InheritFace);
+            assert!(paint(a, false, None, None).0.read.is_none());
+            assert!(mailbox.reply(true));
+            let old = paint(a, false, None, None).0.read.unwrap();
+            assert_eq!(old.review.pref.face_layout, Some(NintendoABXY));
+            assert!(paint(a, true, Some(&old), reset).1);
+            assert!(paint(a, false, None, None).0.saving);
+            assert!(mailbox.reply(false));
+            let (failed, retry) = paint(a, true, None, None);
+            assert!(failed.failed && failed.save_failed && failed.read.is_none() && retry);
+            assert_eq!(mailbox.pref_for_test(a.app).face_layout, Some(NintendoABXY));
+            assert!(!paint(a, true, Some(&old), reset).1, "old receipt must not authorize retry");
+            let late = mailbox.0.lock().unwrap().pending.as_ref().unwrap().2.clone();
+            assert!(paint(b, false, None, None).0.read.is_none());
+            assert!(late.try_send(Reply::Complete(Err(policy_error()))).is_err());
+            assert!(mailbox.reply(true));
+            let sibling = paint(b, false, None, None).0.read.unwrap();
+            assert_eq!(sibling.review.app_id, b.app);
+            assert_eq!(sibling.review.pref.face_layout, Some(NintendoABXY));
+            assert_eq!(mailbox.counts().0, 1, "Retry and navigation never replay the write");
+
+            mailbox.set_global_face_for_test(XboxABXY);
+            assert!(paint(a, false, None, None).0.read.is_none());
+            assert!(mailbox.reply(true));
+            let fresh = paint(a, false, None, None).0.read.unwrap();
+            assert_eq!(fresh.review.global_face_layout, XboxABXY);
+            assert_eq!(fresh.review.face_layout(), NintendoABXY);
+            assert_eq!(fresh.review.pref.face_layout, Some(NintendoABXY));
+            assert!(paint(a, true, Some(&fresh), reset).1);
+            assert!(paint(a, false, None, None).0.saving);
+            assert!(mailbox.reply(true));
+            let cleared = paint(a, false, None, None).0.read.unwrap();
+            assert_eq!(cleared.review.pref.face_layout, None);
+            assert_eq!(cleared.review.face_layout(), XboxABXY);
+            assert_eq!(mailbox.pref_for_test(b.app).face_layout, Some(NintendoABXY));
+            assert_eq!(mailbox.counts(), (2, 4));
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let _ = view(ui.ctx(), None, false);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut output);
+        }
 
         #[test]
         fn slow_failure_wrong_visit_and_double_press_do_not_reissue_or_accept_an_old_reply() {
@@ -1728,10 +1796,43 @@ impl Selection {
             self.undo = None;
             return false;
         }
-        self.preview = Some(self.items.iter().find(|e| e.choice == choice).cloned().unwrap_or(Item {
+        let item = self.items.iter().find(|e| e.choice == choice).cloned().unwrap_or(Item {
             choice, title: String::new(), kind: String::new(),
-        }));
+        });
+        self.set_preview(item);
         true
+    }
+
+    fn set_preview(&mut self, item: Item) {
+        if let Some(visit) = self.visit {
+            LAYOUT_SAVE_FAILURE.with(|receipt| {
+                let mut receipt = receipt.borrow_mut();
+                if receipt.as_ref().is_some_and(|(origin, _, failed)| *origin == visit && *failed != item) {
+                    *receipt = None;
+                }
+            });
+        }
+        self.preview = Some(item);
+    }
+
+    // Capture a display-only failure location, not an undo/commit ticket.
+    pub(in crate::bigpicture) fn recovery_saved(&self, visit: Visit, item: &Item) -> Option<BindingChoice> {
+        (self.visit == Some(visit) && self.preview.as_ref() == Some(item)
+            && item.choice != self.saved
+            && !matches!(item.choice, BindingChoice::LocalFile(_) | BindingChoice::Workshop(_)))
+            .then(|| self.saved.clone())
+    }
+
+    // Called only with a just-read catalog. The old display item must
+    // resolve uniquely by its actual key and metadata; never by title/index.
+    pub(in crate::bigpicture) fn select_recovery(&mut self, visit: Visit, saved: &BindingChoice, item: &Item) -> bool {
+        if self.visit != Some(visit) || &self.saved != saved || self.preview.is_some()
+            || &item.choice == saved || matches!(item.choice, BindingChoice::LocalFile(_) | BindingChoice::Workshop(_))
+        { return false; }
+        let mut rows = self.items.iter().enumerate().filter(|(_, row)| row.choice == item.choice);
+        let Some((index, exact)) = rows.next() else { return false; };
+        if exact != item || rows.next().is_some() { return false; }
+        self.select(index)
     }
 
     pub(in crate::bigpicture) fn commit(
@@ -1748,7 +1849,7 @@ impl Selection {
             return false;
         }
         if !write(&item.choice) {
-            LAYOUT_SAVE_FAILURE.replace(Some((visit, self.saved.clone())));
+            LAYOUT_SAVE_FAILURE.replace(Some((visit, self.saved.clone(), item.clone())));
             return false;
         }
         layout_save_failure_current(visit, |_| false);
@@ -1760,14 +1861,80 @@ impl Selection {
     }
 
     pub(in crate::bigpicture) fn select(&mut self, index: usize) -> bool {
-        self.preview = self.items.get(index).cloned();
-        self.preview.is_some()
+        let Some(item) = self.items.get(index).cloned() else {
+            self.preview = None;
+            return false;
+        };
+        self.set_preview(item);
+        true
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m56t_same_name_reselection_retires_old_failure_without_writing() {
+        let visit = Visit { owner: 1, game: 42, opened: 13 };
+        let saved = BindingChoice::Auto;
+        let first = Item { choice: BindingChoice::Community(11), title: "Same".into(), kind: "Xbox".into() };
+        let next = Item { choice: BindingChoice::Community(12), ..first.clone() };
+        let mut state = Selection::default();
+        assert!(state.bind(visit, &saved));
+        state.items = vec![first.clone(), next.clone()];
+        assert!(state.select(0));
+        let writes = std::cell::Cell::new(0);
+        assert!(!state.commit(visit, &saved, |item| {
+            assert_eq!(item, &first.choice);
+            writes.set(writes.get() + 1);
+            false
+        }));
+        assert!(state.preview.as_ref().is_some_and(|item| *item == first));
+        assert!(layout_save_failure_current(visit, |previous| previous == &saved));
+
+        // The real picker retires the old confirmation document on failure.
+        // Re-selecting its exact catalog item keeps the error until retry.
+        state.preview = None;
+        assert!(state.select(0));
+        assert!(layout_save_failure_current(visit, |previous| previous == &saved));
+        assert_eq!(writes.get(), 1);
+
+        assert!(state.select(1));
+        assert!(!layout_save_failure_current(visit, |_| true));
+        assert_eq!(writes.get(), 1);
+        assert!(state.preview.as_ref().is_some_and(|item| *item == next));
+        assert!(!state.commit(Visit { game: 77, ..visit }, &saved, |_| panic!("old game wrote")));
+        assert!(state.commit(visit, &saved, |item| {
+            assert_eq!(item, &next.choice);
+            writes.set(writes.get() + 1);
+            true
+        }));
+        assert_eq!(writes.get(), 2);
+        assert_eq!(state.saved, next.choice);
+    }
+
+    #[test]
+    fn m56t_failed_layout_keeps_exact_choice_for_explicit_retry() {
+        let visit = Visit { owner: 9, game: 99, opened: 15 };
+        let saved = BindingChoice::Community(72);
+        let choice = Item { choice: BindingChoice::Auto, title: String::new(), kind: String::new() };
+        let mut state = Selection::default();
+        assert!(state.bind(visit, &saved));
+        state.items = vec![choice.clone()];
+        assert!(state.select(0));
+        assert!(!state.commit(visit, &saved, |c| {
+            assert_eq!(c, &choice.choice);
+            false
+        }));
+        assert_eq!(state.saved, saved);
+        assert!(state.undo.is_none());
+        assert!(state.preview.as_ref().is_some_and(|item| *item == choice));
+        assert!(state.commit(visit, &saved, |c| *c == choice.choice));
+        assert!(!state.commit(visit, &saved, |_| panic!("duplicate retry wrote")));
+        assert!(state.undo.as_ref().is_some_and(|old| *old == saved));
+        assert!(!layout_save_failure_current(visit, |_| true));
+    }
 
     #[test]
     fn w31_personal_choice_projection_refuses_foreign_device_and_nonlossless_preview() {

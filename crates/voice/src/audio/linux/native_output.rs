@@ -198,7 +198,7 @@ impl Timeline {
         after: PcmTime,
     ) -> Result<Option<Progress>, ()> {
         // The graph-only fixtures don't model a newest PCM submission.
-        self.sample_submitted(c, accepted, Submission { first: accepted, ns: stamp }, before, after)
+        self.sample_submitted(c, accepted, stamp, Submission { first: accepted, ns: stamp }, before, after)
     }
 
     /// Only a *later* STREAMING report, after the last accepted submission,
@@ -209,7 +209,8 @@ impl Timeline {
         &mut self,
         c: Clock,
         accepted: u64,
-        latest: Submission,
+        latest_ns: u64,
+        bound: Submission,
         before: PcmTime,
         after: PcmTime,
     ) -> Result<Option<Progress>, ()> {
@@ -261,7 +262,7 @@ impl Timeline {
         self.prior = Some((c, before));
         // No accepted media newer than the time report; otherwise the
         // sample total and the graph snapshot are not a common observation.
-        if latest.ns == 0 || report <= latest.ns {
+        if latest_ns == 0 || report <= latest_ns {
             return Ok(None);
         }
         let delay = u128::from(u64::try_from(c.delay).map_err(|_| ())?);
@@ -300,13 +301,13 @@ impl Timeline {
         let Some(frontier) = accepted.checked_sub(pending) else {
             return Ok(None);
         };
-        if frontier > latest.first {
-            // Graph time before the newest submission cannot account for
-            // frames inside that submission, even on an established clock.
+        if frontier > bound.first {
+            // A later short queue return cannot move the start of a burst
+            // forward and hide an impossible frontier inside an earlier buffer.
             let played_ns = c.observed_ns.checked_sub(unaccounted_ns).ok_or(())?;
-            let since_submit = played_ns.checked_sub(latest.ns).ok_or(())?;
-            if ns_for_frames(frontier - latest.first).ok_or(())?
-                > since_submit.saturating_add(2_000_000)
+            let since_submit = played_ns.checked_sub(bound.ns).ok_or(())?;
+            if u128::from(frontier - bound.first) * u128::from(NS)
+                > (u128::from(since_submit) + 2_000_000) * u128::from(RATE)
             {
                 if self.presented.is_some() {
                     // This live clock contradicted its submission boundary.
@@ -681,6 +682,7 @@ struct Playout {
     history: History,
     accepted: u64,
     latest: Submission,
+    burst_start: Submission,
     epoch: u64,
     staged: StagedFrame,
     stable_samples: usize,
@@ -693,6 +695,7 @@ impl Playout {
             history: History::default(),
             accepted: 0,
             latest: Submission::default(),
+            burst_start: Submission::default(),
             epoch,
             staged: StagedFrame::new(),
             stable_samples: 0,
@@ -720,12 +723,8 @@ impl Playout {
             // After a cut the counter can include a buffer with no usable
             // submission timestamp. The previous good stamp is only a floor
             // for *future submissions*, not a timing witness for this total.
-            let latest = if self.accepted > self.clock.cut_floor {
-                self.latest
-            } else {
-                Submission::default()
-            };
-            match self.clock.sample_submitted(c, self.accepted, latest, before, after) {
+            let latest_ns = if self.accepted > self.clock.cut_floor { self.latest.ns } else { 0 };
+            match self.clock.sample_submitted(c, self.accepted, latest_ns, self.burst_start, before, after) {
                 Ok(Some(p)) => {
                     self.clock.observe_frontier(
                         p,
@@ -814,6 +813,9 @@ impl Playout {
         let bad_clock = ns == 0 || ns <= self.latest.ns;
         let current_epoch = signal.live()
             && signal.playback_epoch.load(std::sync::atomic::Ordering::Acquire) == self.epoch;
+        let starts_history = chunk.ticket.is_some_and(|ticket| {
+            !self.history.ticket.is_some_and(|old| old.same_scope(ticket))
+        });
         if !timely_mix || bad_clock {
             if let Some(ticket) = chunk.ticket { source.discard_ticket(ticket); }
             // Bytes accepted by the driver cannot be recalled. Don't carry
@@ -840,6 +842,17 @@ impl Playout {
         }
         if !bad_clock {
             self.latest = Submission { first: self.accepted, ns };
+            // Replace the bound only once all preceding frames could have
+            // played by this submission. Overlapping submissions share the
+            // older, stricter bound. Never charge a new epoch/reference for
+            // a prior scope's abandoned, possibly dropped buffers.
+            let bound = self.burst_start;
+            if self.accepted <= self.clock.cut_floor || starts_history
+                || u128::from(ns - bound.ns) * u128::from(RATE)
+                    >= u128::from(self.accepted - bound.first) * u128::from(NS)
+            {
+                self.burst_start = self.latest;
+            }
         }
         self.accepted = end;
         signal.io_pulse.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3107,4 +3120,86 @@ mod tests {
         assert!(source.receipt_current(resumed, receipt.sequence));
         assert!(source.try_copy(resumed, at(base, 58), &mut out).is_none());
     }
+
+    fn post_cut_burst(rebuild: bool) {
+        use super::super::{Pull, Signal};
+        let base = PcmTime::now();
+        let old = scope(14);
+        let mut fresh = scope(15);
+        let mut signal = Signal::default();
+        let mut q = PresentedQueue::new();
+        assert!(signal.verify() && q.attach_once() && q.arm_scope(old));
+        let mut p = Playout::new(0);
+        let submit = |p: &mut Playout, sig: &Signal, src: &PresentedQueue,
+                      pull: &mut Pull, pcm: &mut [i16], mixed, completed| {
+            let t = at(base, mixed);
+            let mut chunk = p.staged.fill_checked(pull, sig, src, p.epoch, true, pcm, || t);
+            p.prepare_submit(sig, src, t, &mut chunk, pcm);
+            assert!(chunk.media_ok && chunk.contiguous);
+            assert!(p.complete_submit(sig, src, &chunk, pcm, pcm.len() / 2,
+                NS + completed * 1_000_000, at(base, completed)).unwrap());
+        };
+        let mut old_mix: Pull = Box::new(|out| out.fill(0.75));
+        let mut tail = [0; 256 * 2];
+        submit(&mut p, &signal, &q, &mut old_mix, &mut tail, 0, 1);
+        assert!(tail.iter().all(|&v| v == 24576));
+        assert_eq!(p.staged.cursor, 256);
+        if rebuild {
+            signal.retire();
+            q.retire_source();
+            signal = Signal::default();
+            q = PresentedQueue::new();
+            assert!(signal.verify() && q.attach_once());
+            fresh.output_generation += 1;
+            p = Playout::new(0);
+        } else {
+            q.discard();
+            signal.discard_playback_pcm();
+            p.sync_epoch(&signal);
+        }
+        assert!(q.arm_scope(fresh));
+        let start = p.accepted;
+        let graph = |p: &mut Playout, ms, pending| {
+            let t = at(base, ms);
+            let mut c = report(ms);
+            c.delay = 0;
+            c.buffered = 0;
+            c.queued = pending;
+            p.observe_clock(Some((c, t, t)), &q);
+        };
+        let mut pull: Pull = Box::new(|out| out.fill(-0.25));
+        let mut pcm = [0; (PLAYED_WINDOW + 128) * 2];
+        submit(&mut p, &signal, &q, &mut pull, &mut pcm, 2, 29);
+        assert!(pcm.iter().all(|&v| v == -8192)); // no old tail
+        graph(&mut p, 29, (PLAYED_WINDOW + 128) as u64);
+        // Two more short returns must not erase the slow batch's admission time.
+        for ms in [30, 31] {
+            submit(&mut p, &signal, &q, &mut pull, &mut tail[..16 * 2], ms, ms);
+        }
+        assert_eq!(p.accepted, start + (PLAYED_WINDOW + 160) as u64);
+        let mut out = [f32::NAN; PLAYED_WINDOW];
+        graph(&mut p, 32, 160);
+        assert!(q.try_copy(fresh, at(base, 32), &mut out).is_none(),
+            "a 48 kHz recovery window was reported only 3 ms after its first submission");
+        assert!(q.try_copy(old, at(base, 32), &mut out).is_none());
+
+        // Two plausible graph reports prove exactly the same accepted media.
+        graph(&mut p, 42, 160);
+        graph(&mut p, 54, 160);
+        let receipt = q.try_copy(fresh, at(base, 54), &mut out).unwrap();
+        assert_eq!(receipt.origin, fresh);
+        assert_eq!(out, [-0.25; PLAYED_WINDOW]);
+        assert!(q.try_copy(fresh, at(base, 54), &mut out).is_none());
+    }
+
+    #[test]
+    fn m57c_pcm_clear_cannot_backdate_burst_before_first_recovery_submit() {
+        post_cut_burst(false);
+    }
+
+    #[test]
+    fn m57c_rebuilt_stream_cannot_backdate_burst_before_first_recovery_submit() {
+        post_cut_burst(true);
+    }
+
 }

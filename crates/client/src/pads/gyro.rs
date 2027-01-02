@@ -3154,6 +3154,90 @@ mod tests {
     }
 
     #[test]
+    fn m57c_same_stream_rebind_mouse_stick_and_gap_do_not_replay_motion() {
+        use super::super::LiveInput;
+
+        const A: u16 = 0x1000;
+        const B: u16 = 0x2000;
+        let mouse = GyroConfig {
+            activation: GyroActivation::ButtonHold,
+            activation_button_mask: A,
+            deadzone_deg_s: 5.0,
+            ..mouse_cfg()
+        };
+        let stick = GyroConfig {
+            behavior: GyroBehavior::AsRightStick,
+            activation: GyroActivation::ButtonNotHeld,
+            activation_button_mask: B,
+            ..mouse
+        };
+        // The game-facing mapping swaps A/B, but physical A alone is held.
+        let a_live = LiveInput { raw_buttons: A, buttons: B, ..Default::default() };
+        let b_live = LiveInput { raw_buttons: B, buttons: A, ..Default::default() };
+        let read = |live: &LiveInput, cfg: GyroConfig| {
+            GyroTriggerState::from_live_input(live, false, cfg.activation_button_mask)
+        };
+        let a_held = read(&a_live, mouse);
+        let a_released = read(&LiveInput::default(), mouse);
+        let b_released = read(&a_live, stick);
+        let b_pressed = read(&b_live, stick);
+
+        let mut stream = AimStream::default();
+        let motion_at = |ms: u64, speed: f32| motion(ms * 1_000_000, MotionClock::SdlDevice, [0., -speed, 0.]);
+        let one = |stream: &mut AimStream, ms, speed, gate| {
+            stream.relative_batch(std::iter::once(motion_at(ms, speed)), gate)
+        };
+
+        assert!(stream.configure(42, Some(mouse), GyroBias::default()));
+        assert!(!stream.admit_scoped_live(true, false, true, a_held));
+        assert!(stream.admit_scoped_live(true, true, true, a_held));
+        assert!(one(&mut stream, 10, 13.0, a_held).is_empty());
+        assert!(one(&mut stream, 60, 13.0, a_held).is_empty());
+        assert!(stream.remainder[0] > 0.0, "mouse phase must first accumulate a real subcount");
+
+        assert!(stream.configure(42, Some(stick), GyroBias::default()));
+        assert_eq!(stream.remainder, [0.0; 2], "mode change retires pointer fraction");
+        assert!(!stream.admit_scoped_live(true, true, true, a_held), "old held bit is not B release");
+        assert!(!stream.admit_scoped_live(true, false, true, b_released), "scope entry cannot publish the queued report");
+        assert!(!stream.admit_scoped_live(true, true, false, b_released));
+        assert!(stream.admit_scoped_live(true, true, true, b_released));
+        assert_eq!(stream.gamepad(Some([0., -5., 0.]), b_released),
+            Some(GyroOutput::RightStick { x: 0.0, y: 0.0 }));
+        assert!(matches!(stream.gamepad(Some([0., -13., 0.]), b_released),
+            Some(GyroOutput::RightStick { x, y: 0.0 }) if x > 0.0));
+        assert!(!stream.admit_scoped_live(true, true, true, a_released), "old released bit cannot keep B active");
+        assert!(!stream.admit_scoped_live(true, true, true, b_released));
+        assert!(stream.admit_scoped_live(true, true, true, b_released));
+        assert!(!stream.admit_scoped_live(true, true, true, b_pressed));
+        assert_eq!(stream.gamepad(Some([0., -13., 0.]), b_pressed), Some(GyroOutput::Inactive));
+        assert!(!stream.admit_scoped_live(true, true, true, b_released), "release is an edge, not a replay permit");
+
+        let new_mouse = GyroConfig {
+            activation_button_mask: B, ..mouse
+        };
+        assert!(stream.configure(42, Some(new_mouse), GyroBias::default()));
+        let a_after_rebind = read(&a_live, new_mouse);
+        let b_held = read(&b_live, new_mouse);
+        assert!(!stream.admit_scoped_live(true, false, true, a_after_rebind), "mapped B is not physical B");
+        assert!(!stream.admit_scoped_live(true, false, true, b_held));
+        assert!(stream.admit_scoped_live(true, true, true, b_held));
+        assert!(stream.gamepad(Some([0., -13., 0.]), b_held).is_none());
+        assert!(one(&mut stream, 120, 13.0, b_held).is_empty());
+        assert!(one(&mut stream, 170, 13.0, b_held).is_empty(), "new mode cannot replay old 0.4 count");
+        assert_eq!(one(&mut stream, 220, 13.0, b_held).dx, 1, "sustained new motion must still map");
+
+        // A poll may deliver queued samples on both sides of a report gap.
+        // The pre-gap samples reach a count at 320ms. Neither that count
+        // nor its remainder may escape.
+        let delivery = [(270, 13.0), (320, 13.0), (470, 100.0)]
+            .into_iter().map(|(ms, speed)| motion_at(ms, speed));
+        assert!(stream.relative_batch(delivery, b_held).is_empty(), "queued count before report gap leaked");
+        assert_eq!(stream.remainder, [0.0; 2], "report gap retires pointer fraction");
+        assert!(one(&mut stream, 520, 5.0, b_held).is_empty());
+        assert!(one(&mut stream, 570, 13.0, b_held).is_empty());
+        assert_eq!(one(&mut stream, 620, 13.0, b_held).dx, 1);
+    }
+    #[test]
     fn w46_signed_deadzone_reversal_has_no_mouse_drift_or_absolute_residue() {
         let neutral = [1.0, -2.0, 0.5];
         let cfg = GyroConfig { behavior: GyroBehavior::AsMouse,

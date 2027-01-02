@@ -75,12 +75,33 @@ const CLOSE_SAMPLES: u32 = SAMPLE_RATE * 35 / 1000;
 const GATE_FULL: u32 = OPEN_SAMPLES * CLOSE_SAMPLES;
 // Same pre-fader frame energy threshold and quiet interval as the noise
 // analyser (its orthonormal subband energy is also sum(sample^2)).
-const AGC_QUIET_ENERGY: f32 = 1e-9;
-const AGC_QUIET_RESET_FRAMES: u8 = 6; // 120 ms, not an ordinary syllable pause
+const QUIET_FRAME_ENERGY: f32 = 1e-9;
+const QUIET_RESET_FRAMES: u8 = 6; // 120 ms, not an ordinary syllable pause
 const FLOOR: f32 = 0.008; // never lift quiet input below about -42 dBFS RMS
 const TARGET_RMS: f32 = 0.12;
 const MIN_GAIN: f32 = 0.25;
 const MAX_GAIN: f32 = 4.0;
+
+fn sub_analysis_sample(x: f32) -> bool {
+    x * x <= QUIET_FRAME_ENERGY / FRAME as f32
+}
+
+/// A sustained sub-analysis run can start and finish inside nonquiet packets.
+/// Count only samples individually proved quiet enough for a whole frame;
+/// retain the existing summed-energy rule for nonuniform whole quiet packets.
+/// The 120 ms threshold exceeds a packet, so only its prefix/suffix can cross it.
+fn sustained_quiet_edge(samples: &[f32; FRAME], previous_tail: usize) -> (bool, usize) {
+    const LIMIT: usize = FRAME * QUIET_RESET_FRAMES as usize;
+    let quiet = |x: &&f32| sub_analysis_sample(**x);
+    let leading = samples.iter().take_while(quiet).count();
+    let joined = previous_tail + leading;
+    let tail = if leading == FRAME {
+        joined.min(LIMIT)
+    } else {
+        samples.iter().rev().take_while(quiet).count()
+    };
+    (joined >= LIMIT, tail)
+}
 
 pub(crate) struct InputProcessor {
     config: InputProcessingConfig,
@@ -90,6 +111,7 @@ pub(crate) struct InputProcessor {
     auto_gain: f32,
     trailing_agc_zeros: usize,
     agc_quiet_frames: u8,
+    agc_quiet_tail: usize,
 }
 
 impl Default for InputProcessor {
@@ -102,6 +124,7 @@ impl Default for InputProcessor {
             auto_gain: 1.0,
             trailing_agc_zeros: 0,
             agc_quiet_frames: 0,
+            agc_quiet_tail: 0,
         }
     }
 }
@@ -117,6 +140,7 @@ impl InputProcessor {
             self.auto_gain = 1.0;
             self.trailing_agc_zeros = 0;
             self.agc_quiet_frames = 0;
+            self.agc_quiet_tail = 0;
         }
         self.config = config;
     }
@@ -129,6 +153,7 @@ impl InputProcessor {
         self.auto_gain = 1.0;
         self.trailing_agc_zeros = 0;
         self.agc_quiet_frames = 0;
+        self.agc_quiet_tail = 0;
     }
 
     /// In-place, no allocation or buffering. All authorized frames, including
@@ -172,10 +197,10 @@ impl InputProcessor {
             // attenuation just like the upstream noise estimator. Small
             // isolated pauses keep their gain; this changes neither PCM
             // eligibility nor noise-gate hold, and does not buffer samples.
-            if sum <= AGC_QUIET_ENERGY {
+            if sum <= QUIET_FRAME_ENERGY {
                 self.agc_quiet_frames =
-                    self.agc_quiet_frames.saturating_add(1).min(AGC_QUIET_RESET_FRAMES);
-                if self.agc_quiet_frames == AGC_QUIET_RESET_FRAMES {
+                    self.agc_quiet_frames.saturating_add(1).min(QUIET_RESET_FRAMES);
+                if self.agc_quiet_frames == QUIET_RESET_FRAMES {
                     self.auto_gain = 1.0;
                 }
             } else {
@@ -186,7 +211,9 @@ impl InputProcessor {
             // the former source's gain regardless of packet alignment, while
             // leaving the gate's ordinary syllable hold/release untouched.
             let leading = samples.iter().take_while(|&&x| x == 0.0).count();
-            if self.trailing_agc_zeros + leading >= FRAME {
+            let (sustained, quiet_tail) = sustained_quiet_edge(samples, self.agc_quiet_tail);
+            self.agc_quiet_tail = quiet_tail;
+            if self.trailing_agc_zeros + leading >= FRAME || sustained {
                 self.auto_gain = 1.0;
             }
             self.trailing_agc_zeros = if leading == FRAME {
@@ -270,6 +297,76 @@ mod duplex_tests {
     fn error(x: &[f32], y: &[f32]) -> f64 {
         x.iter().zip(y).map(|(a, b)| f64::from(a - b).powi(2)).sum()
     }
+    #[test]
+    fn m57c_quiet_input_gap_retires_history_on_samples_not_packet_alignment() {
+        let run = |noise: bool, agc: bool, head: usize, length: usize, interrupt: bool| {
+            let chain = || {
+                let mut input = InputProcessor::default();
+                input.configure(InputProcessingConfig {
+                    noise_gate: NoiseGateLevel::Off, auto_gain_control: agc,
+                });
+                (DuplexFilters::default(), input)
+            };
+            let render = |c: &mut (DuplexFilters, InputProcessor), mut pcm: [f32; FRAME]| {
+                let applied = noise && c.0.noise(&mut pcm);
+                c.1.process(&mut pcm, 1.0);
+                (applied, pcm)
+            };
+            let quiet = std::array::from_fn(|i| if i % 2 == 0 { 2e-8 } else { -2e-8 });
+            let mut active = chain();
+            for n in 0..36 {
+                render(&mut active, sequence::<FRAME>(18_201 + 57 * n, 0.45));
+            }
+            let tail = length - 5 * FRAME - head;
+            let mut left = sequence::<FRAME>(77_443, 0.45);
+            left[FRAME - tail - 1] = 0.20;
+            left[FRAME - tail..].copy_from_slice(&quiet[FRAME - tail..]);
+            render(&mut active, left);
+            for packet in 0..5 {
+                let mut gap = quiet;
+                if interrupt && packet == 2 {
+                    gap[FRAME / 2] = 0.04;
+                }
+                render(&mut active, gap);
+            }
+            // No digital zeros: this is a quiet analog gap, not a 20 ms dropout.
+            // A low-level synthetic bipolar pulse train is the first returning input.
+            let mut first = std::array::from_fn(|i| if i % 10 < 5 { 0.027 } else { -0.027 });
+            first[..head].copy_from_slice(&quiet[..head]);
+            let actual = render(&mut active, first);
+            let mut cold = chain();
+            let expected = render(&mut cold, first);
+            assert!(actual.1.iter().all(|x| x.is_finite() && x.abs() <= 1.0));
+            let delta = error(&actual.1[head..], &expected.1[head..]);
+            let next = sequence::<FRAME>(94_305, 0.025);
+            let continued = render(&mut active, next);
+            let fresh_next = render(&mut cold, next);
+            if length >= 6 * FRAME && !interrupt {
+                assert!(actual == expected,
+                    "old level survived: noise={noise} agc={agc} leading={head} gap={length} squared error={delta}");
+                assert_eq!(continued, fresh_next);
+            } else {
+                // Five returning samples alone are a protected sparse transient:
+                // even the warm noise filter must leave it dry. The next full
+                // packet must still show retention of the old model or gain.
+                assert!(error(&continued.1, &fresh_next.1) > 1e-7,
+                    "ordinary/interrupted pause lost history: noise={noise} agc={agc} leading={head} gap={length}");
+                if noise && !agc && FRAME - head == 5 {
+                    assert!(!actual.0);
+                    assert_eq!(actual.1, first);
+                }
+            }
+        };
+        for (noise, agc) in [(true, false), (false, true), (true, true)] {
+            for head in [33, 503, FRAME - 5] {
+                for length in [6 * FRAME - 1, 6 * FRAME, 6 * FRAME + 1] {
+                    run(noise, agc, head, length, false);
+                }
+            }
+            run(noise, agc, 503, 6 * FRAME + 1, true);
+        }
+    }
+
     #[test]
     fn w52_duplex_48k_echo_multipath_double_talk_and_near_only() {
         let mut dsp = DuplexFilters::default();

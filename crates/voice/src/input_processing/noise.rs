@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 //! Short-block cosine subbands: estimate the spectrum of stationary background
 //! and shrink noisy bands. No sample gate, inter-frame PCM, allocations or delay.
+use super::{sub_analysis_sample, sustained_quiet_edge, QUIET_FRAME_ENERGY, QUIET_RESET_FRAMES};
 use crate::codec::FRAME;
 use std::sync::OnceLock;
 
 const N: usize = 32;
 const EDGE_RAMP: usize = 3;
-const QUIET_RESET_FRAMES: u8 = 6; // 120 ms at the existing analysis floor
 type Basis = [[f32; N]; N];
 fn basis() -> &'static Basis {
     static TABLE: OnceLock<Basis> = OnceLock::new();
@@ -31,6 +31,7 @@ pub(crate) struct Noise {
     quiet_frames: u8,
     last_power: f32,
     trailing_zeros: usize,
+    quiet_tail: usize,
 }
 impl Default for Noise {
     fn default() -> Self {
@@ -42,6 +43,7 @@ impl Default for Noise {
             quiet_frames: 0,
             last_power: 0.0,
             trailing_zeros: 0,
+            quiet_tail: 0,
         }
     }
 }
@@ -63,10 +65,12 @@ impl Noise {
             return false;
         }
         let trailing_zeros = mic.iter().rev().take_while(|&&x| x == 0.0).count();
-        if self.trailing_zeros.saturating_add(leading_zeros) >= FRAME {
+        let (sustained, quiet_tail) = sustained_quiet_edge(mic, self.quiet_tail);
+        if self.trailing_zeros.saturating_add(leading_zeros) >= FRAME || sustained {
             *self = Self::default();
         }
         self.trailing_zeros = trailing_zeros;
+        self.quiet_tail = quiet_tail;
         const _: () = assert!(FRAME % N == 0);
         let table = basis();
         let mut bands = [0.0; FRAME];
@@ -83,7 +87,7 @@ impl Noise {
             }
         }
         let total: f32 = power.iter().sum();
-        if total <= 1e-9 {
+        if total <= QUIET_FRAME_ENERGY {
             // Repeated sub-analysis frames are an effective input gap, not
             // observations of the old background. Keep short pauses cheap
             // and dry, but after sustained silence start with a fresh floor.
@@ -150,10 +154,11 @@ impl Noise {
             // can't add a jump, without carrying PCM into the next hop/frame.
             for (i, (x, filtered)) in out.iter_mut().zip(reconstruction).enumerate() {
                 let edge = i.min(N - 1 - i);
-                // Subband gains can spread neighboring energy into an exact
-                // zero inside a partially silent hop. Retain the input zero,
-                // including its sign, rather than inventing a mic sample.
-                if edge != 0 && *x != 0.0 {
+                // Reconstruction can spread neighbouring energy into an
+                // otherwise silent run, shortening the gap seen by the
+                // downstream AGC. Keep sub-analysis samples (including
+                // signed zero) dry, even in a block with a loud neighbour.
+                if edge != 0 && !sub_analysis_sample(*x) {
                     let wet = edge.min(EDGE_RAMP) as f32 / EDGE_RAMP as f32;
                     let corrected = (*x + wet * (filtered - *x)).clamp(-1.0, 1.0);
                     change += (*x - corrected) * (*x - corrected);

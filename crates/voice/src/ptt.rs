@@ -705,6 +705,81 @@ mod tests {
     }
 
     #[test]
+    fn m57c_stale_root_rebind_and_key_edges_cannot_retire_reacquired_binding() {
+        let first = PadCall { owner: 7, epoch: 8, generation: 9, target: PadTarget::Friend(42) };
+        let next = PadCall { generation: 10, target: PadTarget::Room { group: 1, room: 2 }, ..first };
+        let mut held = Held::new();
+        let original = held.replace_root_binding(held.root_generation, Some("V")).unwrap();
+        assert!(held.publish_root(original, "V", true));
+        let departed = held.state("V");
+        assert!(held.activity_is_current("V", first, departed.epoch));
+
+        held.reset(); // the voice actor retires its source epochs on a call cut
+        let sampled_before_menu = held.root_generation;
+        held.retire_root(); // focus lost to the system menu after the producer sampled
+        let other = held.replace_root_binding(held.root_generation, Some("F20")).unwrap();
+        assert!(!held.publish_root(other, "V", true), "old key is not the new binding");
+        assert!(held.publish_root(other, "F20", true));
+        let rebound_key = held.state("F20");
+
+        let current = held.replace_root_binding(other, Some("V")).unwrap();
+        assert!(!held.state("F20").down, "a successful rebind retires the previously held key");
+        assert!(!held.state("V").down && !held.activity_is_current("V", next, departed.epoch));
+        assert!(held.publish_root(current, "V", true)); // adapter observes a fresh physical press
+        let fresh = held.state("V");
+        assert_ne!(fresh.epoch, departed.epoch);
+        assert!(held.activity_is_current("V", next, fresh.epoch));
+        assert!(!held.activity_is_current("F20", next, rebound_key.epoch));
+
+        for old in [original, sampled_before_menu, other] {
+            // A pending old compare-and-replace carries its sampled lease, not
+            // the current one. It must neither install a key nor clear ours.
+            assert_eq!(held.replace_root_binding(old, Some("V")), None);
+            assert_eq!(held.replace_root_binding(old, None), None);
+            assert!(!held.publish_root(old, "V", true), "old repeat must not publish");
+            assert!(!held.publish_root(old, "V", false), "late release must not close the new hold");
+            assert_eq!(held.root_generation, current);
+            assert_eq!(held.state("V"), fresh);
+        }
+        assert!(held.publish_root(current, "V", true));
+        assert_eq!(held.state("V"), fresh, "same-lease duplicate is not a new authorization");
+        assert!(held.publish_root(current, "V", false));
+        assert!(!held.activity_is_current("V", next, fresh.epoch));
+        assert!(held.publish_root(current, "V", true));
+        assert!(held.activity_is_current("V", next, held.state("V").epoch));
+    }
+
+    #[test]
+    fn m57c_rejected_root_rebind_does_not_cut_either_held_source() {
+        let call = PadCall { owner: 7, epoch: 8, generation: 9, target: PadTarget::Friend(42) };
+        let mut held = Held::new();
+        let root = held.replace_root_binding(held.root_generation, Some("V")).unwrap();
+        let pad = held.pad_generation;
+        assert!(held.publish_root(root, "V", true));
+        assert!(held.publish_pad(pad, call, "PadR3", true));
+        let (root_edge, pad_edge) = (held.state("V"), held.state("PadR3"));
+
+        // Navigation, pad-owned binding, and an invalid name each reject
+        // atomically; none may orphan a valid press or consume its release.
+        for refused in ["Tab", "PadR3", "not-a-key"] {
+            assert_eq!(held.replace_root_binding(root, Some(refused)), None);
+            assert_eq!(held.root_generation, root);
+            assert_eq!(held.pad_generation, pad);
+            assert_eq!(held.state("V"), root_edge);
+            assert_eq!(held.state("PadR3"), pad_edge);
+        }
+        assert!(held.publish_root(root, "V", false));
+        assert!(!held.activity_is_current("V", call, root_edge.epoch));
+        assert!(held.activity_is_current("PadR3", call, pad_edge.epoch));
+
+        let cleared = held.replace_root_binding(root, None).unwrap();
+        assert!(!held.publish_root(cleared, "V", true), "an explicit clear does revoke root");
+        assert_eq!(held.state("PadR3"), pad_edge, "root clear may not retire the pad lease");
+        assert!(held.publish_pad(pad, call, "PadR3", false));
+        assert!(!held.activity_is_current("PadR3", call, pad_edge.epoch));
+    }
+
+    #[test]
     fn voice_ptt_held_is_edge_and_epoch_scoped() {
         let mut h = Held::new();
         assert_eq!(h.state("F20"), UP);

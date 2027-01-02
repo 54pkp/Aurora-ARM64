@@ -3474,4 +3474,108 @@ mod tests {
         assert!(matches!(inspect(&ui, app).conflict(),
             Some(LenderConflict::PreferredLenderBusy { lender: 7, active_player: 9, .. })));
     }
+    #[test]
+    fn m57c_borrowed_preferred_copy_reconnect_retires_old_prompt_and_requires_current_release() {
+        let (me, group, old_epoch, new_epoch, app) = (7, 42, 71, 72, 970);
+        let family = make_family(group, &[me, 8, 9, 10, 11], vec![
+            SharedApp { app_id: app, owners: vec![8, 9], ..Default::default() },
+        ], vec![(app, 8)]);
+        let catalogue = Event::Family { steam_id: me, result: Ok(family.clone()) };
+        let row = |playing_members| Event::FamilyRunningApps {
+            steam_id: me, family_id: group,
+            apps: vec![FamilyRunningApp { app_id: app, playing_members }],
+        };
+        let required = FamilyPlayingMember { member: 10, owner: 8 };
+        let spare = FamilyPlayingMember { member: 11, owner: 9 };
+        let mut previous = logged_in_state(me, family.clone());
+        previous.launch_epoch = old_epoch;
+        let old_actor = FamilyLaunchSnapshot::connected(me, old_epoch);
+        old_actor.observe(&catalogue);
+        previous.apply(&row(vec![required]));
+        old_actor.observe(&row(vec![required]));
+        let old_offer = FamilyRecheckOffer::current(&previous, app).expect("the preferred copy is occupied");
+        let (old_request, old_lease, mut old_receipt) = FamilyRecheckRequest::new(old_offer.clone());
+        let old_reply = old_request.take_reply().unwrap();
+        assert!(old_actor.authorizes_recheck(&old_request));
+        assert_eq!(old_actor.worker_block_reason(me, old_epoch, app), Some("Preferred copy in use"));
+
+        // The actual session creates a fresh snapshot for a new transport.
+        // Keep a retired clone to emulate an outstanding old worker/receipt.
+        let retired = old_actor.clone();
+        old_actor.retire();
+        let mut current = logged_in_state(me, family);
+        current.launch_epoch = new_epoch;
+        let actor = FamilyLaunchSnapshot::connected(me, new_epoch);
+        actor.observe(&catalogue);
+        assert_eq!(inspect(&current, app).availability, Availability::Unknown);
+        assert_eq!(actor.worker_block_reason(me, new_epoch, app), Some("Game is unavailable"));
+        assert!(!old_offer.matches(&current));
+        assert!(!actor.authorizes_recheck(&old_request));
+        assert_eq!(retired.worker_block_reason(me, old_epoch, app), Some("Game is unavailable"));
+
+        // The same busy copy is now independently witnessed by this epoch.
+        // A reconnect is not itself a release; another freed copy isn't it either.
+        for holders in [vec![required, spare], vec![required]] {
+            let event = row(holders);
+            current.apply(&event);
+            actor.observe(&event);
+        }
+        assert_eq!(actor.worker_block_reason(me, new_epoch, app), Some("Preferred copy in use"));
+        assert_eq!(copy_occupancy(&current, app).unwrap().copy_use(9), CopyUse::NotInUseByOther);
+        let new_offer = FamilyRecheckOffer::current(&current, app).unwrap();
+        assert!(!old_offer.matches(&current));
+        assert!(!old_request.belongs_to(me, new_epoch));
+        assert!(new_offer != old_offer);
+        let (new_request, _new_lease, mut new_receipt) = FamilyRecheckRequest::new(new_offer.clone());
+        assert!(actor.authorizes_recheck(&new_request));
+        assert!(!actor.authorizes_recheck(&old_request));
+        let new_reply = new_request.take_reply().unwrap();
+
+        // Omission or a request acknowledgement is not a replacement report.
+        let omitted = Event::FamilyRunningApps { steam_id: me, family_id: group, apps: vec![] };
+        current.apply(&omitted); actor.observe(&omitted);
+        assert!(new_reply.send(FamilyRecheckResult::Requested).is_ok());
+        assert_eq!(new_receipt.try_recv(), Ok(FamilyRecheckResult::Requested));
+        assert_eq!(actor.worker_block_reason(me, new_epoch, app), Some("Preferred copy in use"));
+        assert!(new_offer.matches(&current));
+
+        // Release exactly 8 while 9 is occupied: borrowing still requires 8,
+        // and current exact occupancy is free, not the retired prompt.
+        let released = row(vec![spare]);
+        current.apply(&released); actor.observe(&released);
+        assert_eq!(inspect(&current, app).availability, Availability::Available { free_copies: 1, total_copies: 2 });
+        let occupancy = copy_occupancy(&current, app).unwrap();
+        assert_eq!(occupancy.copy_use(8), CopyUse::NotInUseByOther);
+        assert_eq!(occupancy.reported_holder(9), Some(11));
+        assert_eq!(actor.worker_block_reason(me, new_epoch, app), None);
+        assert!(!new_offer.matches(&current) && !old_offer.matches(&current));
+        assert!(!actor.authorizes_recheck(&new_request) && !actor.authorizes_recheck(&old_request));
+        assert!(FamilyRecheckOffer::current(&current, app).is_none());
+
+        // A delayed result and a retired worker's busy notification cannot
+        // acquire the replacement transport's authority.
+        retired.observe(&catalogue);
+        retired.observe(&row(vec![required]));
+        assert!(old_reply.send(FamilyRecheckResult::Failed).is_ok());
+        assert_eq!(old_receipt.try_recv(), Ok(FamilyRecheckResult::Failed));
+        assert_eq!(retired.worker_block_reason(me, old_epoch, app), Some("Game is unavailable"));
+        assert_eq!(actor.worker_block_reason(me, new_epoch, app), None);
+        assert_eq!(copy_occupancy(&current, app), Some(occupancy));
+        assert!(!old_offer.matches(&current));
+        drop(old_lease);
+        assert!(!old_request.live());
+
+        // Genuine current unknown and preferred-copy occupation still fail closed.
+        for (holders, reason) in [
+            (vec![FamilyPlayingMember { member: 10, owner: 0 }], "Game is unavailable"),
+            (vec![required], "Preferred copy in use"),
+        ] {
+            let event = row(holders);
+            current.apply(&event); actor.observe(&event);
+            assert_eq!(actor.worker_block_reason(me, new_epoch, app), Some(reason));
+            assert!(!old_offer.matches(&current));
+        }
+        assert_eq!(actor.worker_block_reason(me, old_epoch, app), Some("Game is unavailable"));
+    }
+
 }

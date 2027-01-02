@@ -4537,6 +4537,17 @@ impl TimelinePointerSample {
     }
 }
 
+/// A held trim drag may draw a clamped transient cue outside the rail, but a
+/// release must still belong to the visible rail to update the stored cursor.
+fn trim_rail_pointer_sample(
+    ui: &Ui, rail: Rect, controls_clip: Rect, response: Option<&egui::Response>,
+) -> TimelinePointerSample {
+    let mut sample = TimelinePointerSample::read(ui, rail, controls_clip.intersect(rail), response);
+    sample.drag_x = response.and_then(egui::Response::interact_pointer_pos)
+        .filter(|pos| pos.x.is_finite()).map(|pos| pos.x);
+    sample
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct TimelinePointerUpdate {
     blocking: bool,
@@ -10325,11 +10336,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                     range, total,
                 });
             let rail_resp = view.map(|_| ui.interact(rail, rail_id, egui::Sense::click_and_drag()));
-            let mut sample = TimelinePointerSample::read(ui, rail, controls_clip, rail_resp.as_ref());
-            // Only the already owned drag can paint this clamped transient
-            // cue; keep the clipped release witness and player controls unchanged.
-            sample.drag_x = rail_resp.as_ref().and_then(egui::Response::interact_pointer_pos)
-                .filter(|pos| pos.x.is_finite()).map(|pos| pos.x);
+            let sample = trim_rail_pointer_sample(ui, rail, controls_clip, rail_resp.as_ref());
             let drag = bp.media.trim.as_mut().unwrap().rail_pointer.observe(frame, view, sample);
             let point_prev = button(bp, trim_control_id("point-dec"), prev, "-1ms",
                 source_current && !drag.blocking && rail_usable && cursor > 0, false, controls_clip) && rail_visible;
@@ -20256,6 +20263,67 @@ mod tests {
         assert_eq!(pointer.observe(6, view(12), w40_c51_release(31.0)).committed_x, Some(31.0));
         assert!(!pointer.observe(7, view(12), TimelinePointerSample::default()).continuous);
         assert!(!pointer.observe(8, view(12), idle).continuous);
+    }
+
+    #[test]
+    fn m56w_trim_drag_only_commits_release_on_current_visible_rail() {
+        use egui::{Context, Event, Modifiers, PointerButton, RawInput, Sense, TouchPhase};
+        let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(640.0, 400.0));
+        let rail = Rect::from_min_max(pos2(100.0, 90.0), pos2(300.0, 134.0));
+        let body = Rect::from_min_max(pos2(40.0, 40.0), pos2(500.0, 300.0));
+        let down_at = pos2(135.0, 111.0);
+        let inside = pos2(275.0, 111.0);
+        let side = pos2(330.0, 111.0);
+        let next_row = pos2(275.0, 165.0);
+        let total = 431; // Shorter than one ordinary 500 ms notch.
+        for (end, back, new_source, expected) in [
+            (side, false, false, None),
+            (next_row, false, false, None),
+            (inside, false, false, Some(377)),
+            (inside, true, false, None),
+            (inside, false, true, None),
+        ] {
+            let ctx = Context::default();
+            ctx.set_zoom_factor(1.5);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut pointer = TimelinePointer::default();
+            let device_id = egui::TouchDeviceId(1);
+            let id = egui::TouchId(9);
+            let touch = |phase, pos| Event::Touch { device_id, id, phase, pos, force: None };
+            let primary = |pressed, pos| Event::PointerButton {
+                button: PointerButton::Primary, pressed, pos, modifiers: Modifiers::NONE,
+            };
+            let mut present = |events, cancel, source| {
+                if cancel { assert!(pointer.cancel_held()); }
+                let mut update = None;
+                let mut out = ctx.run_ui(RawInput {
+                    screen_rect: Some(screen), events, focused: true, ..Default::default()
+                }, |ui| {
+                    let response = ui.interact(rail, Id::unique("m56w-trim-rail"), Sense::click_and_drag());
+                    let sample = trim_rail_pointer_sample(ui, rail, body, Some(&response));
+                    if update.is_none() {
+                        update = Some(pointer.observe(ui.ctx().cumulative_frame_nr(), Some(source), sample));
+                    }
+                });
+                textures.finish(&mut out);
+                assert!((out.pixels_per_point - 1.5).abs() < f32::EPSILON);
+                update.unwrap()
+            };
+            present(vec![], false, 1);
+            present(vec![], false, 1);
+            assert!(present(vec![Event::PointerMoved(down_at), primary(true, down_at),
+                touch(TouchPhase::Start, down_at)], false, 1).started);
+            let held = present(vec![Event::PointerMoved(end), touch(TouchPhase::Move, end)], false, 1);
+            assert!(held.blocking);
+            let preview = trim_track_ms(rail, held.preview_x.unwrap(), total);
+            assert_eq!(preview, Some(if end == side { total } else { 377 }));
+            assert_eq!(held.committed_x, None);
+            let release = present(vec![primary(false, end), touch(TouchPhase::End, end),
+                Event::PointerGone], back, if new_source { 2 } else { 1 });
+            assert!(release.blocking);
+            assert_eq!(release.committed_x.and_then(|x| trim_track_ms(rail, x, total)),
+                expected, "release at {end:?}, Back={back}, replacement={new_source}");
+        }
     }
 
     #[test]

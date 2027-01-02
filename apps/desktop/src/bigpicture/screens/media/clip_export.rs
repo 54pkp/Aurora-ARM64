@@ -551,6 +551,31 @@ fn changed_source_receipt(same_scope: bool, same_selected_clip: bool, claimed: b
     )
 }
 
+// Keep status scrolling scoped to the actual presentation phase and locale.
+// Percent changes within Copying retain their anchor; the verification text
+// must not inherit the old progress row's offset or drag capture.
+fn copy_status(stage: &Stage, claimed: bool, copied: u64, total: u64) -> (String, (u8, &'static str)) {
+    let (message, phase) = match stage {
+        Stage::Picking(_) | Stage::Selected(..) => (t!("Choose where to save the clip copy"), 0),
+        Stage::Copying { .. } if claimed => (t!("Verifying the saved copy"), 3),
+        Stage::Copying { .. } if copied == total => (t!("Checking the copied bytes"), 2),
+        Stage::Copying { .. } => {
+            let label = t!("Copying full clip");
+            return (format!("{} · {}%", label, copied.saturating_mul(100) / total.max(1)), (1, label));
+        }
+        Stage::Finished(result) => (result.message(), 4),
+    };
+    (message.to_owned(), (phase, message))
+}
+
+fn status_scroll_key(identity: Id, phase: (u8, &str)) -> Id {
+    identity.with(("clip-status", phase))
+}
+
+fn previous_status_scroll(previous: Option<(Id, f32)>, key: Id) -> f32 {
+    previous.filter(|(old, _)| *old == key).map_or(0.0, |(_, offset)| offset)
+}
+
 fn status_offset(visible_height: f32, text_height: f32, previous: f32, delta: f32) -> (f32, f32) {
     if !visible_height.is_finite() || visible_height <= 0.0
         || !text_height.is_finite() || text_height <= 0.0 {
@@ -599,6 +624,9 @@ pub(super) struct ClaimedReturn {
     expires: Instant,
     outcome: ReturnedOutcome,
     shown_in: Option<u64>,
+    // A terminal is acknowledged only from the exact latest terminal
+    // projection. A progress row or a previous Options menu is not one.
+    terminal_menu: Option<u64>,
 }
 
 impl ClaimedReturn {
@@ -617,7 +645,7 @@ impl ClaimedReturn {
             _ => return None,
         };
         Some(Self { source: key.clone(), job, expires: now + Duration::from_secs(10 * 60),
-            outcome, shown_in: None })
+            outcome, shown_in: None, terminal_menu: None })
     }
 
     pub(super) fn session(&self, owner: u64, login: u64, root: &Path, now: Instant) -> bool {
@@ -641,6 +669,7 @@ impl ClaimedReturn {
 
     fn status(&mut self, current: &Key, menu: u64, now: Instant,
         still_current: impl FnOnce() -> bool) -> Option<(u64, Option<Outcome>)> {
+        self.terminal_menu = None;
         if !self.matches_recording(current, now)
             || self.shown_in.is_some_and(|shown| shown != menu) || !still_current() {
             return None;
@@ -654,13 +683,18 @@ impl ClaimedReturn {
             }
         }
         match &self.outcome {
-            ReturnedOutcome::Known(outcome) => Some((self.job, Some(*outcome))),
+            ReturnedOutcome::Known(outcome) => {
+                self.terminal_menu = Some(menu);
+                Some((self.job, Some(*outcome)))
+            }
             ReturnedOutcome::Waiting(_) => None,
         }
     }
 
     pub(super) fn notice(&mut self, job: u64, menu: u64) {
-        if job == self.job && matches!(self.outcome, ReturnedOutcome::Known(_)) {
+        if job == self.job && self.terminal_menu == Some(menu)
+            && self.shown_in.is_none_or(|shown| shown == menu)
+            && matches!(self.outcome, ReturnedOutcome::Known(_)) {
             self.shown_in = Some(menu);
         }
     }
@@ -958,17 +992,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, a
         Align2::CENTER_CENTER, t!("Save full clip copy"), w::font_bold(24.0 * scale),
         SpPalette::HIGH_EMPHASIS, card.width() - 32.0 * scale);
     let claimed = modal.permit.state.load(Ordering::Acquire) == Permit::CLAIMED;
-    let status = match &modal.stage {
-        Stage::Picking(_) | Stage::Selected(..) => t!("Choose where to save the clip copy").to_owned(),
-        Stage::Copying { .. } if claimed => t!("Verifying the saved copy").to_owned(),
-        Stage::Copying { .. } => {
-            let copied = modal.permit.bytes.load(Ordering::Acquire);
-            let total = modal.source.key.stamp.2;
-            if copied == total { t!("Checking the copied bytes").to_owned() }
-            else { format!("{} · {}%", t!("Copying full clip"), copied.saturating_mul(100) / total.max(1)) }
-        }
-        Stage::Finished(result) => result.message().to_owned(),
-    };
+    let (status, status_phase) = copy_status(&modal.stage, claimed,
+        modal.permit.bytes.load(Ordering::Acquire), modal.source.key.stamp.2);
+    let status_key = status_scroll_key(identity, status_phase);
     let button = Rect::from_center_size(pos2(card.center().x, card.bottom() - 38.0 * scale),
         vec2(230.0, 43.0) * scale);
     // Reserve the footer even for long translations at 150%, and measure
@@ -982,18 +1008,17 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, a
         let ink = steam_skin_views::STEAM_TEXT_SECONDARY;
         let galley = painter.layout(status, w::font(19.0 * scale * text_scale),
             ink, (status_body.width() - 6.0 * scale).max(1.0));
-        let previous = modal.status_scroll
-            .filter(|(key, _)| *key == identity).map_or(0.0, |(_, offset)| offset);
+        let previous = previous_status_scroll(modal.status_scroll, status_key);
         let (_, overflow) = status_offset(status_area.height(), galley.size().y, previous, 0.0);
         let delta = if overflow > 0.0 && ready {
-            let drag = ui.interact(status_area, identity.with("status-scroll"), egui::Sense::drag());
+            let drag = ui.interact(status_area, status_key.with("status-scroll"), egui::Sense::drag());
             let wheel = if drag.hovered() {
                 ui.input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta.y))
             } else { 0.0 };
             f.stick_scroll - wheel - drag.drag_delta().y
         } else { 0.0 };
         let (offset, overflow) = status_offset(status_area.height(), galley.size().y, previous, delta);
-        modal.status_scroll = Some((identity, offset));
+        modal.status_scroll = Some((status_key, offset));
         let status_painter = painter.with_clip_rect(status_area);
         let text_pos = pos2(status_body.left(), status_area.top() - offset);
         let text_rect = galley.rect.translate(text_pos.to_vec2());
@@ -2370,6 +2395,87 @@ mod tests {
             receipt.notice(new_job + 1, 2);
             assert!(!receipt.carry(Instant::now()));
         }
+    }
+
+    #[test]
+    fn m56w_clip_return_terminal_requires_its_own_menu_projection() {
+        let key = recording_key();
+        let now = Instant::now();
+        for sent in [Some(Outcome::Saved), Some(Outcome::TargetExists),
+            Some(Outcome::NoSpace), Some(Outcome::Unconfirmed), None] {
+            let permit = Permit::new();
+            permit.pulse();
+            assert!(permit.claim());
+            let (tx, rx) = oneshot::channel();
+            let mut stage = Stage::Copying { outcome: rx, allow_link: None };
+            let mut receipt = ClaimedReturn::detach(&key, 41, &permit, &mut stage, false, now).unwrap();
+            assert_eq!(receipt.status(&key, 10, now, || true), Some((41, None)));
+            receipt.notice(41, 10);
+            assert!(receipt.carry(now));
+            if let Some(result) = sent { tx.send(result).unwrap(); } else { drop(tx); }
+            let mut wrong = key.clone();
+            wrong.stamp.1 += 1; // same filename, replacement clip
+            assert_eq!(receipt.status(&wrong, 11, now, || panic!("wrong clip polled")), None);
+            assert!(matches!(receipt.outcome, ReturnedOutcome::Waiting(_)));
+            let result = sent.unwrap_or(Outcome::Unconfirmed);
+            assert_eq!(receipt.status(&key, 12, now, || true), Some((41, Some(result))));
+            // The progress paint from menu 10 cannot consume menu 12's result.
+            receipt.notice(41, 10);
+            receipt.notice(40, 12); // same menu, previous job
+            assert!(receipt.carry(now), "old progress/menu acknowledged a different terminal projection");
+            assert_eq!(receipt.status(&key, 12, now, || true), Some((41, Some(result))));
+            // Another selected clip rejected after the projection also
+            // invalidates the previous notice, without reading its content.
+            assert_eq!(receipt.status(&wrong, 13, now, || panic!("wrong clip polled")), None);
+            receipt.notice(41, 12);
+            assert!(receipt.carry(now));
+            assert_eq!(receipt.status(&key, 14, now, || true), Some((41, Some(result))));
+            receipt.notice(41, 14);
+            assert!(!receipt.carry(now));
+            receipt.notice(41, 12);
+            assert_eq!(receipt.status(&key, 14, now, || true), Some((41, Some(result))));
+            assert_eq!(receipt.status(&key, 12, now, || panic!("already shown")), None);
+            assert!(!permit.claim() && !permit.cancel());
+        }
+    }
+
+    #[test]
+    fn m56w_clip_progress_scroll_does_not_follow_verification_phase() {
+        let (_tx, rx) = oneshot::channel();
+        let stage = Stage::Copying { outcome: rx, allow_link: None };
+        let identity = Id::new("same-synthetic-clip-job-and-geometry");
+        let ctx = egui::Context::default();
+        let mut checks = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let p = ui.painter();
+            let (progress, phase) = copy_status(&stage, false, 10, 100);
+            let (next, next_phase) = copy_status(&stage, false, 20, 100);
+            let (checking, check_phase) = copy_status(&stage, false, 100, 100);
+            let (verifying, verify_phase) = copy_status(&stage, true, 100, 100);
+            let old_key = status_scroll_key(identity, phase);
+            let h = p.layout(progress.clone(), egui::FontId::proportional(26.0),
+                egui::Color32::WHITE, 58.0).size().y;
+            let (offset, _) = status_offset(16.0, h, 0.0, 10000.0);
+            let old = Some((old_key, offset));
+            let next_key = status_scroll_key(identity,next_phase);
+            let check_key = status_scroll_key(identity,check_phase);
+            let verify_key = status_scroll_key(identity,verify_phase);
+            checks.push((progress != next, checking != verifying, offset,
+                previous_status_scroll(old,next_key), previous_status_scroll(old,check_key),
+                previous_status_scroll(old,verify_key),
+                next_key == old_key, check_key != old_key, verify_key != check_key));
+            // Render the actual new locale/phase text from the measured start;
+            // old percentage drag/scroll must not move this different message.
+            let g = p.layout(checking, egui::FontId::proportional(26.0),
+                egui::Color32::WHITE, 58.0);
+            p.galley(pos2(0.0,-previous_status_scroll(old,check_key)),g,egui::Color32::WHITE);
+        });
+        crate::test_textures::finish_frame(&ctx,&mut output);
+        let (changed, distinct, offset, next, checking, verifying, same_phase, other_phase, other_verify) = checks[0];
+        assert!(changed && distinct && offset > 0.0 && same_phase);
+        assert_eq!(next, offset, "only percentage movement preserves the current scroll");
+        assert!(other_phase && other_verify);
+        assert_eq!((checking,verifying),(0.0,0.0), "verification text starts at its own beginning");
     }
 
     #[test]

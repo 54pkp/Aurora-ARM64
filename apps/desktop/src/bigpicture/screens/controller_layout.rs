@@ -5064,6 +5064,44 @@ impl CatalogPreviewOrigin {
     }
 }
 
+// A failed write leaves a passive locator only. This contains neither
+// a reviewed document nor the worker's verification/confirmation receipt.
+struct LayoutRetryAnchor {
+    visit: Visit,
+    login: (u64, u64),
+    saved: BindingChoice,
+    item: Item,
+}
+
+impl LayoutRetryAnchor {
+    fn capture(origin: CatalogPreviewOrigin, selection: &Selection) -> Option<Self> {
+        let saved = selection.recovery_saved(origin.visit, &origin.item)?;
+        Some(Self { visit: origin.visit, login: origin.login, saved, item: origin.item })
+    }
+
+    fn current(&self, visit: Visit, login: (u64, u64), saved: &BindingChoice) -> bool {
+        self.visit == visit && self.login == login && &self.saved == saved
+            && login.0 != 0 && login.1 != 0
+    }
+
+    fn reselect(&self, selection: &mut Selection, visit: Visit,
+        login: (u64, u64), saved: &BindingChoice) -> bool {
+        self.current(visit, login, saved) && selection.select_recovery(visit, saved, &self.item)
+    }
+}
+
+enum LayoutRetry {
+    Failed(LayoutRetryAnchor),
+    Reading(LayoutRetryAnchor),
+    Ready(LayoutRetryAnchor),
+}
+
+impl LayoutRetry {
+    fn anchor(&self) -> &LayoutRetryAnchor {
+        match self { Self::Failed(a) | Self::Reading(a) | Self::Ready(a) => a }
+    }
+}
+
 fn catalog_login(f: &Frame) -> (u64, u64) {
     (f.app.state.launch_epoch, f.app.qam_identity_epochs().0)
 }
@@ -5135,6 +5173,7 @@ pub(in crate::bigpicture) struct Picker {
     template_opener: Option<TemplateOpener>,
     return_template_opener: Option<TemplateOpener>,
     preview_origin: Option<CatalogPreviewOrigin>,
+    layout_retry: Option<LayoutRetry>,
     verified_preview_document: Option<LayoutDocument>,
     cached_source_checked: Option<std::time::Instant>,
     return_from_undo: bool,
@@ -5869,9 +5908,11 @@ impl Picker {
     }
 
     fn finish_layout_commit(&mut self, accepted: Option<BindingChoice>) {
+        let anchor = self.preview_origin.take().and_then(|origin| {
+            accepted.is_none().then(|| LayoutRetryAnchor::capture(origin, &self.selection)).flatten()
+        });
         self.document = None;
         self.selection.preview = None;
-        self.preview_origin = None;
         if let Some(saved) = accepted {
             self.notice = Some(Notice::SelectionPendingPersistence);
             self.catalog_opener = None;
@@ -5879,10 +5920,49 @@ impl Picker {
             self.return_choice = Some(saved);
             self.switch(View::Browse);
         } else {
-            // No automatic retry or stale confirm: only the navigation origin survives.
+            // Only the display locator survives. switch retires the worker
+            // receiver, verifier, epoch and reviewed document.
             self.notice = Some(Notice::ControllerSaveFailed);
             self.switch(View::Failed);
+            self.layout_retry = anchor.map(LayoutRetry::Failed);
         }
+    }
+
+    fn failed_layout_retry(&self, visit: Visit, login: (u64, u64), saved: &BindingChoice) -> Option<&LayoutRetryAnchor> {
+        let Some(LayoutRetry::Failed(anchor)) = &self.layout_retry else { return None; };
+        (self.view == View::Failed && matches!(self.notice, Some(Notice::ControllerSaveFailed))
+            && self.selection.preview.is_none() && self.document.is_none()
+            && self.verified_preview_document.is_none() && !self.verifying
+            && anchor.current(visit, login, saved)).then_some(anchor)
+    }
+
+    fn begin_layout_retry(&mut self, ctx: &egui::Context, root: &Path, visit: Visit,
+        login: (u64, u64), saved: &BindingChoice) {
+        let root = root.to_path_buf();
+        self.begin_layout_retry_with(visit, login, saved,
+            |picker| picker.load(ctx, move || scoped_items(&root, visit)));
+    }
+
+    fn begin_layout_retry_with(&mut self, visit: Visit, login: (u64, u64), saved: &BindingChoice,
+        load: impl FnOnce(&mut Self)) -> bool {
+        if self.failed_layout_retry(visit, login, saved).is_none() { return false; }
+        let Some(LayoutRetry::Failed(anchor)) = self.layout_retry.take() else { return false; };
+        self.after_catalog_tab = None;
+        self.return_from_undo = false;
+        // Explicit Retry only starts a read. Old catalog rows cannot be used
+        // even if their title or choice ID still happens to match.
+        load(self);
+        self.layout_retry = Some(if self.view == View::Loading {
+            LayoutRetry::Reading(anchor)
+        } else { LayoutRetry::Failed(anchor) });
+        true
+    }
+
+    fn accept_layout_retry_catalog(&mut self, visit: Visit, login: (u64, u64), saved: &BindingChoice) -> bool {
+        if !matches!(self.layout_retry, Some(LayoutRetry::Ready(_))) { return false; }
+        let Some(LayoutRetry::Ready(anchor)) = self.layout_retry.take() else { return false; };
+        self.notice = None;
+        self.view == View::Failed && anchor.reselect(&mut self.selection, visit, login, saved)
     }
 
     fn record_controller_save(&mut self, saved: bool) {
@@ -6104,6 +6184,8 @@ impl Picker {
     }
 
     fn switch(&mut self, view: View) {
+        // Any other navigation/epoch invalidates a retry locator or pending read.
+        self.layout_retry = None;
         if !matches!(view, View::Templates | View::CachedCommunity) { self.live_community = None; }
         if !matches!(view,View::Templates | View::CachedCommunity) { self.official_browse = None; }
         if view != View::Templates { self.return_remote = None; self.return_official = None; }
@@ -6250,6 +6332,10 @@ impl Picker {
     }
 
     fn retire_device_inputs(&mut self) {
+        if self.layout_retry.take().is_some() && self.view == View::Loading {
+            self.switch(View::Failed);
+            self.notice = None;
+        }
         self.retire_catalog_device_preview();
         self.displayed = None;
         self.displayed_request = None;
@@ -6604,7 +6690,10 @@ impl Picker {
             Ok(Reply::Items(items, cache_state)) if !self.verifying => {
                 self.selection.items = items;
                 self.community_state = cache_state;
-                if let Some(tab) = self.after_catalog_tab.take() {
+                if let Some(LayoutRetry::Reading(anchor)) = self.layout_retry.take() {
+                    self.switch(View::Failed);
+                    self.layout_retry = Some(LayoutRetry::Ready(anchor));
+                } else if let Some(tab) = self.after_catalog_tab.take() {
                     self.choose_tab = tab;
                     self.switch(View::Templates);
                 } else {
@@ -13146,6 +13235,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         || picker.template_opener.as_ref().is_some_and(|opener| !opener.current(scope, login))
         || picker.return_template_opener.as_ref().is_some_and(|opener| !opener.current(scope, login))
         || picker.preview_origin.as_ref().is_some_and(|origin| !origin.current(scope, login, picker.selection.preview.as_ref()))
+        || picker.layout_retry.as_ref().is_some_and(|retry| !retry.anchor().current(scope, login, &saved))
         || !picker.continuous(&f.app.local.steam_root, ui.ctx().cumulative_frame_nr(), wake)
         || input.as_ref().zip(wake).is_some_and(|(source, stamp)| !source.accepts(stamp))
     {
@@ -14991,9 +15081,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 } else {
                     t!("Layout unavailable. Reopen the list to refresh.")
                 });
-                // A post-Verify refusal offers only Back. A fresh activation
-                // from the returned card must load and verify again.
-                if !rejected || picker.catalog_opener.is_none() {
+                // Retry is a new read, then the normal Preview -> Apply ->
+                // Confirm sequence. It never resumes a retired verification.
+                let mut retry_started = false;
+                if let Some(anchor) = picker.failed_layout_retry(scope, login, &saved) {
+                    let retry = layout_action_row(bp, ui, f, key(3), rect(y), icons::REFRESH,
+                        t!("Retry"), &anchor.item.label());
+                    y += step;
+                    if ready && retry.activated {
+                        picker.begin_layout_retry(ui.ctx(), &f.app.local.steam_root, scope, login, &saved);
+                        retry_started = true;
+                    }
+                }
+                if !retry_started && (!rejected || picker.catalog_opener.is_none()) {
                     let refresh = layout_action_row(bp, ui, f, key(1), rect(y), icons::REFRESH, t!("Refresh"), "");
                     y += step;
                     let can_reset = picker.catalog_opener.is_none() && saved != BindingChoice::Auto
@@ -16601,6 +16701,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     // The visible Back row, like B, must retire a queued verification before
     // polling it. Only the explicit second action can arm View::Verified.
     picker.poll();
+    if picker.accept_layout_retry_catalog(scope, login, &saved) {
+        // The fresh catalog selected the exact item. This always enters new
+        // non-verifying preview (loading a new document), never Confirm.
+        picker.preview(ui, f, scope);
+    }
     if picker.view == View::Preview && is_file_layout(&saved)
         && picker.selection.preview.as_ref().is_some_and(|entry| entry.choice == saved)
         && let (Some(origin), Some(doc)) = (read_only_scope.as_ref(), picker.document.as_ref())
@@ -21584,6 +21689,103 @@ mod tests {
         assert!(!opener.current(Visit { opened: 4, ..visit }, (8, 9)));
         assert!(!opener.current(visit, (8, 10)));
         assert!(!p.selection.commit(visit, &saved, |_| panic!("retired confirm must not reissue")));
+    }
+
+    #[test]
+    fn m57d_failed_commit_retry_checks_fresh_catalog_without_replaying_authority() {
+        let visit = Visit { owner: 7, game: 42, opened: 3 };
+        let login = (8, 9);
+        let saved = BindingChoice::Auto;
+        let first = Item { choice: BindingChoice::Community(17), title: "Same".into(), kind: "fixture".into() };
+        let other = Item { choice: BindingChoice::Community(18), ..first.clone() };
+        let writes = std::cell::Cell::new(0);
+        let fail = |item: &Item| {
+            let mut p = Picker { view: View::Verified, ..Default::default() };
+            p.selection.bind(visit, &saved);
+            p.selection.items = vec![first.clone(), other.clone()];
+            assert!(p.selection.select(if item == &first {0} else {1}));
+            p.preview_origin = Some(CatalogPreviewOrigin { visit, login, item: item.clone() });
+            // An old verifier may already be publishing its completion.
+            let (old, rx) = mpsc::channel();
+            p.pending = Some(rx);
+            p.verifying = true;
+            assert!(!p.selection.commit(visit, &saved, |choice| {
+                assert_eq!(choice, &item.choice); writes.set(writes.get()+1); false
+            }));
+            p.finish_layout_commit(None);
+            assert!(old.send(Reply::Checked(true)).is_err());
+            assert!(p.view == View::Failed && p.selection.preview.is_none()
+                && p.document.is_none() && p.verified_preview_document.is_none() && !p.verifying
+                && p.preview_origin.is_none());
+            assert!(p.failed_layout_retry(visit, login, &saved).is_some_and(|a| &a.item == item));
+            assert!(!p.selection.commit(visit, &saved, |_| panic!("old permission wrote")));
+            p
+        };
+        let start = |p: &mut Picker| {
+            let (tx, rx) = mpsc::channel();
+            assert!(p.begin_layout_retry_with(visit, login, &saved, |p| {
+                p.switch(View::Loading); p.pending = Some(rx);
+            }));
+            assert!(p.view == View::Loading && p.selection.preview.is_none() && !p.verifying);
+            assert!(!p.begin_layout_retry_with(visit, login, &saved, |_| panic!("duplicate Retry")));
+            assert!(!p.accept_layout_retry_catalog(visit, login, &saved));
+            tx
+        };
+        let mut p = fail(&first);
+        // Same names but reordered IDs: only the exact ID from the newly
+        // received catalog can become a new preview, never a verified write.
+        let tx = start(&mut p);
+        assert!(tx.send(Reply::Items(vec![other.clone(), first.clone()], game_input::CommunityCache::NotLoaded)).is_ok());
+        p.poll();
+        assert!(p.view == View::Failed && p.selection.preview.is_none() && !p.verifying);
+        assert!(p.accept_layout_retry_catalog(visit, login, &saved));
+        assert!(p.selection.preview.as_ref() == Some(&first));
+        assert!(p.view == View::Failed && p.preview_origin.is_none() && p.document.is_none()
+            && p.verified_preview_document.is_none() && !p.verifying);
+        assert!(!p.verified_target_matches(None));
+        assert!(!p.accept_layout_retry_catalog(visit, login, &saved));
+        assert_eq!(writes.get(), 1);
+
+        for rows in [vec![other.clone()], vec![first.clone(), first.clone()],
+            vec![Item { title: "changed header".into(), ..first.clone() }]] {
+            let mut missing = fail(&first);
+            let tx = start(&mut missing);
+            assert!(tx.send(Reply::Items(rows, game_input::CommunityCache::NotLoaded)).is_ok());
+            missing.poll();
+            assert!(!missing.accept_layout_retry_catalog(visit, login, &saved));
+            assert!(missing.selection.preview.is_none() && missing.layout_retry.is_none());
+            assert!(!missing.selection.commit(visit, &saved, |_| panic!("missing old item wrote")));
+        }
+
+        // A failure from the other identically named row replaces the locator;
+        // the old completion is already disconnected. New error remains exact.
+        let mut next = fail(&other);
+        assert!(next.failed_layout_retry(visit, login, &saved).is_some_and(|a| a.item == other));
+        for stale in [Visit { game: 43, ..visit }, Visit { opened: 4, ..visit }, Visit { owner: 8, ..visit }] {
+            assert!(!next.begin_layout_retry_with(stale, login, &saved, |_| panic!("stale visit read")));
+        }
+        assert!(!next.begin_layout_retry_with(visit, (8,10), &saved, |_| panic!("stale login read")));
+        assert!(!next.begin_layout_retry_with(visit, login, &BindingChoice::Community(99), |_| panic!("changed saved binding read")));
+        let tx = start(&mut next);
+        assert!(next.back() && next.view == View::Browse);
+        assert!(tx.send(Reply::Items(vec![first.clone()], game_input::CommunityCache::NotLoaded)).is_err());
+        assert!(next.layout_retry.is_none() && !next.accept_layout_retry_catalog(visit, login, &saved));
+
+        let mut replaced = fail(&first);
+        let tx = start(&mut replaced);
+        assert!(tx.send(Reply::Items(vec![first.clone()], game_input::CommunityCache::NotLoaded)).is_ok());
+        replaced.poll();
+        assert!(!replaced.accept_layout_retry_catalog(Visit { game: 43, ..visit }, login, &saved));
+        assert!(replaced.selection.preview.is_none());
+
+        let mut wrong = fail(&first);
+        let tx = start(&mut wrong);
+        assert!(tx.send(Reply::Checked(true)).is_ok());
+        wrong.poll();
+        assert!(wrong.view == View::Failed && wrong.layout_retry.is_none());
+        assert!(!wrong.accept_layout_retry_catalog(visit, login, &saved));
+        assert!(wrong.selection.preview.is_none() && !wrong.verifying);
+        assert_eq!(writes.get(), 7); // Only explicitly scripted failed writes.
     }
 
     #[test]

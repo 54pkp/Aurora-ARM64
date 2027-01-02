@@ -4716,4 +4716,121 @@ mod tests {
             });
         }
     }
+    #[test]
+    fn m56t_same_name_withdrawal_retires_long_ssid_page_before_new_visit() {
+        // One long synthetic broadcast name, two independently witnessed
+        // associations. Scan/card identity belongs to the Settings host;
+        // a stale same-name cache must never acquire authority here.
+        let ssid = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW";
+        let old_label = format!("{} \u{b7} {ssid} (91%)", t!("Connected"));
+        let fresh_label = format!("{} \u{b7} {ssid} (13%)", t!("Connected"));
+        let old_dns = vec!["192.0.2.53".to_owned()];
+        let fresh_dns = vec!["198.51.100.53".to_owned()];
+        let snapshot = |receipt, observed, label, fresh| CachedNetwork {
+            link: Link::Connected,
+            status_label: Some(label),
+            observed_ssid: observed,
+            cache_active_ssid: Some(ssid),
+            cache_unsettled: false,
+            address_receipt_current: receipt,
+            addresses: Some(CachedAddresses {
+                ipv4: if fresh { "198.51.100.27/24" } else { "192.0.2.27/24" },
+                gateway: if fresh { "198.51.100.1" } else { "192.0.2.1" },
+                dns: if fresh { &fresh_dns } else { &old_dns },
+            }),
+            clock_status: None,
+        };
+        let old = snapshot(true, Some(ssid), old_label.as_str(), false);
+        let same_name_without_receipt = snapshot(false, Some(ssid), old_label.as_str(), false);
+        let gone = snapshot(false, None, old_label.as_str(), false);
+        let fresh = snapshot(true, Some(ssid), fresh_label.as_str(), true);
+        for scale in [1.42_f32, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            settings_paint::publish_native_text_scale(&ctx, 150);
+            let pane = Rect::from_min_size(pos2(90.0, 30.0), egui::vec2(110.0, 98.0));
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 400.0));
+            let mut nav = Navigation::default();
+            assert!(nav.enter(true, Some(3), 31.0, 48.0));
+            nav.bind_visit((12, 19));
+
+            let paint_page = |cached: &CachedNetwork<'_>, offset: f32| {
+                let fields = project(cached);
+                let mut next = None;
+                let mut row = Rect::NOTHING;
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), ..Default::default()
+                }, |ui| {
+                    let painter = ui.painter().with_clip_rect(pane);
+                    let layout = ReadoutLayout::new(&painter, pane.x_range(), scale,
+                        fields[1].label.as_ref(), &fields[1].value);
+                    // The actual production row is scaled after measurement.
+                    let origin = pane.top() - offset;
+                    row = super::super::settings_detail_row(pane.x_range(), origin,
+                        layout.row_height(60.0, scale), scale);
+                    next = readout_page_scroll(row, pane, origin, layout.page_overlap());
+                    assert!(!layout.value.elided);
+                    assert!(layout.value.size().x <= pane.width() - 2.0 * layout.inset + 0.5);
+                    assert!(layout.value_top + layout.value.size().y <= row.height() + 0.5);
+                    if row.intersect(pane).is_positive() {
+                        layout.paint(&painter.with_clip_rect(row.intersect(pane)), row);
+                    }
+                });
+                crate::test_textures::finish_frame(&ctx, &mut output);
+                (row, next, output.shapes)
+            };
+
+            let mut offset = 0.0;
+            for page in 0..64 {
+                let (row, next, shapes) = paint_page(&old, offset);
+                let long = shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == ssid => Some((text, shape.clip_rect)),
+                    _ => None,
+                }).expect("current SSID is painted in its own clipped row");
+                assert!(!long.0.galley.elided && long.0.galley.rows.len() > 1);
+                if let Some(next) = next {
+                    assert!(next > offset && next - offset < pane.height(),
+                        "confirm paging must advance with overlap");
+                    offset = next;
+                } else {
+                    assert!(page > 0 && row.bottom() <= pane.bottom() + 0.5);
+                    let tail = long.0.pos.y + long.0.galley.rect.bottom();
+                    assert!(tail > long.1.top() && tail <= long.1.bottom() + 0.5,
+                        "the final SSID line is visible before the receipt is withdrawn");
+                    break;
+                }
+                assert!(page < 63, "SSID paging must settle at the tail");
+            }
+
+            // The producer can revoke identity while still showing an
+            // identically named AP in the list, or after that AP disappears.
+            // Neither transition may paint old bytes or retain a paging target.
+            for withdrawn in [&same_name_without_receipt, &gone] {
+                let fields = project(withdrawn);
+                assert_eq!(fields[0].value, t!("Connected"));
+                assert!(fields[1..5].iter().all(|field| field.value == t!("Unknown")));
+                let (_, stale_next, stale_shapes) = paint_page(withdrawn, offset);
+                assert_eq!(stale_next, None, "the old long-row tail is no longer pageable");
+                assert!(!stale_shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(text) if text.galley.job.text == ssid)));
+                let (_, _, rebased) = paint_page(withdrawn, 0.0);
+                assert!(rebased.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(text) if text.galley.job.text == t!("Unknown"))));
+                assert!(nav.current_visit((12, 19)));
+            }
+
+            // Only a fresh independent proof authorizes the same-name display.
+            let fields = project(&fresh);
+            assert_eq!(fields[0].value, fresh_label);
+            assert_eq!(fields[1].value, ssid);
+            assert_eq!(fields[2].value, "198.51.100.27/24");
+            assert_eq!(fields[4].value, "198.51.100.53");
+            assert!(paint_page(&fresh, 0.0).1.is_some());
+            assert_eq!(nav.back(), Some(ReturnFocus {
+                row: entry_id(), row_index: Some(3), scroll: 31.0, scroll_target: 48.0,
+            }));
+            assert!(!nav.is_open());
+            assert!(nav.back().is_none());
+        }
+    }
 }

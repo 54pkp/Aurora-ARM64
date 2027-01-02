@@ -763,6 +763,100 @@ mod tests {
     }
 
     #[test]
+    fn m56w_unknown_channel_recheck_and_reentry_preserve_other_lane_and_ignore_retired_denials() {
+        use super::super::{managed_update_readout, Operation, UpdateReadout};
+
+        // Exercise both roles. Unknown is a verified observation of no recognized
+        // channel, not a successful "no updates" or permission to select a track.
+        for target in [Target::Os, Target::Client] {
+            let other = if target == Target::Os { Target::Client } else { Target::Os };
+            let mut reads = Readbacks::default();
+            let mut port = FakePort::default();
+            let start = Instant::now();
+            reads.drive(&mut port, start);
+            let old = port.reads[target.index()].clone();
+            let independent = port.reads[other.index()].clone();
+            reply(&mut port, &old, status(&old, 7, start));
+            let mut other_status = status(&independent, 99, start);
+            other_status.current.value = Some(Channel::Preview);
+            reply(&mut port, &independent, other_status);
+            reads.drive(&mut port, start);
+
+            // Exact per-lane retirement used by explicit recheck. It may not
+            // retire the independent confirmed selection or its watermark.
+            let refresh = start + Duration::from_millis(1);
+            assert!(reads.lanes[target.index()].can_recheck(false));
+            reads.lanes[target.index()].clear_visit();
+            reads.drive(&mut port, refresh);
+            let unknown = port.reads.last().unwrap().clone();
+            assert_eq!(unknown.target, target);
+            assert_ne!(unknown.id, old.id);
+            assert_eq!(reads.status(other).unwrap().current(refresh), Some(Channel::Preview));
+            let mut answer = status(&unknown, 8, refresh);
+            answer.current.value = Some(Channel::Unknown);
+            answer.allowed.value = vec![Channel::Beta, Channel::Preview];
+            answer.candidate.value = None;
+            reply(&mut port, &unknown, answer);
+            reads.drive(&mut port, refresh);
+            let observed = reads.status(target).unwrap();
+            assert_eq!(observed.current(refresh), None);
+            assert!(!observed.permits(&Operation::Switch(Channel::Preview), refresh));
+            assert_eq!(observed.badge_deadline(target, refresh, None), None);
+            assert!(matches!(managed_update_readout(target, Some(observed), reads.lookup(target), refresh),
+                UpdateReadout::Unavailable(Lookup::Invalid)));
+            assert!(reads.lanes[target.index()].can_recheck(false));
+
+            // Service disappears during the same visit. A queued old failure
+            // is not the current contact's verdict, even after reconnect.
+            let offline = refresh + Duration::from_millis(1);
+            port.contacts[target.index()] = Contact::Unavailable(Lookup::ProviderGone);
+            port.replies[target.index()].push_back(Readback::Denied { ticket: unknown.clone() });
+            reads.drive(&mut port, offline);
+            assert_eq!(reads.lookup(target), Lookup::ProviderGone);
+            assert!(reads.status(target).is_none());
+            assert!(reads.lanes[target.index()].can_recheck(false));
+            assert_eq!(reads.status(other).unwrap().current(offline), Some(Channel::Preview));
+            assert!(matches!(managed_update_readout(target, reads.status(target), reads.lookup(target), offline),
+                UpdateReadout::Unavailable(Lookup::ProviderGone)));
+
+            // Leaving/re-entering retires both presented receipts. Reconnect
+            // re-observes both; neither lane may inherit the retired ticket.
+            reads.clear_visit();
+            let revisit = offline + Duration::from_millis(1);
+            port.contacts[target.index()] = Contact::Bound(old.peer.clone());
+            reads.drive(&mut port, revisit);
+            let new = port.reads.iter().rev().find(|ticket| ticket.target == target).unwrap().clone();
+            let new_other = port.reads.iter().rev().find(|ticket| ticket.target == other).unwrap().clone();
+            assert_ne!(new.id, unknown.id);
+            assert_ne!(new_other.id, independent.id);
+            assert_eq!(reads.lookup(target), Lookup::Checking);
+            assert!(reads.status(target).is_none());
+            port.replies[target.index()].push_back(Readback::Denied { ticket: unknown.clone() });
+            let mut restored_other = status(&new_other, 99, revisit);
+            restored_other.current.value = Some(Channel::Preview);
+            reply(&mut port, &new_other, restored_other);
+            reads.drive(&mut port, revisit);
+            assert_eq!(reads.lookup(target), Lookup::Checking);
+            assert_eq!(reads.status(other).unwrap().current(revisit), Some(Channel::Preview));
+            let mut restored = status(&new, 9, revisit);
+            restored.candidate.value = None;
+            reply(&mut port, &new, restored);
+            reads.drive(&mut port, revisit);
+            assert_eq!(reads.status(target).unwrap().current(revisit), Some(Channel::Beta));
+            assert!(matches!(managed_update_readout(target, reads.status(target), reads.lookup(target), revisit),
+                UpdateReadout::NoUpdateReported));
+
+            port.replies[target.index()].push_back(Readback::Denied { ticket: old.clone() });
+            reads.drive(&mut port, revisit);
+            assert_eq!(reads.lookup(target), Lookup::Ready);
+            assert_eq!(reads.status(target).unwrap().revision, 9);
+            assert_eq!(reads.status(other).unwrap().revision, 99);
+            assert!(matches!(managed_update_readout(target, reads.status(target), reads.lookup(target), revisit),
+                UpdateReadout::NoUpdateReported));
+        }
+    }
+
+    #[test]
     fn w14_managed_channels_clear_visit_and_source_loss_revoke_the_authorized_state() {
         let mut reads = Readbacks::default();
         let mut port = FakePort::default();

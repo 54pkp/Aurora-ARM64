@@ -1944,18 +1944,22 @@ fn steam_page_footer_prompts(
     {
         let mut hints = vec![(Press::Guide, t!("Menu").into())];
         match home {
-            HomeFooter::Carousel { options } => {
+            HomeFooter::Carousel { options } | HomeFooter::CarouselWithoutSelect { options } => {
                 if options {
                     hints.push((Press::Start, i18n::steam_loc_or("#ActionButtonLabelContextMenu", t!("Options"))));
                 }
-                hints.push((Press::A, t!("Select").into()));
+                if matches!(home, HomeFooter::Carousel { .. }) {
+                    hints.push((Press::A, t!("Select").into()));
+                }
                 hints.push((Press::B, i18n::steam_loc_or("#ActionButtonLabelBack", back_label)));
             }
-            HomeFooter::LowerTabs => {
+            HomeFooter::LowerTabs | HomeFooter::LowerTabsWithoutSelect => {
                 // Separate hit rects for each shoulder, a single label for the pair.
                 hints.push((Press::Lb, String::new()));
                 hints.push((Press::Rb, t!("Switch tabs|home").into()));
-                hints.push((Press::A, t!("Select").into()));
+                if matches!(home, HomeFooter::LowerTabs) {
+                    hints.push((Press::A, t!("Select").into()));
+                }
                 hints.push((Press::B, t!("Back to top").into()));
             }
         }
@@ -4318,9 +4322,13 @@ fn draw_gap6_keyboard_footer(
         Some(footer)
     } else { None };
     let options = if overlay { false } else if home {
-        match bp.steam_home_navigation.footer(&bp.focus) {
+        match bp.steam_home_navigation.footer_with_select(&bp.focus, ui.ctx()) {
             HomeFooter::Carousel { options } => options,
-            HomeFooter::LowerTabs => return false,
+            // The fixed slot layout always allocates Enter. Use the ordinary
+            // contextual footer for a no-Select layout, so neither cap ink nor
+            // a pointer hit survives instead of just hiding the label.
+            HomeFooter::CarouselWithoutSelect { .. }
+            | HomeFooter::LowerTabs | HomeFooter::LowerTabsWithoutSelect => return false,
         }
     } else if library {
         library_footer.and_then(super::library::Gap6LibraryFooter::options).is_some()
@@ -4689,7 +4697,7 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
         bp.shortcut_picker.is_some(),
         (screens::x_hint(bp), screens::y_hint(bp).or_else(|| screens::search_y_hint(bp, ui))),
         back,
-        bp.is_steam_home_page().then(|| bp.steam_home_navigation.footer(&bp.focus)),
+        bp.is_steam_home_page().then(|| bp.steam_home_navigation.footer_with_select(&bp.focus, ui.ctx())),
     );
     #[cfg(target_os = "linux")]
     let hints = if let Page::Media(game) = &page {
@@ -8108,6 +8116,9 @@ mod tests {
             (HomeFooter::Carousel { options: true }, vec![Press::Guide, Press::Start, Press::A, Press::B], Press::Start),
             (HomeFooter::Carousel { options: false }, vec![Press::Guide, Press::A, Press::B], Press::A),
             (HomeFooter::LowerTabs, vec![Press::Guide, Press::Lb, Press::Rb, Press::A, Press::B], Press::B),
+            (HomeFooter::CarouselWithoutSelect { options: true }, vec![Press::Guide, Press::Start, Press::B], Press::Start),
+            (HomeFooter::CarouselWithoutSelect { options: false }, vec![Press::Guide, Press::B], Press::B),
+            (HomeFooter::LowerTabsWithoutSelect, vec![Press::Guide, Press::Lb, Press::Rb, Press::B], Press::B),
         ] {
             let hints = steam_page_footer_prompts(
                 &home, false, false, false, (None, Some(t!("Manage").into())), t!("Back"), Some(region),
@@ -8134,6 +8145,16 @@ mod tests {
                 assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(text)
                     if text.galley.job.text == label
                         && bar.contains(text.visual_bounding_rect().center()))), "{hint}");
+            }
+            if !want_presses.contains(&Press::A) {
+                let label = t!("Select").to_uppercase();
+                assert!(!shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(text)
+                    if text.galley.job.text == label)), "unavailable Select must not paint");
+                for index in 0..=hints.len() {
+                    let id = Id::unique(("bp-steam-footer", &scope, index, t!("Select")));
+                    assert!(ctx.viewport(|v| v.prev_pass.widgets.get(id).is_none()),
+                        "unavailable Select must not register a hit");
+                }
             }
             let (index, (_, label)) = hints.iter().enumerate().find(|(_, (press, _))| *press == click).unwrap();
             let id = Id::unique(("bp-steam-footer", &scope, index, label));

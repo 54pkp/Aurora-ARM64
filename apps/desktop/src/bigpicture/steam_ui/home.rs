@@ -1374,6 +1374,13 @@ impl HomeRailInput {
     fn item(
         self, bp: &mut BigPicture, ui: &Ui, id: Id, rect: Rect, margin: f32,
     ) -> (super::super::focus::Hit, bool) {
+        self.item_with_confirm_gate(bp, ui, id, rect, margin, true)
+    }
+
+    fn item_with_confirm_gate(
+        self, bp: &mut BigPicture, ui: &Ui, id: Id, rect: Rect, margin: f32,
+        route_can_confirm: bool,
+    ) -> (super::super::focus::Hit, bool) {
         let visible = rect.intersect(self.clip);
         let offscreen_x = self.clip.width() > 0.0
             && (rect.right() <= self.clip.left() || rect.left() >= self.clip.right());
@@ -1445,8 +1452,9 @@ impl HomeRailInput {
                 && (self.released_card == Some(id) || self.released && press_inside)
                 && response.interact_pointer_pos().is_some_and(|pos| visible.contains(pos))
         });
-        let open = ui.is_enabled() && ui.is_visible() && !blocked && visible.is_positive()
-            && hit.activated && (controller || pointer);
+        let can_confirm = ui.is_enabled() && ui.is_visible() && !blocked && visible.is_positive();
+        bp.steam_home_navigation.record_confirm(id, rect, can_confirm && route_can_confirm);
+        let open = can_confirm && hit.activated && (controller || pointer);
         (hit, open)
     }
 
@@ -2134,6 +2142,9 @@ fn home_open_item_impl(
         bp.focus.take_press();
     }
     let pad = controller && fresh_confirm && active && !manual && !direction && !contact_in_progress && !pointer_busy;
+    bp.steam_home_navigation.record_confirm(id, rect,
+        active && ui.is_enabled() && ui.is_visible() && !manual && !direction
+            && !contact_in_progress && full && still && stable);
     let reveal = pad && geometry && !full;
     let reveal_x = reveal && (rect.left() < clip.left() || rect.right() > clip.right());
     if reveal && (rect.top() < clip.top() || rect.bottom() > clip.bottom()) {
@@ -2599,6 +2610,8 @@ impl HomeModel {
 pub(crate) enum HomeFooter {
     Carousel { options: bool },
     LowerTabs,
+    CarouselWithoutSelect { options: bool },
+    LowerTabsWithoutSelect,
 }
 
 /// Per-frame link between the real Home focus items and the single chrome footer.
@@ -2609,9 +2622,64 @@ pub(crate) struct HomeNavigation {
     news_anchor: Option<f32>,
     options: Option<(Id, AppId)>,
     news_options: Option<Id>,
+    // Action witnesses come from the actual registered controls, not from the
+    // number of feed entries or a focus ID left behind by a previous body.
+    confirm_pass: Option<(u64, egui::ViewportId, u64)>,
+    confirm_targets: Vec<(Id, Rect, bool)>,
 }
 
 impl HomeNavigation {
+    fn confirm_stamp(ctx: &egui::Context) -> (u64, egui::ViewportId, u64) {
+        (super::super::focus::input_context_id(ctx), ctx.viewport_id(), ctx.cumulative_pass_nr())
+    }
+
+    fn record_confirm(&mut self, id: Id, rect: Rect, selectable: bool) {
+        self.confirm_targets.push((id, rect, selectable));
+    }
+
+    // These shared painters own their actual action registration outside Home.
+    // Require the exact supported action ID and a complete enabled current
+    // focus registration; passive draft-reading stops never have that proof.
+    fn record_shared_control(&mut self, focus: &Focus, ctx: &egui::Context, expected: impl FnOnce(Id) -> bool) {
+        if let Some(id) = focus.reader_visible_focus(ctx)
+            && expected(id)
+            && let Some((rect, Place::Page)) = focus.focused()
+        {
+            self.record_confirm(id, rect, true);
+        }
+    }
+
+    fn confirmed_body_target(&self, id: Id, rect: Rect) -> bool {
+        let mut matches = self.confirm_targets.iter().filter(|(target, _, _)| *target == id);
+        matches.next().is_some_and(|(_, registered, selectable)| *selectable && *registered == rect)
+            && matches.next().is_none()
+    }
+
+    pub(crate) fn confirm_target(&self, focus: &Focus, ctx: &egui::Context) -> Option<Id> {
+        if self.confirm_pass != Some(Self::confirm_stamp(ctx))
+            || ctx.will_discard() {
+            return None;
+        }
+        let id = focus.current?;
+        let (rect, place) = focus.focused()?;
+        if !rect.is_finite() || !rect.is_positive() { return None; }
+        // The top-bar and the tab renderer own these ordinary registered
+        // controls. Other Home body rows must have a route-specific witness.
+        let ordinary = place == Place::Bar || HomeTab::ALL.iter().any(|tab| tab.id() == id);
+        (if ordinary { focus.reader_visible_focus(ctx) == Some(id) }
+            else { self.confirmed_body_target(id, rect) }).then_some(id)
+    }
+
+    pub(crate) fn footer_with_select(&self, focus: &Focus, ctx: &egui::Context) -> HomeFooter {
+        let layout = self.footer(focus);
+        if self.confirm_target(focus, ctx).is_some() { return layout; }
+        match layout {
+            HomeFooter::Carousel { options } => HomeFooter::CarouselWithoutSelect { options },
+            HomeFooter::LowerTabs => HomeFooter::LowerTabsWithoutSelect,
+            layout => layout,
+        }
+    }
+
     /// Keep the tab and the real store entry together during keyboard/pad navigation.
     /// Pointer or wheel navigation still uses the ordinary page scroller.
     pub(crate) fn news_reveal(&self, focus: &Focus) -> Option<f32> {
@@ -2633,6 +2701,73 @@ impl HomeNavigation {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn m56u_home_footer_admits_only_current_registered_action() {
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let view = Rect::from_min_size(Pos2::ZERO, vec2(480.0, 300.0));
+    let body = Rect::from_min_max(pos2(0.0, 45.0), pos2(480.0, 280.0));
+    let item = Rect::from_min_size(pos2(30.0, 80.0), vec2(200.0, 55.0));
+    let old = Id::unique("synthetic-old-home-action");
+    let replacement = Id::unique("synthetic-new-home-action");
+    let tab = HomeTab::Friends.id();
+    let header = Id::unique("synthetic-header-action");
+    let mut focus = Focus::default();
+    let mut nav = HomeNavigation::default();
+    // The same long activity card paint registers only its real author band.
+    let tall = Rect::from_min_size(item.min, vec2(item.width(), 600.0));
+    let author = friend_activity_action_rect(tall, body, 42.0, 1.0);
+    assert!(body.contains_rect(author) && author.height() < tall.height());
+    for (id, registered, place, selectable, duplicate, active, expected) in [
+        (None, None, Place::Page, false, false, true, None),
+        (Some(old), Some(item), Place::Page, false, false, true, None),
+        (Some(old), Some(item), Place::Page, true, false, true, Some(old)),
+        (Some(old), Some(item), Place::Page, true, true, true, None),
+        (Some(replacement), Some(item), Place::Page, false, false, true, None),
+        (Some(replacement), Some(author), Place::Page, true, false, true, Some(replacement)),
+        (Some(replacement), Some(author), Place::Page, true, false, false, None),
+        (Some(tab), Some(item), Place::Page, false, false, true, Some(tab)),
+        (Some(header), Some(item), Place::Bar, false, false, true, Some(header)),
+        (Some(replacement), None, Place::Page, true, false, true, None),
+        (Some(replacement), Some(item), Place::Page, true, false, true, Some(replacement)),
+    ] {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true,
+            ..Default::default() }, |ui| {
+            focus.current = id;
+            focus.begin(ui, None, false);
+            nav = HomeNavigation {
+                lower_top: Some(body.top()),
+                confirm_pass: active.then(|| HomeNavigation::confirm_stamp(&ctx)),
+                ..Default::default()
+            };
+            if let (Some(id), Some(rect)) = (id, registered) {
+                let _ = focus.item(ui, id, rect, body, place);
+                nav.record_confirm(id, rect, selectable);
+                if duplicate { nav.record_confirm(id, rect, selectable); }
+            } else if let Some(id) = id {
+                // Witness without a current registered focus is not authority.
+                nav.record_confirm(id, item, selectable);
+            }
+            assert_eq!(nav.confirm_target(&focus, &ctx), expected);
+            // Shared action rows must be fully visible; passive read rows or a
+            // mismatched action ID cannot become a footer target.
+            let mut shared = HomeNavigation {
+                confirm_pass: Some(HomeNavigation::confirm_stamp(&ctx)), ..Default::default()
+            };
+            shared.record_shared_control(&focus, &ctx, |candidate| candidate == replacement);
+            assert_eq!(shared.confirmed_body_target(replacement, registered.unwrap_or(item)),
+                id == Some(replacement) && registered.is_some());
+            let layout = nav.footer_with_select(&focus, &ctx);
+            assert_eq!(matches!(layout, HomeFooter::Carousel {..} | HomeFooter::LowerTabs),
+                expected.is_some());
+        });
+        textures.finish(&mut out);
+        assert!(nav.confirm_target(&focus, &ctx).is_none(), "completed paint expires");
+    }
+}
+
 
 /// Pure user intent returned by [`draw`] and executed by `screens::apply_home_action`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3273,6 +3408,9 @@ fn draw_inner_with_open_scope(
     bp.steam_home_navigation = HomeNavigation {
         first_focus: model.carousel.first().map(|c| c.focus_id)
             .or_else(|| model.installed_ready.then(empty_go_to_library_id)),
+        confirm_pass: (home_art_interaction_allowed(bp, ui) && ui.is_visible()
+            && bp.home_replay.is_none() && !ui.ctx().will_discard())
+            .then(|| HomeNavigation::confirm_stamp(ui.ctx())),
         ..Default::default()
     };
 
@@ -5089,6 +5227,9 @@ fn draw_lower_tabs(
         }
     }
 
+    if news_menu::blocking(ui.ctx()) || !home_art_interaction_allowed(bp, ui) {
+        bp.steam_home_navigation.confirm_pass = None;
+    }
     bp.steam_home_navigation.lower_top = Some(tab_bar_rect.top());
     let options = model.focused_options_target(bp.focus.current).filter(|_| {
         bp.focus.focused().is_some_and(|(rect, _)| rect.intersect(clip).is_positive())
@@ -6031,8 +6172,10 @@ fn paint_news_store_entry(bp: &mut BigPicture, ui: &Ui, rect: Rect, clip: Rect, 
             w::font_semibold(40.0*u), ink, rect.width()-40.0*u);
         if paint_news_entry_border(&p, rect, clip, u, hit.focused) { bp.focus.hide_ring(); }
     }
-    ui.is_enabled() && ui.is_visible() && !dragged && rect.intersect(clip).intersect(ui.clip_rect()).is_positive()
-        && hit.activated
+    let can_confirm = ui.is_enabled() && ui.is_visible() && !dragged
+        && rect.intersect(clip).intersect(ui.clip_rect()).is_positive();
+    bp.steam_home_navigation.record_confirm(id, rect, can_confirm);
+    can_confirm && hit.activated
 }
 
 // One geometry source for painting, hit testing and reveal. A fitted gap16
@@ -6233,7 +6376,12 @@ fn draw_whats_new_panel(
 ) -> (f32, Option<HomeAction>) {
     let (height, action) = draw_whats_new_cards(rail, bp, ui, top, clip, model, reduced_motion, s);
     let restore = if model.show_whats_new {
-        news_menu::restore_row(bp, ui, rail.left, top + height, rail.width, clip, s)
+        let shown = news_menu::restore_row(bp, ui, rail.left, top + height, rail.width, clip, s);
+        if shown > 0.0 {
+            let actual = news_menu::restore_focus(ui.ctx());
+            bp.steam_home_navigation.record_shared_control(&bp.focus, ui.ctx(), |id| Some(id) == actual);
+        }
+        shown
     } else { 0.0 };
     (height + restore, action)
 }
@@ -6301,7 +6449,9 @@ fn draw_whats_new_cards(
         let rect = Rect::from_min_size(pos2(left + local_x - input.scroll, top), vec2(card_w, card_h));
         let id = news_card_id(live.as_ref(), item);
         let witnessed = witnessed_news_story(bp, ui, id, rect, input.clip, !input.manual && !input.moving);
-        let (hit, open) = input.item(bp, ui, id, rect, card_w * 0.35 + gap);
+        let route_can_confirm = witnessed && !returning && !news_menu::blocking(ui.ctx())
+            && live.as_ref().and_then(|observation| verified_news_gid(observation, item)).is_some();
+        let (hit, open) = input.item_with_confirm_gate(bp, ui, id, rect, card_w * 0.35 + gap, route_can_confirm);
         if odin && let Some(r) = &hit.response {
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &item.title));
         }
@@ -6627,7 +6777,8 @@ fn draw_home_friend_favorites(
         let local_x = i as f32 * (card_w + gap);
         let rect = Rect::from_min_size(pos2(left+local_x-input.scroll, y), vec2(card_w, card_h));
         let id = favorite.id();
-        let (hit, open) = input.item(bp, ui, id, rect, gap);
+        let (hit, open) = input.item_with_confirm_gate(bp, ui, id, rect, gap,
+            !transition && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard());
         if open && !transition && ui.ctx().current_pass_index()==0
             && !ui.ctx().will_discard() && action.is_none()
         {
@@ -6879,6 +7030,11 @@ fn draw_home_friend_activity(
             let (height, _) = super::detail::draw_status_composer(bp,ui,
                 Rect::from_min_size(pos2(left,y),vec2(width,1.0)),hit_clip,None,scope,
                 t!("Post a status to friends"),s);
+            bp.steam_home_navigation.record_shared_control(&bp.focus, ui.ctx(), |id| {
+                id == super::detail::status_scope_editor_id(None)
+                    || id == Id::unique(("status-confirm", None::<AppId>))
+                    || id == Id::unique(("status-discard", None::<AppId>))
+            });
             y += height;
         }
     } else if !online || matches!(activity,HomeFriendActivity::Offline) {

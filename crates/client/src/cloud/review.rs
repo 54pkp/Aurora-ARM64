@@ -1666,6 +1666,54 @@ mod cloud_policy {
     }
 
     #[test]
+    fn reopened_same_game_keeps_only_current_comparison_and_retry_choice() {
+        let other_owner = Target { steam_id: target().steam_id + 1, ..target() };
+        let scan = |target: &Target, previous, key: Option<&Arc<()>>, remote_version| {
+            let mut review = Review::new(target, previous, key);
+            let first = add(&mut review, "slot", "save", "a", remote_version, "slot");
+            let other = add(&mut review, "other", "save2", "c", "d", "other");
+            let report = CloudReport { app_id: target.app_id, conflicts: vec![first, other], ..Default::default() };
+            (review, report)
+        };
+        let choice = ConflictChoice::PerFile { keep_local: vec!["other".into()], keep_cloud: vec!["slot".into()] };
+        let apply = ResolutionPlan::Apply { keep_local: vec!["other".into()], keep_cloud: vec!["slot".into()] };
+
+        let (closed, mut report) = scan(&target(), None, None, "b");
+        assert!(closed.publish(&mut report).is_some());
+        let closed_key = report.review.as_ref().unwrap().clone();
+
+        // Same game and identical rows, but a new visit has its own receipt.
+        let (reopened, mut current) = scan(&target(), None, None, "b");
+        let reopened = reopened.publish(&mut current).unwrap();
+        let reopened_key = current.review.as_ref().unwrap().clone();
+        assert!(!Arc::ptr_eq(&closed_key, &reopened_key));
+        let (late_dialog, _) = scan(&target(), Some(reopened), Some(&closed_key), "b");
+        assert_eq!(late_dialog.resolve_choice(Mode::Sync, &choice), ResolutionPlan::Refresh);
+
+        let (latest, mut current) = scan(&target(), None, None, "b");
+        let latest = latest.publish(&mut current).unwrap();
+        let key = current.review.as_ref().unwrap().clone();
+        let (previous_account, _) = scan(&other_owner, Some(latest), Some(&key), "b");
+        assert_eq!(previous_account.resolve_choice(Mode::Sync, &choice), ResolutionPlan::Refresh);
+
+        // A valid new account review is retryable after a further scan. The
+        // exact receipt alone cannot approve changed bytes with equal metadata.
+        let (fresh, mut report) = scan(&other_owner, None, None, "b");
+        let fresh = fresh.publish(&mut report).unwrap();
+        let fresh_key = report.review.as_ref().unwrap().clone();
+        let (changed, mut next) = scan(&other_owner, Some(fresh), Some(&fresh_key), "e");
+        assert_eq!(changed.resolve_choice(Mode::Sync, &choice), ResolutionPlan::Refresh);
+        next.review_changed = true; // The production scan marks a changed answer.
+        let verified = changed.publish(&mut next).unwrap();
+        let next_key = next.review.as_ref().unwrap();
+        assert!(!Arc::ptr_eq(&fresh_key, next_key));
+
+        let (retry, _) = scan(&other_owner, Some(verified), Some(next_key), "e");
+        assert_eq!(retry.resolve_choice(Mode::Sync, &ConflictChoice::default()), ResolutionPlan::Cancelled);
+        assert_eq!(retry.resolve_choice(Mode::Sync, &choice), apply);
+    }
+
+    #[test]
     fn vanished_or_new_conflicts_and_duplicate_names_need_fresh_review() {
         let (old, report) = first();
         let mut now = Review::new(&target(), Some(old), report.review.as_ref());

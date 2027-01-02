@@ -155,6 +155,21 @@ impl ReadReturn {
 }
 
 impl Review {
+    // Back and the explicit Cancel row both dismiss only a local intent.
+    // A confirmed write that is still Saving cannot be "undone" here.
+    // The bool identifies a still-staged draft (its editor is the Back target).
+    fn take_discardable_intent(&mut self) -> Option<(ChatPolicyEdit, bool)> {
+        let result = if let Some(draft) = self.draft.take() {
+            Some((draft.edit, true))
+        } else if self.attempt.is_some_and(|a| a.phase != AttemptPhase::Saving) {
+            self.attempt.take().map(|attempt| (attempt.edit, false))
+        } else {
+            None
+        };
+        if result.is_some() { self.read_return = None; }
+        result
+    }
+
     fn record_queued_read(&mut self, turn: Turn, opened: f64, from_read_row: bool) {
         self.read_return = None;
         let Some(read_generation) = self.read_generation.checked_add(1) else { return; };
@@ -392,10 +407,14 @@ fn open(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context,turn:Turn){
 pub(in crate::bigpicture::settings) fn back(bp:&mut BigPicture)->bool{
     if bp.page()!=Page::Settings||bp.settings.section!=FRIENDS_CHAT
         || !listed_dropdown_root(bp)||settings_dropdown_visible(bp){return false;}
-    if let Some(draft)=bp.settings.chat_filter.current.as_mut().and_then(|r|r.draft.take()){
-        let scroll=bp.scroller("rows");let scroll=(scroll.pos,scroll.target);
-        bp.settings.chat_filter.generation=bp.settings.chat_filter.generation.saturating_add(1);
-        set_body_focus(bp,row_id(edit_key(draft.edit)),scroll);
+    if let Some((edit, staged))=bp.settings.chat_filter.current.as_mut()
+        .and_then(Review::take_discardable_intent)
+    {
+        // An expired draft or unconfirmed/refreshing attempt is still the
+        // inner review. Do not retire the whole visit on the first Back.
+        // Back lacks a live readback argument; BACK is always present even
+        // if the expired report or pending refresh removed the edit/Read row.
+        refocus_body(bp, if staged { edit_key(edit) } else { BACK });
         return true;
     }
     let Some(mut review)=bp.settings.chat_filter.current.take()else{return false;};
@@ -671,13 +690,7 @@ fn confirm(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context,turn:Turn,draft:Dr
 fn discard_intent(bp:&mut BigPicture,f:&Frame,ctx:&egui::Context,turn:Turn){
     if !current_turn(bp,f,ctx,turn)||settings_dropdown_visible(bp)||!consume(ctx,turn){return;}
     let Some(r)=bp.settings.chat_filter.current.as_mut()else{return;};
-    let edit=if let Some(draft)=r.draft.take(){
-        draft.edit
-    }else if r.attempt.is_some_and(|a|a.phase!=AttemptPhase::Saving){
-        r.attempt.take().unwrap().edit
-    }else{
-        return;
-    };
+    let Some((edit, _))=r.take_discardable_intent()else{return;};
     let (observed,readback)=if r.origin.ready(){
         r.visit.status_and_review(&f.app.state)
     }else{
@@ -1144,6 +1157,67 @@ mod tests {
         assert_eq!(bp.focus.current,Some(row_id(MANAGE)));
         let sc=bp.scroller("rows");assert_eq!((sc.pos,sc.target),(23.0,24.0));
         assert!(!back(&mut bp));
+    }
+
+    #[test]
+    fn m56w_back_dismisses_deferred_intent_before_leaving_the_review() {
+        for edit in [ChatPolicyEdit::Mode(ChatFilterSetting::Disabled), ChatPolicyEdit::ExcludeFriends(true)] {
+            for intent in [Attempt::expired_draft(edit), Attempt::confirmed_save(edit,false)] {
+                for phase in [AttemptPhase::RefreshRequired, AttemptPhase::Refreshing] {
+                    with_filter_fixture(BigPicture::default, |bp| {
+                        bp.active=true; bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                        bp.open(Page::Settings,1.0); bp.settings.section=FRIENDS_CHAT;
+                        let mut o=origin(); o.page=bp.page_focus_epoch; o.since=bp.page_since.to_bits();
+                        let ctx=egui::Context::default();
+                        let mut r=review(o,61);
+                        r.attempt=Some(Attempt { phase, ..intent });
+                        let scope=r.visit.scope();
+                        bp.settings.chat_filter.current=Some(r);
+                        ctx.data_mut(|d|d.insert_temp(visit_id(o.viewport),61_u64));
+                        let old=bp.settings.chat_filter.turn(o);
+                        let sc=bp.scroller("rows"); sc.pos=41.0; sc.target=43.0;
+                        // The real physical-B path cancels the local review
+                        // intent, just like its explicit Cancel row. It must
+                        // not accidentally jump all the way to Manage.
+                        assert!(crate::bigpicture::settings::consume_active_settings_back(bp));
+                        let current=bp.settings.chat_filter.current.as_ref().expect("inner Back retains the same policy visit");
+                        assert_eq!(current.visit.scope(),scope);
+                        assert!(current.attempt.is_none() && current.draft.is_none());
+                        assert!(current.read_return.is_none());
+                        assert!(context_matches(&bp.settings.chat_filter,&ctx,Some(o)));
+                        assert_ne!(bp.settings.chat_filter.turn(o),old);
+                        assert_eq!(bp.focus.current,Some(row_id(BACK)));
+                        let sc=bp.scroller("rows"); assert_eq!((sc.pos,sc.target),(41.0,43.0));
+                        // An actual fresh second Back leaves the visit; a new
+                        // one must not inherit the former receipt or intent.
+                        assert!(crate::bigpicture::settings::consume_active_settings_back(bp));
+                        assert!(bp.settings.chat_filter.current.is_none());
+                        assert_eq!(bp.focus.current,Some(row_id(MANAGE)));
+                        let sc=bp.scroller("rows"); assert_eq!((sc.pos,sc.target),(23.0,24.0));
+                        bp.settings.chat_filter.current=Some(review(o,62));
+                        assert!(!context_matches(&bp.settings.chat_filter,&ctx,Some(o)));
+                        assert!(bp.settings.chat_filter.current.as_ref().unwrap().attempt.is_none());
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m56w_deferred_cancel_never_fakes_undo_of_saving_and_does_not_restage() {
+        let o=origin();
+        let edit=ChatPolicyEdit::ExcludeFriends(true);
+        let mut r=review(o,63);
+        r.attempt=Some(Attempt::confirmed_save(edit,true));
+        assert_eq!(r.take_discardable_intent(),None);
+        assert!(r.attempt.is_some_and(|a|a.phase==AttemptPhase::Saving));
+        r.attempt=Some(Attempt { phase:AttemptPhase::Refreshing, ..Attempt::expired_draft(edit) });
+        assert_eq!(r.take_discardable_intent(),Some((edit,false)));
+        assert_eq!(r.take_discardable_intent(),None);
+        assert!(r.attempt.is_none()&&r.draft.is_none());
+        // A later read receipt may update the account read-only observation,
+        // but no intent remains to turn it into an implicit second Confirm.
+        assert!(r.read_return.is_none());
     }
 
     #[test]
