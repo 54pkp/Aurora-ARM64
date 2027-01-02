@@ -28,6 +28,13 @@
             use super::super::system::recording::{RecordingMode, RecordingState};
             use super::super::PropertyRecordingAction;
             use crate::app::client_lifecycle::{RecordingSurface, RecentRecordingState};
+            // The numeric launch epoch may still be unchanged when the
+            // same account receives a new LoggedIn event. The warm-policy
+            // read and Manage navigation already use this independent login
+            // generation. Bind picker, row, and final reread to it too.
+            fn recording_property_session_key(scope: Option<Id>, account_epoch: u64) -> Option<Id> {
+                scope.map(|scope| scope.with(("recording-property-login", account_epoch)))
+            }
             let owner = super::super::signed_recording_owner(f.app);
             let warm_key = |owner, return_visit, depth| RecordingPolicyWarmKey{
                 owner, login:f.app.state.launch_epoch, account_epoch:f.app.qam_identity_epochs().0,
@@ -68,7 +75,7 @@
             let body_layout_key = key.with("complete-parent-layout");
             let picker_parent_key = key.with("open-parent-layout");
             let availability_key = key.with("manager-availability");
-            let availability_scope=Id::new((id,owner,f.app.state.launch_epoch,bp.page_since.to_bits(),
+            let availability_scope=Id::new((id,owner,f.app.state.launch_epoch,f.app.qam_identity_epochs().0,bp.page_since.to_bits(),
                 bp.page_focus_epoch,ui.ctx().viewport_id()));
             let pointer_active=ui.input(|i| i.pointer.primary_down() || i.pointer.primary_pressed()
                 || i.pointer.primary_released() || i.events.iter().any(|e|matches!(e,egui::Event::Touch{..})));
@@ -106,7 +113,8 @@
             let presentation_scope = |scope, locale| {
                 recording_property_presentation_scope(scope, locale, &snap.language)
             };
-            let preference_opener = property_preference_key(bp,ui,id,owner,&f.app.state,has_inline_confirm);
+            let preference_opener = recording_property_session_key(
+                                property_preference_key(bp,ui,id,owner,&f.app.state,has_inline_confirm), f.app.qam_identity_epochs().0);
             let preference_scope = preference_opener.map(|scope| presentation_scope(scope, ui_locale));
             let mode_code = |mode| match mode { RecordingMode::Off => 0u8, RecordingMode::Manual => 1, RecordingMode::Background => 2 };
             let launch = super::super::recording_identity(f.app)
@@ -220,7 +228,8 @@
                             recording_property_policy_hold(id,launch_now.map(|(_,game,_)|game),live));
                         let live_policy=try_recording_property_policy(owner_now,id);
                         let available_now = global_now.is_some() && live_policy.is_some_and(|result| result.is_ok());
-                        let scope_now = property_preference_key(bp,ui,id,owner_now,&f.app.state,has_inline_confirm);
+                        let scope_now = recording_property_session_key(
+                                property_preference_key(bp,ui,id,owner_now,&f.app.state,has_inline_confirm), f.app.qam_identity_epochs().0);
                         let current = (global_now == Some(global_mode) && global_mode != RecordingMode::Off
                             && recording_property_presentation_is_current(preference_scope, scope_now,
                                 i18n::language().code(), &snap.language)
@@ -259,7 +268,8 @@
                     let owner_now=super::super::signed_recording_owner(f.app);
                     let launch_now=super::super::recording_identity(f.app)
                         .filter(|&(who, game, _)| owner_now==Some(who) && game==id);
-                    let scope_now=property_preference_key(bp,ui,id,owner_now,&f.app.state,has_inline_confirm);
+                    let scope_now=recording_property_session_key(
+                                property_preference_key(bp,ui,id,owner_now,&f.app.state,has_inline_confirm), f.app.qam_identity_epochs().0);
                     let ready_now=recording_property_presentation_is_current(preference_scope,scope_now,
                         i18n::language().code(),&snap.language)
                         && fresh.as_ref().is_some_and(|(master,_,live,_)| {
@@ -430,7 +440,8 @@
                         let actual = try_recording_property_snapshot(f.app);
                         let live_owner=super::super::signed_recording_owner(f.app);
                         let live_policy=try_recording_property_policy(live_owner,id);
-                        let live_scope = property_preference_key(bp,ui,id,live_owner,&f.app.state,has_inline_confirm);
+                        let live_scope = recording_property_session_key(
+                                property_preference_key(bp,ui,id,live_owner,&f.app.state,has_inline_confirm), f.app.qam_identity_epochs().0);
                         let same = discard_view && live_owner==owner && live_policy==Some(policy)
                             && recording_property_presentation_is_current(preference_scope, live_scope,
                                 i18n::language().code(), &snap.language)
@@ -1026,7 +1037,8 @@
                         let live_owner=super::super::signed_recording_owner(f.app);
                         let live_policy=try_recording_property_policy(live_owner,id);
                         let global_now=current.as_ref().map(|(master,_,_,_)|*master);
-                        let scope_now = property_preference_key(bp,ui,id,live_owner,&f.app.state,has_inline_confirm);
+                        let scope_now = recording_property_session_key(
+                                property_preference_key(bp,ui,id,live_owner,&f.app.state,has_inline_confirm), f.app.qam_identity_epochs().0);
                         let same_launch=global_now==Some(global_mode) && global_mode!=RecordingMode::Off
                             && launch.is_some() && super::super::recording_identity(f.app)==launch
                             && recording_property_presentation_is_current(preference_scope, scope_now,
@@ -1152,7 +1164,8 @@
                         paint_action(ui,focus,row_id,r,&label,Some(&value),&layout))
                     {
                         let owner_now=super::super::signed_recording_owner(f.app);
-                        let scope_now=property_preference_key(bp,ui,id,owner_now,&f.app.state,has_inline_confirm);
+                        let scope_now=recording_property_session_key(
+                                property_preference_key(bp,ui,id,owner_now,&f.app.state,has_inline_confirm), f.app.qam_identity_epochs().0);
                         let unchanged=owner_now==Some(account)
                             && recording_property_presentation_is_current(preference_scope,scope_now,
                                 i18n::language().code(),&snap.language)

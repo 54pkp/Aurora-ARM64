@@ -1520,6 +1520,82 @@ mod tests {
     }
 
     #[test]
+    fn m56t_delayed_probe_recovery_rearms_only_explicit_fresh_pair_and_manual_wins() {
+        use crate::bigpicture::system::display_ergonomics::BacklightReadback;
+        // Delayed bright receipt arrives at the exact worker budget.
+        // Never publish its 100% advice, even after an old stable dark ticket.
+        for delay in [ambient_light::PROBE_BUDGET, ambient_light::PROBE_BUDGET+Duration::from_millis(1)] {
+            let (shared,t0,panel)=fixture_at(Instant::now()-Duration::from_secs(5));
+            let (old,now)=stable_ticket(&shared,t0,&panel);
+            let mut s=shared.0.lock().unwrap();
+            queue(&mut s,&old,now);
+            assert!(old.still_owned(&s,now));
+            let at=now+Duration::from_secs(2);
+            renew(&mut s,now,at);
+            let id=s.ambient.request(at).unwrap();
+            let received=at+delay;
+            s.publish_ambient(AmbientReceipt{
+                id,at,received,sample:Ok(ambient_light::Sample{source:SOURCE,lux:10_000.0}),
+                panel:Some(panel.clone()),
+            });
+            assert_eq!(s.ambient.view(received),AmbientLightView::Unavailable(AmbientIssue::Stale));
+            assert!(!s.adaptive.has_session()&&s.adaptive.probe.is_none());
+            assert!(s.queued.light.is_none()&&s.queued.adaptive_light.is_none());
+            assert!(!old.still_owned(&s,received));
+            assert_eq!(s.report.light.as_ref().unwrap().raw,50);
+            let retry=received+Duration::from_secs(30);
+            assert!(s.ambient.request(retry-Duration::from_millis(1)).is_none());
+            renew(&mut s,at,retry);
+            let fresh=s.ambient.request(retry).unwrap();
+            s.ambient.complete(id,at,received,Ok(ambient_light::Sample{source:SOURCE,lux:0.0}));
+            assert!(s.ambient.pending_matches(fresh));
+            // A nonnumeric new result cannot revive the previous generation.
+            s.ambient.complete(fresh,retry,retry,Ok(ambient_light::Sample{source:SOURCE,lux:f64::INFINITY}));
+            assert_eq!(s.ambient.view(retry),AmbientLightView::Unavailable(AmbientIssue::ReadFailed));
+            let recovered=retry+Duration::from_secs(30);
+            renew(&mut s,retry,recovered);
+            sample(&mut s,recovered,SOURCE,10_000.0,&panel);
+            let off=s.adaptive.view(&s,OWNER,Some(OUTPUT),recovered);
+            assert!(!off.on&&off.enabled);
+            assert!(ticket(&mut s,&shared,recovered,Some(OUTPUT)).is_none());
+            // A renewed reading is not implicit opt-in. A fresh explicit
+            // consent starts a separate session and burns the old cache.
+            let begin=recovered+Duration::from_millis(2);
+            assert!(admit(&mut s,begin,Some(OUTPUT)));
+            assert_ne!(s.adaptive.mode_token(),off.mode_token);
+            assert!(s.ambient.adaptive_sample(begin).is_none());
+            let first=begin+Duration::from_millis(10);
+            let mut latest=None;
+            let mut last=begin;
+            for (i,lux) in [0.0,10_000.0,0.0,10_000.0,10_000.0].into_iter().enumerate(){
+                let sampled=first+Duration::from_secs(2*i as u64);
+                renew(&mut s,last,sampled);
+                sample(&mut s,sampled,SOURCE,lux,&panel);
+                let tick=ticket(&mut s,&shared,sampled+Duration::from_millis(2),Some(OUTPUT));
+                if i<4 {assert!(tick.is_none(),"alternating dark/bright must not grant a write");}
+                else {latest=tick;}
+                last=sampled;
+            }
+            let new=latest.expect("fresh agreeing bright pair must recover following");
+            assert_eq!((new.panel.raw,new.percent,new.desired),(50,100,100));
+            assert_ne!(new.session,old.session);
+            queue(&mut s,&new,last+Duration::from_millis(2));
+            let seen=BacklightReadback{key:&panel.key,raw:50,percent:50,revision:s.light_observation_revision};
+            assert!(s.admit_manual_light_readback(seen,30));
+            assert!(!s.adaptive.has_session()&&s.queued.adaptive_light.is_none());
+            assert_eq!(s.queued.light,Some((panel.key.clone(),30)));
+            assert_eq!(s.report.light.as_ref().unwrap().raw,50,"pending manual is not a measured write");
+            assert!(!new.still_owned(&s,last+Duration::from_millis(2)));
+            let later=last+Duration::from_secs(2);
+            renew(&mut s,last,later);
+            sample(&mut s,later,SOURCE,10_000.0,&panel);
+            assert!(ticket(&mut s,&shared,later,Some(OUTPUT)).is_none());
+            assert!(!admit(&mut s,later,Some(OUTPUT)),"manual work remains authoritative");
+            assert_eq!(s.queued.light,Some((panel.key.clone(),30)));
+        }
+    }
+
+    #[test]
     fn m30m_lux_held_sample_cannot_renew_expiry_or_survive_off_and_manual() {
         use crate::bigpicture::system::display_ergonomics::BacklightReadback;
         let (shared, t, p, fast, (slow, ag, lg)) = split_jobs();

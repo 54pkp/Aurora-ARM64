@@ -264,18 +264,49 @@ impl PulseStreamReceipt {
     }
 }
 
-/// Optional host/container app claims. They can revoke continuity but never
-/// establish a live process, an account, or permission to write a stream.
+/// Optional host/container app claims, plus a passive channel-map witness.
+/// Neither can establish a live process, account, or permission to write.
+/// The layout is not an app identity or a navigational row key; it belongs
+/// only to the current native mixer observation's route continuity.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub(crate) struct PulseAppIdentity {
     portal: Option<String>,
     application: Option<String>,
+    channel_layout: Option<Vec<String>>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl PartialEq for PulseAppIdentity {
+    fn eq(&self, rhs: &Self) -> bool {
+        self.portal == rhs.portal && self.application == rhs.application
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl Eq for PulseAppIdentity {}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl fmt::Debug for PulseAppIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Keep the existing logical focus ID exactly the same: changing
+        // channel shape is a write cutover, not a different app identity.
+        f.debug_struct("PulseAppIdentity").field("portal", &self.portal)
+            .field("application", &self.application).finish()
+    }
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 impl PulseAppIdentity {
     pub(crate) fn is_empty(&self) -> bool { self.portal.is_none() && self.application.is_none() }
+
+    /// A newly decoded map does not retire an earlier unknown observation.
+    /// Losing/replacing a known ordered map does retire that track, even if
+    /// a profile reconfiguration preserves node serial, gain and mute.
+    pub(super) fn lost_channel_layout(&self, current: &Self) -> bool {
+        self.channel_layout.as_ref().is_some_and(|old|
+            current.channel_layout.as_ref() != Some(old))
+    }
 }
 
 /// Per-application playback stream (`pactl list sink-inputs`).
@@ -940,12 +971,17 @@ fn parse_pulse_streams(raw: &str, require_channels: bool) -> PulseStreamSample {
                 .all(|pct| pct.parse::<u32>().is_ok()))
             .then(|| parse_pactl_volume_pct(&volume_buf))
             .flatten();
+        let mut channel_layout = None;
         if require_channels && observed_volume.is_some() {
             if let Some(channels) = (channel_map_fields <= 1)
                 .then(|| PulseChannelGains::parse(&volume_buf, channel_map))
                 .flatten()
             {
                 observed_volume = Some(channels.mean_percentage());
+                // Retain the actual validated names and order, not a mean
+                // gain or the raw channel-map claim. A new shape on the
+                // same native route still needs a fresh gesture.
+                channel_layout = Some(channels.0.iter().map(|(name, _)| name.clone()).collect());
                 gains.insert(stream_id.to_owned(), channels);
             } else {
                 observed_volume = None;
@@ -970,6 +1006,7 @@ fn parse_pulse_streams(raw: &str, require_channels: bool) -> PulseStreamSample {
             app_identity: PulseAppIdentity {
                 portal: portal.flatten().filter(|v| !v.is_empty()).map(str::to_owned),
                 application: application.flatten().filter(|v| !v.is_empty()).map(str::to_owned),
+                channel_layout,
             },
             app_id,
             secure_pid: trusted_pid,
@@ -1003,6 +1040,7 @@ fn parse_pulse_streams(raw: &str, require_channels: bool) -> PulseStreamSample {
             // Keep display/PID/game hints as competitors, but never publish a
             // native gain vector or readback receipt for an ambiguous target.
             stream.pulse_receipt = None;
+            stream.app_identity.channel_layout = None;
             gains.remove(id);
         }
     }

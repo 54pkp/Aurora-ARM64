@@ -1023,6 +1023,65 @@ mod tests {
     }
 
     #[test]
+    fn m56t_same_name_hotplug_never_borrows_another_composites_target() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        // Both composites report the same display name. Model the external
+        // one first, as it can enumerate first again after being unplugged.
+        const EXTERNAL: &str = "/org/shadowblip/InputPlumber/CompositeDevice1";
+        const BASE: &str = "/org/shadowblip/InputPlumber/devices/target/";
+        let sample = |built_in: Option<(&str, &str)>, external: Option<(&str, &str)>| {
+            let records = [(EXTERNAL, external), (DEFAULT_COMPOSITE_DEVICE_PATH, built_in)];
+            let entry = |object: &str| records.iter().find(|(c, _)| *c == object)?.1;
+            read_target_snapshot(|args| match args {
+                ["call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus", "GetNameOwner", "s", INPUTPLUMBER_BUS] =>
+                    Some("s \":1.11\"".into()),
+                ["get-property", ":1.11", object, COMPOSITE_DEVICE_INTERFACE, "Name"] =>
+                    entry(object).map(|_| "s \"AYN Odin 3\"".into()),
+                ["get-property", ":1.11", object, COMPOSITE_DEVICE_INTERFACE, "TargetDevices"] =>
+                    entry(object).map(|(leaf, _)| format!("ao 1 \"{BASE}{leaf}\"")),
+                ["get-property", ":1.11", path, "org.shadowblip.Input.Target", "DeviceType"] => {
+                    let leaf = path.strip_prefix(BASE)?;
+                    records.iter().filter_map(|(_, pad)| *pad)
+                        .find(|(target, _)| *target == leaf).map(|(_, kind)| format!("s \"{kind}\""))
+                }
+                _ => None,
+            })
+        };
+        let capability = |s: &TargetSnapshot| {
+            assert_eq!(s.types.len(), 1);
+            let target = ArmadaControllerTarget::from_armada_id(&s.types[0]).unwrap();
+            (target.supports_gyro(), target.native_paddle_count())
+        };
+
+        let deck = Some(("gamepad0", "deck-uhid"));
+        let external_xbox = Some(("gamepad1", "xb360"));
+        let both = sample(deck, external_xbox).unwrap();
+        let alone = sample(deck, None).unwrap();
+        let returned = sample(deck, Some(("gamepad1", "ds5"))).unwrap();
+        let generation = AtomicU64::new(0);
+        for current in [&both, &alone, &returned] {
+            assert_eq!(capability(current), (true, 4));
+            assert_eq!(current.endpoints, [format!(":1.11 {BASE}gamepad0 deck-uhid")]);
+            note_target_change(Some(&both.endpoints), Some(&current.endpoints), &generation);
+        }
+        assert_eq!(generation.load(Ordering::Acquire), 0);
+
+        // The external controller now owns the old target path and still
+        // reports the handheld's name. It cannot stand in for a missing Odin.
+        assert!(sample(None, deck).is_none());
+        let rebound = sample(Some(("gamepad2", "ds5")), deck).unwrap();
+        assert_eq!(capability(&rebound), (true, 0));
+        assert_eq!(rebound.endpoints, [format!(":1.11 {BASE}gamepad2 ds5")]);
+        note_target_change(Some(&returned.endpoints), Some(&rebound.endpoints), &generation);
+        assert_eq!(generation.load(Ordering::Acquire), 1);
+        let xbox = sample(Some(("gamepad2", "xbox-series")), deck).unwrap();
+        assert_eq!(capability(&xbox), (false, 0));
+    }
+
+
+    #[test]
     fn m44i_same_path_mode_switch_cannot_publish_old_native_capabilities() {
         let f = |a: &[&str], b: &[&str]| fake_live_targets(a, b, "AYN Odin 3", ":1.4");
         for (a,b) in [("deck-uhid","xb360"), ("ds5","xbox-series"),

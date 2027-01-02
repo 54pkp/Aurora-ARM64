@@ -180,6 +180,16 @@ pub(crate) fn draw_confirm_stop(
     focus: ConfirmStopChoice,
     move_focus: bool,
 ) -> Option<ConfirmStopChoice> {
+    draw_confirm_stop_for_language(ctx, theme, focus, move_focus, i18n::language())
+}
+
+fn draw_confirm_stop_for_language(
+    ctx: &egui::Context,
+    theme: &ui::Theme,
+    focus: ConfirmStopChoice,
+    move_focus: bool,
+    lang: i18n::Lang,
+) -> Option<ConfirmStopChoice> {
     let viewport = ctx.content_rect();
     let outer = (viewport.width() * 0.90).clamp(1.0, 480.0);
     let pad = (outer * 0.055).min(20.0).round() as i8;
@@ -193,23 +203,23 @@ pub(crate) fn draw_confirm_stop(
             .inner_margin(egui::Margin::same(pad)))
         .show(ctx, |ui| {
             ui.set_width(width);
-            ui.add(egui::Label::new(w::text_bold(i18n::t!("Stop this game?"), 21.0, theme.text)).wrap());
+            ui.add(egui::Label::new(w::text_bold(i18n::t!("Stop this game?", @lang lang), 21.0, theme.text)).wrap());
             ui.add_space(6.0);
-            ui.add(egui::Label::new(w::text(i18n::t!("Unsaved game progress may be lost."), 15.0, theme.text_dim)).wrap());
+            ui.add(egui::Label::new(w::text(i18n::t!("Unsaved game progress may be lost.", @lang lang), 15.0, theme.text_dim)).wrap());
             ui.add_space(12.0);
             let gap = width.min(64.0) * 0.125;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 let size = vec2(((width - gap) * 0.5).max(1.0), height);
                 let mut clicked = None;
-                for (choice, label) in [(ConfirmStopChoice::Cancel, i18n::t!("Cancel")),
-                    (ConfirmStopChoice::Stop, i18n::t!("Stop game"))] {
+                for (choice, label) in [(ConfirmStopChoice::Cancel, i18n::t!("Cancel", @lang lang)),
+                    (ConfirmStopChoice::Stop, i18n::t!("Stop game", @lang lang))] {
                     let danger = choice == ConfirmStopChoice::Stop;
                     let ink = if danger { theme.danger } else { theme.text };
                     let outline = if choice == focus { Stroke::new(2.0, theme.accent) }
                         else { Stroke::new(1.0, theme.border) };
                     let response = ui.add_sized(size, egui::Button::new(w::text_semibold(label, 15.0, ink))
-                        .truncate().fill(theme.raised).stroke(outline).corner_radius(theme.corner_small()));
+                        .wrap().fill(theme.raised).stroke(outline).corner_radius(theme.corner_small()));
                     if move_focus && choice == focus { response.request_focus(); }
                     if response.clicked_by(egui::PointerButton::Primary) { clicked = Some(choice); }
                 }
@@ -217,6 +227,115 @@ pub(crate) fn draw_confirm_stop(
             }).inner
         }).inner
 }
+
+#[cfg(test)]
+mod stop_dialog_tests {
+    use super::*;
+
+    fn context() -> egui::Context {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        for (family, data) in [
+            (egui::FontFamily::Proportional, include_bytes!("../../../../crates/ui/assets/fonts/Inter-Regular.ttf").as_slice()),
+            (ui::theme::semibold(), include_bytes!("../../../../crates/ui/assets/fonts/Inter-SemiBold.ttf").as_slice()),
+            (ui::theme::bold(), include_bytes!("../../../../crates/ui/assets/fonts/Inter-Bold.ttf").as_slice()),
+        ] {
+            let name = format!("stop-dialog-{family:?}");
+            fonts.font_data.insert(name.clone(), egui::FontData::from_static(data).into());
+            fonts.families.entry(family).or_default().insert(0, name);
+        }
+        ctx.set_fonts(fonts);
+        ctx.set_zoom_factor(1.5);
+        ctx
+    }
+
+    fn frame(
+        ctx: &egui::Context,
+        viewport: Rect,
+        focus: ConfirmStopChoice,
+        move_focus: bool,
+        events: Vec<egui::Event>,
+    ) -> (Option<ConfirmStopChoice>, Vec<egui::epaint::ClippedShape>) {
+        let mut raw = egui::RawInput { screen_rect: Some(viewport), events, ..Default::default() };
+        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.42);
+        let mut choice = None;
+        let mut out = ctx.run_ui(raw, |ui| {
+            choice = draw_confirm_stop_for_language(
+                ui.ctx(), &ui::Theme::aurora(), focus, move_focus, i18n::Lang::Russian,
+            );
+        });
+        crate::test_textures::finish_frame(ctx, &mut out);
+        (choice, out.shapes)
+    }
+
+    fn text_bounds(shapes: &[egui::epaint::ClippedShape], key: &'static str, viewport: Rect) -> Rect {
+        let label = i18n::tr_for_language(i18n::Lang::Russian, key);
+        fn find(shape: &egui::Shape, label: &str) -> Option<(Rect, bool)> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some((text.galley.rect.translate(text.pos.to_vec2()), text.galley.elided))
+                }
+                egui::Shape::Vec(children) => children.iter().find_map(|shape| find(shape, label)),
+                _ => None,
+            }
+        }
+        let (rect, clip, elided) = shapes.iter().find_map(|shape| {
+            find(&shape.shape, label).map(|(rect, elided)| (rect, shape.clip_rect, elided))
+        }).unwrap_or_else(|| panic!("missing painted label: {label}"));
+        assert!(!elided && clip.contains_rect(rect) && viewport.contains_rect(rect), "clipped label: {label}");
+        rect
+    }
+
+    #[test]
+    fn localized_stop_dialog_preserves_warning_and_actions_at_manual_zoom() {
+        for size in [vec2(224.0, 240.0), vec2(480.0, 360.0)] {
+            let ctx = context();
+            let viewport = Rect::from_min_size(egui::Pos2::ZERO, size);
+            let _ = frame(&ctx, viewport, ConfirmStopChoice::Cancel, true, vec![]);
+            let _ = frame(&ctx, viewport, ConfirmStopChoice::Cancel, true, vec![]);
+            let (choice, shapes) = frame(&ctx, viewport, ConfirmStopChoice::Cancel, false, vec![]);
+            assert_eq!(choice, None);
+            assert!((ctx.pixels_per_point() - 2.13).abs() < 0.001);
+            let title = text_bounds(&shapes, "Stop this game?", viewport);
+            let warning = text_bounds(&shapes, "Unsaved game progress may be lost.", viewport);
+            let cancel = text_bounds(&shapes, "Cancel", viewport);
+            let stop = text_bounds(&shapes, "Stop game", viewport);
+            assert!(title.bottom() < warning.top());
+            assert!(warning.bottom() < cancel.top().min(stop.top()));
+            assert!(cancel.right() < stop.left());
+        }
+    }
+
+    #[test]
+    fn localized_stop_dialog_focus_does_not_redirect_pointer_selection() {
+        let ctx = context();
+        let viewport = Rect::from_min_size(egui::Pos2::ZERO, vec2(224.0, 240.0));
+        let cancel = ConfirmStopChoice::Cancel;
+        let stop = ConfirmStopChoice::Stop;
+        let _ = frame(&ctx, viewport, cancel, true, vec![]);
+        let _ = frame(&ctx, viewport, cancel, true, vec![]);
+        let cancel_id = ctx.memory(|m| m.focused()).expect("Cancel receives initial focus");
+        let (choice, shapes) = frame(&ctx, viewport, stop, true, vec![]);
+        assert_eq!(choice, None);
+        let stop_id = ctx.memory(|m| m.focused()).expect("Stop receives moved focus");
+        assert_ne!(cancel_id, stop_id);
+        let cancel_pos = text_bounds(&shapes, "Cancel", viewport).center();
+        let stop_pos = text_bounds(&shapes, "Stop game", viewport).center();
+
+        for (pos, focus, button, want) in [
+            (cancel_pos, stop, egui::PointerButton::Primary, Some(cancel)),
+            (stop_pos, cancel, egui::PointerButton::Secondary, None),
+            (stop_pos, cancel, egui::PointerButton::Primary, Some(stop)),
+        ] {
+            let event = |pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE };
+            assert_eq!(frame(&ctx, viewport, focus, true, vec![egui::Event::PointerMoved(pos)]).0, None);
+            assert_eq!(frame(&ctx, viewport, focus, true, vec![event(true)]).0, None);
+            assert_eq!(frame(&ctx, viewport, focus, false, vec![event(false)]).0, want);
+            assert_eq!(frame(&ctx, viewport, focus, false, vec![]).0, None);
+        }
+    }
+}
+
 
 /// Specification for rendering the SteamOS in-game left overlay drawer.
 #[derive(Clone, Debug, PartialEq)]

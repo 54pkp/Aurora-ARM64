@@ -2539,4 +2539,82 @@ pub(super) mod tests {
         });
     }
 
+
+    #[test]
+    fn m56n_position_selector_scope_retires_held_release_but_keeps_fresh_touch_and_pad() {
+        use super::super::dropdowns::{W21BodyActivation, W21BodyInput};
+        use super::super::super::focus::Hit;
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(340.0, 180.0));
+        let row = Rect::from_min_size(Pos2::new(16.0, 96.0), vec2(300.0, 56.0));
+        let face = Rect::from_min_size(Pos2::new(168.0, 104.0), vec2(132.0, 40.0));
+        let pos = face.center();
+        let clip = screen.shrink(2.0);
+        let root = KeyboardPrefsVisit { page: 7, entered_at: 23, viewport: egui::ViewportId::ROOT };
+        let visit = PositionPrefsVisit { root, wake: 11 };
+        let id = root_focus_id();
+        let original = "Automatique (éviter le champ actif)";
+        let other = "Ancrer le clavier en haut de l'écran";
+        let button = |pressed, finger| vec![Event::Touch { device_id: egui::TouchDeviceId(12), id: egui::TouchId(finger), phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End }, pos, force: None }, Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        }];
+
+        // Hold the real outer control in one presentation and release against
+        // its replacement. Its logical ID never changes, even when the
+        // presentation changes. Then exercise a fresh contact and pad A.
+        for case in 0..9 {
+            let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
+            let mut observed = Vec::new();
+            for (phase, events) in [
+                vec![Event::PointerMoved(pos)], button(true, 21), button(false, 21),
+                vec![], button(true, 22), button(false, 22), vec![], vec![],
+            ].into_iter().enumerate() {
+                let changed = phase >= 2;
+                let mut scoped = visit;
+                let mut selector = face;
+                let mut aperture = clip;
+                let mut label = original;
+                let mut density = 1.0;
+                if changed {
+                    match case {
+                        1 => scoped.wake += 1,
+                        2 => scoped.root.page += 1,
+                        3 => scoped.root.entered_at += 1,
+                        4 => scoped.root.viewport = egui::ViewportId::from_hash_of("replacement"),
+                        5 => selector = face.translate(vec2(0.0, 1.0)),
+                        6 => aperture = clip.shrink(1.0),
+                        7 => label = other,
+                        8 => density = 1.42,
+                        _ => {}
+                    }
+                }
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(screen), focused: true, events, ..Default::default()
+                };
+                raw.viewports.entry(egui::ViewportId::ROOT).or_default()
+                    .native_pixels_per_point = Some(density);
+                let mut result = None;
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let scope = scoped.pointer_id(id, ui.ctx(), selector, aperture, label);
+                    let response = ui.interact(row, id, egui::Sense::click());
+                    let activated = response.clicked_by(PointerButton::Primary) || phase == 7;
+                    let hit = Hit { focused: true, activated, glow: 0.0, response: Some(response) };
+                    let body = W21BodyInput {
+                        native: true, active: true, scrolling: false, direction: None,
+                        clip: aperture, reveal: std::cell::Cell::new(None),
+                    };
+                    result = Some(body.activate_scoped(ui, id, &hit, row, Some(selector),
+                        aperture, Some(scope)));
+                });
+                textures.finish(&mut out);
+                observed.push(result.unwrap());
+            }
+            use W21BodyActivation::{Confirm, None as NoAction, Pointer};
+            assert_eq!(observed, [NoAction, NoAction,
+                if case == 0 { Pointer } else { NoAction },
+                NoAction, NoAction, Pointer, NoAction, Confirm], "scope case {case}");
+        }
+    }
+
 }

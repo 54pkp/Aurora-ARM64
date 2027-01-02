@@ -2198,7 +2198,8 @@ fn paint_binding_value(
     let x = if dropdown { bounds.left() } else { bounds.center().x };
     let font = w::font(16.0 * s);
     let anchor = pos2(x, control.center().y - 1.4 * s);
-    if paint::text_width(&p, label, font.clone()) <= bounds.width() {
+    // A measured maximum line width does not make a multiline binding single-line.
+    if !label.contains('\n') && paint::text_width(&p, label, font.clone()) <= bounds.width() {
         paint::line(&p, anchor, align, label, font, ink, bounds.width());
         return;
     }
@@ -3150,6 +3151,106 @@ mod tests {
             assert!(!text.galley.elided, "expected full value at width={width} scale={s}");
             assert!(text.galley.size().y <= expected.primary_btn.height() + 0.5);
             assert!(text.galley.rows.len() <= 2);
+        }
+    }
+
+    #[test]
+    fn m56t_back_paddle_keeps_both_saved_lines_inside_its_real_binding_target() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert(
+            "m56t-inter".into(),
+            egui::FontData::from_static(include_bytes!(
+                "../../../../../crates/ui/assets/fonts/Inter-Regular.ttf"
+            ))
+            .into(),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .insert(0, "m56t-inter".into());
+        ctx.set_fonts(fonts);
+        let mut textures = FrameTextures::default();
+        for (width, scale, dpr, value, focus_gear) in [
+            (710.0, 1.5, 1.42, "Page\nDown", false),
+            (840.0, 1.5, 1.0, "Ctrl+F2\nAlt+F12", true),
+            (760.0, 1.5, 1.42, "Ctrl+F2", false),
+        ] {
+            let view = Rect::from_min_size(pos2(27.0, 17.0), vec2(width, 520.0));
+            let shell = EditorShellLayout::compute(view, scale);
+            let card = shell.card_rect(shell.first_content_y(), EDITOR_CARD_H_CSS);
+            let controls = BindingRowControlLayout::compute(card, scale);
+            let mut input = egui::RawInput {
+                screen_rect: Some(view),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(dpr);
+            let mut out = ctx.run_ui(input, |ui| {
+                let primary_id = egui::Id::unique("m56t-l4-binding");
+                let gear_id = egui::Id::unique("m56t-l4-gear");
+                ui.set_clip_rect(view);
+                let primary = ui.interact(controls.primary_btn, primary_id, egui::Sense::click());
+                let gear = ui.interact(controls.gear_btn, gear_id, egui::Sense::click());
+                assert_eq!(primary.interact_rect, controls.primary_btn);
+                assert_eq!(gear.interact_rect, controls.gear_btn);
+                let pad = (12.0_f32 * scale).min(controls.primary_btn.width() * 0.2);
+                assert!(
+                    paint::text_width(ui.painter(), value, w::font(16.0 * scale))
+                        <= controls.primary_btn.width() - 2.0 * pad,
+                    "fixture width={width} value={value:?} measured={} available={}", paint::text_width(ui.painter(), value, w::font(16.0 * scale)), controls.primary_btn.width() - 2.0 * pad
+                );
+                let active = ControlVisualState::Focused;
+                let idle = ControlVisualState::Normal;
+                assert_eq!(
+                    paint_binding_row_card_icon(
+                        ui.painter(),
+                        card,
+                        scale,
+                        true,
+                        Some(ConfiguratorIcon::BackPaddle("L4")),
+                        paint::GlyphFamily::SteamDeck,
+                        "L4",
+                        value,
+                        false,
+                        if focus_gear { idle } else { active },
+                        if focus_gear { active } else { idle },
+                    ),
+                    controls
+                );
+            });
+            textures.finish(&mut out);
+            let (text, clip) = out
+                .shapes
+                .iter()
+                .find_map(|item| match &item.shape {
+                    Shape::Text(text) if text.galley.text() == value => {
+                        Some((text, item.clip_rect))
+                    }
+                    _ => None,
+                })
+                .expect("saved binding text");
+            assert_eq!(
+                text.galley.rows.len(),
+                value.lines().count(),
+                "explicit second binding line was lost in {width}pt at {dpr} DPR"
+            );
+            assert!(!text.galley.elided, "binding unexpectedly elided: {value:?}");
+            assert!(controls.primary_btn.contains_rect(clip));
+            let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+            assert!(clip.expand(0.5 / dpr).contains_rect(ink));
+            assert!(clip.right() < controls.gear_btn.left());
+            let focused = if focus_gear {
+                controls.gear_btn
+            } else {
+                controls.primary_btn
+            };
+            assert!(out.shapes.iter().any(|item| matches!(&item.shape, Shape::Rect(shape)
+                if shape.rect == focused && shape.fill == CONTROL_FOCUSED_BG)));
         }
     }
 

@@ -18125,6 +18125,109 @@ mod tests {
         }
     }
 
+    fn m56n_fixture_row(name: &str, inode: u64, index: usize) -> SteamMediaRow {
+        let mut row = synthetic_strip_row(name, inode, index);
+        if super::matches_media_tab(Path::new(name), super::MediaTab::Screenshots) {
+            row.recording_duration = None;
+            row.view.clip_duration = None;
+        }
+        row
+    }
+    #[test]
+    fn m56n_media_rapid_tabs_reject_old_visit_and_same_ordinal_preview_replacement() {
+        use super::{MediaShelfReturn, MediaTab, matches_media_tab, steam_shelf_input_fence,
+            steam_shelf_neutral_focus, MediaAssetReturnPolicy, media_asset_return_index_with_policy};
+        let shot = m56n_fixture_row("fake/a/shared.png", 101, 0);
+        let clip = m56n_fixture_row("fake/b/shared.mp4", 102, 1);
+        let other = m56n_fixture_row("fake/b/shared.png", 103, 2);
+        let changed = m56n_fixture_row("fake/a/shared.png", 104, 0);
+        let rows = [&shot, &clip, &other];
+        let project = |tab| rows.iter().copied().filter(|row|
+            matches_media_tab(&row.thumb.as_ref().unwrap().path, tab)).collect::<Vec<_>>();
+        let return_to_shot = MediaShelfReturn {
+            tile: Some(shot.focus_id()), fraction: Some(0.25), visit: Some(17),
+        };
+        assert_eq!(return_to_shot.resolve(&project(MediaTab::All), false),
+            (shot.focus_id(), Some(0), Some(0.25)));
+        let mut tab = MediaTab::All;
+        let mut fenced = false;
+        assert!(!steam_shelf_input_fence(&mut fenced, false, true));
+        for next in [MediaTab::Screenshots, MediaTab::Clips, MediaTab::All] {
+            tab = tab.shoulder(false, true).unwrap();
+            assert_eq!(tab, next);
+            assert!(steam_shelf_input_fence(&mut fenced, true, true));
+            assert!(return_to_shot.live_for(17));
+            if tab == MediaTab::Clips {
+                let visible = project(tab);
+                assert_eq!(visible[0].focus_id(), clip.focus_id());
+                assert_eq!(return_to_shot.resolve(&visible, true),
+                    (steam_shelf_neutral_focus(false), None, None));
+            }
+        }
+        assert!(steam_shelf_input_fence(&mut fenced, false, true), "release belongs to old projection");
+        assert!(steam_shelf_input_fence(&mut fenced, false, false), "neutral frame drains old contact");
+        assert!(!return_to_shot.live_for(18), "a later page visit may not consume this plan");
+        assert!(!steam_shelf_input_fence(&mut fenced, false, true), "fresh contact is admitted");
+        assert!(return_to_shot.live_for(17));
+        assert_eq!(return_to_shot.resolve(&[&changed, &other], true),
+            (steam_shelf_neutral_focus(false), None, None));
+        assert_eq!(return_to_shot.resolve(&[&shot, &shot], false),
+            (steam_shelf_neutral_focus(false), None, None));
+        assert_eq!(return_to_shot.resolve(&[], false), (steam_shelf_neutral_focus(false), None, None));
+        assert_eq!(return_to_shot.resolve(&[], true), (steam_shelf_neutral_focus(true), None, None));
+        let key = shot.thumb.as_ref().unwrap();
+        let candidates = [&changed, &other, &clip].map(|row| {
+            let current = row.thumb.as_ref().unwrap();
+            (row.index, current.path.clone(), current.stamp)
+        });
+        assert_eq!(media_asset_return_index_with_policy(&key.path, key.stamp, 0,
+            MediaAssetReturnPolicy::ExactScreenshot, candidates), None);
+        let key = clip.thumb.as_ref().unwrap();
+        assert_eq!(media_asset_return_index_with_policy(&key.path, key.stamp, 1,
+            MediaAssetReturnPolicy::ExactRecording,
+            [(0, key.path.clone(), key.stamp), (1, key.path.clone(), key.stamp)]), None);
+    }
+
+    #[test]
+    fn m56n_media_scrolled_return_reflows_identity_and_keeps_empty_shelf_neutral() {
+        use super::{MediaShelfReturn, SteamGridWindow, steam_shelf_fraction, steam_shelf_restore_offset,
+            steam_shelf_neutral_focus};
+        use egui::{Rect, pos2, vec2};
+        let original = (0..25).map(|i| m56n_fixture_row(&format!("fake/shot-{i}.png"), 200 + i as u64, i))
+            .collect::<Vec<_>>();
+        let rows = original.iter().collect::<Vec<_>>();
+        let wide = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 350.0));
+        let grid = SteamGridWindow::new(wide, rows.len(), 1.0);
+        let former = grid.tile(12, 0.0).unwrap().rect;
+        let old_offset = former.top() - 25.0;
+        let fraction = steam_shelf_fraction(grid.tile(12, old_offset).unwrap().rect, wide).unwrap();
+        let return_to = MediaShelfReturn { tile: Some(rows[12].focus_id()), fraction: Some(fraction), visit: Some(7) };
+        let compact = Rect::from_min_size(pos2(0.0, 0.0), vec2(180.0, 300.0));
+        let mut reordered = rows.clone();
+        reordered.rotate_left(5);
+        let (_, pos, restored_fraction) = return_to.resolve(&reordered, false);
+        let pos = pos.unwrap();
+        assert_eq!(pos, 7);
+        assert_eq!(reordered[pos].focus_id(), rows[12].focus_id());
+        let compact_grid = SteamGridWindow::new(compact, reordered.len(), 1.0);
+        assert!(compact_grid.cols < grid.cols);
+        let destination = compact_grid.tile(pos, 0.0).unwrap().rect;
+        let bottom = compact_grid.tile(reordered.len()-1, 0.0).unwrap().rect.bottom();
+        let offset = steam_shelf_restore_offset(old_offset, compact.height(), bottom,
+            Some((destination.top(), destination.bottom())), restored_fraction);
+        let restored = compact_grid.tile(pos, offset).unwrap().rect;
+        assert!(compact.contains_rect(restored));
+        assert!(compact_grid.near_view(compact, offset).contains(&pos));
+        assert!((steam_shelf_fraction(restored, compact).unwrap() - fraction).abs() < 0.001);
+        let empty = SteamGridWindow::new(compact, 0, 1.0);
+        assert_eq!(empty.near_view(compact, offset), 0..0);
+        assert!(empty.tile(0, offset).is_none());
+        assert_eq!(empty.jump(0, compact.height(), true), None);
+        assert_eq!(empty.indices(compact, offset, Some(pos)).count(), 0);
+        assert_eq!(return_to.resolve(&[], true), (steam_shelf_neutral_focus(true), None, None));
+        assert_eq!(return_to.resolve(&reordered[..pos], true), (steam_shelf_neutral_focus(false), None, None));
+    }
+
     #[test]
     fn w53_media_footer_projects_current_local_cloud_and_non_gallery_focus() {
         use super::SteamMediaOverlay as Overlay;

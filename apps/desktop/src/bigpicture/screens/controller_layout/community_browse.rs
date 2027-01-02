@@ -1438,4 +1438,100 @@ mod tests {
         assert!(cached.view == View::Templates && cached.choose_tab == 3 && cached.catalog_refresh_pending);
         assert!(cached.document.is_none() && cached.summary_set == 0);
     }
+
+    #[test]
+    fn m56t_filter_return_accepts_only_the_next_paint_of_the_same_projection() {
+        let device: super::super::CommunityDevice =
+            ("fixture".into(), "SDL3", 0x045e, 0x0b12, Some(0), Some(7));
+        let make = || FilterProjection {
+            visit: Visit { owner: 1, game: 9, opened: 2 },
+            login: (3, 4),
+            device: Some(device.clone()),
+            query: client::CommunityQuery::new("Twin", client::CommunitySort::Recent),
+            tab: 3,
+            epoch: 10,
+            revision: 11,
+            show_all: true,
+            viewport: egui::ViewportId::ROOT,
+            frame: 101,
+        };
+        let ticket = FilterReturn { projection: make(), row: None, scroll: 96.0 };
+        assert!(ticket.current(&make(), true));
+        assert!(!ticket.current(&make(), false));
+        let other = [
+            FilterProjection { query: client::CommunityQuery::new("Twin", client::CommunitySort::Votes), ..make() },
+            FilterProjection { query: client::CommunityQuery::new("Other", client::CommunitySort::Recent), ..make() },
+            FilterProjection { revision: 13, frame: 103, ..make() }, // filter goes away and back
+            FilterProjection { revision: 13, ..make() },
+            FilterProjection { show_all: false, ..make() },
+            FilterProjection { tab: 0, ..make() },
+            FilterProjection { tab: 1, ..make() },
+            FilterProjection { epoch: 12, ..make() },
+            FilterProjection { login: (3, 5), ..make() },
+            FilterProjection { visit: Visit { opened: 3, ..make().visit }, ..make() },
+            FilterProjection { viewport: egui::ViewportId(egui::Id::unique("other")), ..make() },
+            FilterProjection { frame: 100, ..make() },
+            FilterProjection { frame: 102, ..make() },
+            FilterProjection { device: None, ..make() },
+        ];
+        for (case, projection) in other.into_iter().enumerate() {
+            assert!(!ticket.current(&projection, true), "stale chooser projection {case}");
+        }
+        assert_eq!(ticket.position(true), 0.0, "matching frame alone cannot restore an empty row");
+    }
+
+    #[test]
+    fn m56t_filter_return_reveals_the_reordered_twin_only_if_it_is_still_visible() {
+        let scope = NativeCommunityScope { owner: 1, app: 9, login: 3, ui_login: 4, visit: 2 };
+        let query = client::CommunityQuery::new("Twin", client::CommunitySort::Recent);
+        let device: super::super::CommunityDevice =
+            ("fixture".into(), "SDL3", 0x045e, 0x0b12, Some(0), Some(7));
+        let token = Arc::new(());
+        let row = client::CommunityLayout {
+            id: 42, author: 20, title: "Twin".into(), description: "local fixture".into(),
+            controller_type: "controller_xboxone".into(), votes_up: 1, votes_down: 2, sessions: 3,
+            content_handle: Some(55), updated_at: Some(70),
+        };
+        let neighbor = client::CommunityLayout {
+            id: 43, author: 21, content_handle: Some(56), ..row.clone()
+        };
+        let opener = RemoteOpener {
+            row: row.clone(), scope, query: query.clone(), device: device.clone(),
+            live_visit: Arc::downgrade(&token), show_all: false, scroll: 0.0,
+        };
+        let projection = FilterProjection {
+            visit: Visit { owner: scope.owner, game: scope.app, opened: scope.visit },
+            login: (scope.login, scope.ui_login), device: Some(device.clone()), query, tab: 3,
+            epoch: 10, revision: 11, show_all: false, viewport: egui::ViewportId::ROOT, frame: 101,
+        };
+        let ticket = FilterReturn { projection, row: Some(FilterRow::Remote(opener)), scroll: 117.0 };
+        let reveal = |page: &NativeCommunityPage| {
+            let Some(FilterRow::Remote(saved)) = ticket.row.as_ref() else { panic!("remote ticket") };
+            // Same checks as the chooser's FilterRow::Remote return, but feed an
+            // offline page and an independently constructed current projection.
+            let current_projection = FilterProjection {
+                device: Some(device.clone()), query: client::CommunityQuery::new("Twin", client::CommunitySort::Recent),
+                ..ticket.projection
+            };
+            let allowed = ticket.current(&current_projection, true)
+                && compatible_visible(current_projection.show_all, Some(&device), &saved.row.controller_type)
+                && saved.exact(Some(page));
+            let retained = allowed.then_some(ticket.row.as_ref().unwrap());
+            let found = page.rows.iter().position(|candidate|
+                super::super::community_restore_painted_row(false, None, retained, page, candidate));
+            (found, ticket.position(allowed))
+        };
+        let page = |rows, status, retry_first| NativeCommunityPage { rows: Arc::new(rows), status, more: false, retry_first };
+        assert_eq!(reveal(&page(vec![row.clone(), neighbor.clone()], Status::Ready, true)), (Some(0), 117.0));
+        let moved = client::CommunityLayout { votes_up: 9, ..row.clone() };
+        assert_eq!(reveal(&page(vec![neighbor.clone(), moved.clone()], Status::Ready, true)), (Some(1), 117.0));
+        assert_eq!(reveal(&page(vec![neighbor.clone(), moved.clone()], Status::Loading, true)), (None, 0.0));
+        assert_eq!(reveal(&page(vec![neighbor.clone(), moved.clone()], Status::Failed, true)), (None, 0.0));
+        assert_eq!(reveal(&page(vec![neighbor.clone(), moved, row.clone()], Status::Ready, true)), (None, 0.0));
+        assert_eq!(reveal(&page(vec![neighbor.clone()], Status::Ready, true)), (None, 0.0));
+        assert_eq!(reveal(&page(vec![neighbor, client::CommunityLayout {
+            controller_type: "controller_ps5".into(), ..row
+        }], Status::Ready, true)), (None, 0.0));
+        assert_eq!(reveal(&page(vec![], Status::Ready, true)), (None, 0.0));
+    }
 }

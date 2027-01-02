@@ -412,6 +412,116 @@ mod tests {
     use super::*;
 
     #[test]
+    fn m56w_ready_cache_survives_offline_first_paint_and_background_failure() {
+        use StartupTaskId::*;
+        use StartupTaskStatus::*;
+
+        let boot = 10_000;
+        let painted = boot + 25;
+        let mut sched = StartupScheduler::new_at(boot, StartupSchedulerConfig::default());
+        assert_eq!(
+            sched.poll_due_tasks(boot),
+            vec![LoadLocalConfigAndSkin, LoadCachedLibraryIndex]
+        );
+        assert!(sched.complete_task(LoadCachedLibraryIndex, boot + 15));
+        assert!(!sched.observe_first_root_paint(boot + 16, true));
+        assert!(sched.fail_task(LoadLocalConfigAndSkin, boot + 24, "local init"));
+        assert!(sched.is_first_frame_ready());
+        assert!(!sched.may_warm_home_art(true, true));
+        assert!(sched.observe_first_root_paint(painted, true));
+        assert_eq!(
+            sched.poll_due_tasks(painted),
+            vec![
+                ConnectInputPlumber,
+                ConnectSwayIpc,
+                ProbeAudioAndBacklight,
+                RunClockRecoveryCheck,
+            ]
+        );
+        for id in [
+            ConnectInputPlumber,
+            ConnectSwayIpc,
+            ProbeAudioAndBacklight,
+            RunClockRecoveryCheck,
+        ] {
+            assert!(sched.complete_task(id, painted));
+        }
+
+        // An unchanged offline frame must not redispatch work or slide its
+        // deadline. Reconnecting while Library is active must not warm Home art.
+        for frame in [painted, painted + 1, painted + 249] {
+            assert!(!sched.observe_first_root_paint(frame, true));
+            assert!(sched.poll_due_tasks(frame).is_empty());
+            assert!(!sched.may_warm_home_art(false, true));
+            assert!(!sched.may_warm_home_art(true, false));
+            assert_eq!(
+                sched.background_due_in_ms(ConnectSteamSession, frame),
+                Some(painted + 250 - frame)
+            );
+        }
+
+        assert_eq!(
+            sched.poll_due_tasks(painted + 250),
+            vec![ConnectSteamSession]
+        );
+        assert!(sched.fail_task(ConnectSteamSession, painted + 250, "deferred init"));
+        assert!(sched.is_first_frame_ready());
+        assert!(sched.is_interactive_ready());
+        assert_eq!(sched.tasks[&LoadCachedLibraryIndex].status, Succeeded);
+        assert_eq!(sched.tasks[&LoadLocalConfigAndSkin].status, Failed);
+        assert!(!sched.may_warm_home_art(true, false));
+        assert!(sched.may_warm_home_art(true, true));
+        assert!(!sched.may_warm_home_art(false, true));
+    }
+
+    #[test]
+    fn m56w_older_deadline_does_not_replace_newer_normal_completion() {
+        use StartupTaskId::*;
+        use StartupTaskStatus::*;
+
+        let boot = 100_000;
+        let painted = boot + 20;
+        let mut sched = StartupScheduler::new_at(boot, StartupSchedulerConfig::default());
+        for id in sched.poll_due_tasks(boot) {
+            assert!(sched.complete_task(id, boot + 15));
+        }
+        assert!(sched.observe_first_root_paint(painted, true));
+        for id in sched.poll_due_tasks(painted) {
+            assert!(sched.complete_task(id, painted));
+        }
+        let theme_due = painted + 250;
+        let decky_due = painted + 600;
+        let decky_deadline = decky_due + 5_000;
+        let theme_deadline = theme_due + 10_000;
+        assert_eq!(sched.poll_due_tasks(theme_due), vec![ConnectSteamSession]);
+        assert_eq!(sched.poll_due_tasks(decky_due), vec![ProbeDeckyLoader]);
+        // Complete the theme task normally while the other worker is still running.
+        assert!(sched.complete_task(ConnectSteamSession, decky_due + 1));
+        for id in [HydrateWishlistAndStore, PruneStaleImageCache] {
+            let due = painted + id.default_stagger_offset_ms();
+            assert_eq!(sched.poll_due_tasks(due), vec![id]);
+            assert!(sched.complete_task(id, due));
+        }
+
+        assert!(sched.poll_due_tasks(decky_deadline - 1).is_empty());
+        assert_eq!(sched.tasks[&ProbeDeckyLoader].status, Running);
+        assert!(!sched.is_all_done());
+        // A real timeout must still fire once, precisely at the start-relative
+        // boundary, without changing a different task's recorded success.
+        assert_eq!(
+            sched.expire_timed_out_tasks(decky_deadline),
+            vec![ProbeDeckyLoader]
+        );
+        assert!(!sched.complete_task(ProbeDeckyLoader, decky_deadline));
+        assert!(!sched.fail_task(ProbeDeckyLoader, decky_deadline, "late worker failure"));
+        assert!(sched.expire_timed_out_tasks(theme_deadline).is_empty());
+        assert!(!sched.fail_task(ConnectSteamSession, theme_deadline, "late failure"));
+        assert_eq!(sched.tasks[&ConnectSteamSession].status, Succeeded);
+        assert_eq!(sched.tasks[&ProbeDeckyLoader].status, TimedOut);
+        assert!(sched.is_all_done());
+    }
+
+    #[test]
     fn m49g_shared_tick_releases_next_phase_once_and_preserves_terminal_states() {
         use StartupTaskId::*;
         use StartupTaskStatus::*;

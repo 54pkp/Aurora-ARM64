@@ -1447,6 +1447,86 @@ mod tests {
     // One room, two independent route changes; stale route results and actor
     // membership counts must not reanimate old call media after its retirement.
     #[test]
+    fn m56t_same_named_cross_group_return_cannot_reuse_retired_room_review() {
+        use client::Event;
+        use model::{ChatGroup, ChatRoomChannel, voice::{
+            Call, CallPhase, CallTarget, VoiceCallScope, VoiceEvent, VoiceSessionScope, VoiceState,
+        }};
+        use crate::bigpicture::steam_ui::{voice_projection, voice_route_available, VoiceNoticeKey, VoiceRoute};
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let session = VoiceSessionScope { account: 7, epoch: 8 };
+        let channel = |id| ChatRoomChannel {
+            id, name: "Same synthetic voice channel".into(), voice_allowed: true,
+            members_in_voice: vec![10, 10, 0, 11], ..Default::default()
+        };
+        let group = |id, rooms| ChatGroup {
+            id, name: "Same synthetic group".into(), rooms, ..Default::default()
+        };
+        let both = || vec![group(22, vec![channel(8), channel(9)]), group(23, vec![channel(8)])];
+        let mut state = State::default();
+        state.account = "fixture".into();
+        state.steam_id = session.account;
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.apply(&Event::VoiceSessionScope(Some(session)));
+        let original = client.test_publish_voice_roster(session, both()).unwrap();
+        state.apply(&original);
+        let old = client.voice_room_ticket(session, 22, 8).unwrap();
+        let other = client.voice_room_ticket(session, 23, 8).unwrap();
+        let review = RoomMembership::read(&state, old).unwrap();
+        assert!(review.current(&state, old));
+        assert!(!review.current(&state, other), "same names, channel number and members in another group are not the reviewed room");
+        assert_eq!(rooms(&state, 22).iter().map(|r| r.id).collect::<Vec<_>>(), [8, 9]);
+        let a = VoiceCallScope { session, generation: 1, target: old.target() };
+        let b = VoiceCallScope { session, generation: 2, target: other.target() };
+        let snapshot = |scope: VoiceCallScope, phase| Event::Voice(VoiceEvent::State(VoiceState {
+            call: Some(Call { target: scope.target, phase, people: vec![], muted: true,
+                deaf: false, mic_problem: None, speaker_problem: None }), ..Default::default()
+        }));
+        // Only in-memory connecting state is published; no Join or Leave.
+        state.apply(&snapshot(a, CallPhase::Connecting));
+        state.apply(&Event::VoiceScope(Some(a)));
+        assert_eq!(voice_projection(&state).call, Some(VoiceNoticeKey::Call(a, CallPhase::Connecting, true)));
+        let deletion = client.test_publish_voice_roster(session, vec![group(23, vec![channel(8)])]).unwrap();
+        assert!(current_room(&state, 22, 8).is_some(), "actor can retire ahead of the UI roster");
+        assert!(!live_voice_room(&client, session, 22, 8));
+        assert!(live_voice_room(&client, session, 23, 8));
+        assert!(client.voice_room_member_count(old, current_room(&state, 22, 8).unwrap()).is_none());
+        state.apply(&deletion);
+        assert!(rooms(&state, 22).is_empty());
+        assert!(RoomMembership::read(&state, old).is_none());
+        assert!(voice_route_available(&state, VoiceRoute::Group(22)), "exact existing call keeps its safety page even after room deletion");
+        assert!(!live_voice_room(&client, session, 22, 8));
+        assert_eq!(voice_projection(&state).call, Some(VoiceNoticeKey::Call(a, CallPhase::Connecting, true)));
+
+        // The former safety route disappears on scoped call retirement;
+        // a same-number channel in the other group never inherits it.
+        state.apply(&Event::VoiceScope(None));
+        state.apply(&Event::Voice(VoiceEvent::State(VoiceState::default())));
+        assert!(voice_projection(&state).call.is_none());
+        assert!(!voice_route_available(&state, VoiceRoute::Group(22)));
+        assert!(voice_route_available(&state, VoiceRoute::Group(23)));
+        state.apply(&snapshot(b, CallPhase::InCall));
+        state.apply(&Event::VoiceScope(Some(b)));
+        state.apply(&Event::VoiceScope(Some(a))); // delayed old connecting scope
+        assert_eq!(voice_projection(&state).call, Some(VoiceNoticeKey::Call(b, CallPhase::InCall, true)));
+
+        let returned = client.test_publish_voice_roster(session, both()).unwrap();
+        let fresh = client.voice_room_ticket(session, 22, 8).unwrap();
+        assert_ne!(fresh, old, "same-number room requires a new lease after deletion");
+        assert!(RoomMembership::read(&state, fresh).is_none());
+        state.apply(&returned);
+        assert!(RoomMembership::read(&state, fresh).unwrap().current(&state, fresh));
+        assert!(!review.current(&state, fresh));
+        assert!(client.voice_room_member_count(old, current_room(&state, 22, 8).unwrap()).is_none());
+        assert_eq!(voice_projection(&state).call, Some(VoiceNoticeKey::Call(b, CallPhase::InCall, true)));
+        assert_eq!(fresh.target(), CallTarget::Room { group: 22, room: 8 });
+        assert_eq!(b.target, CallTarget::Room { group: 23, room: 8 });
+        assert!(rx.try_recv().is_err(), "read-only projection and fake publication emitted no voice/device command");
+    }
+
+    #[test]
     fn m55k_two_route_changes_then_same_room_successor_are_independent() {
         use model::{ChatGroup, ChatRoomChannel};
         use model::voice::{Call, CallPhase, CallTarget, Participant, VoiceCallScope,

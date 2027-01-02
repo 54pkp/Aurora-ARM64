@@ -44,6 +44,20 @@ fn special_level_readout(steam: bool, muted: bool, percent: Option<u8>, physical
     (percent == Some(0) && physical_raw.is_some_and(|v| v > 0)).then(|| t!("Minimum"))
 }
 
+// A pending backlight write has no new input witness, but the controls
+// snapshot deliberately retains the last observed raw/percent. Keep that
+// measured value visible without passing it to the write-admission path.
+fn host_brightness_display(
+    confirmed: Option<(u8, u32)>, pending: bool, endpoint: bool, masked: bool,
+    measured: Option<u8>, raw: Option<u32>,
+) -> Option<(u8, u32)> {
+    if masked || !endpoint { return None; }
+    confirmed.or_else(|| {
+        if !pending { return None; }
+        Some((measured.filter(|&value| value <= 100)?, raw?))
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HostTrackContact {
     Mouse,
@@ -2364,7 +2378,12 @@ impl Panel {
         let ctx = rows.ui.ctx().clone();
         let volume = sys.volume_percent.map(clamp_percent);
         let reading = handheld_backlight(sys, f.app.demo);
-        let brightness = reading.map(|seen| seen.percent);
+        let brightness_display = host_brightness_display(
+            reading.map(|seen| (seen.percent, seen.raw)), controls.pending_light,
+            controls.light.is_some(), f.app.demo || controls.unavailable,
+            sys.brightness_percent, controls.light_raw,
+        );
+        let brightness = brightness_display.map(|(percent, _)| percent);
         let mute_changed = self.last_mute.is_some_and(|(was_muted, _, _)| was_muted != sys.volume_muted);
         let volume_ready = self.volume_ready(sys);
         let shown = reading.filter(|_| sys.can_set_brightness).map(|seen| (seen.percent, seen.raw, seen.revision));
@@ -2405,7 +2424,7 @@ impl Panel {
                 brightness,
                 5,
                 sys.can_set_brightness && reading.is_some(),
-                special_level_readout(is_steam_skin, false, brightness, reading.map(|seen| seen.raw)),
+                special_level_readout(is_steam_skin, false, brightness, brightness_display.map(|(_, raw)| raw)),
                 track, same_light, same_light && brightness_ready,
             ).and_then(|intent| key.level_target(brightness, intent.value, intent.pointer))
                 .filter(|value| Some(*value) != brightness);
@@ -3422,6 +3441,75 @@ mod tests {
         assert_eq!(last, Some(90));
         assert!(!Panel::level_ready(&mut last, None, false, true));
         assert_eq!(last, None);
+    }
+
+    #[test]
+    fn m56w_pending_brightness_keeps_measured_readout_but_retires_old_contact_and_volume_retries() {
+        use egui::{Event, Modifiers, PointerButton, Rect, TouchDeviceId, TouchId, TouchPhase};
+        let read = host_brightness_display;
+        // Pending brightness remains *measured*, never the requested target.
+        assert_eq!(read(Some((0,41)),false,true,false,Some(0),Some(41)),Some((0,41)));
+        assert_eq!(read(None,true,true,false,Some(0),Some(41)),Some((0,41)));
+        assert_eq!(read(None,true,true,false,Some(42),Some(1024)),Some((42,1024)));
+        let floor=read(None,true,true,false,Some(0),Some(41)).unwrap();
+        assert_eq!(special_level_readout(true,false,Some(floor.0),Some(floor.1)),Some(t!("Minimum")));
+        let dark=read(None,true,true,false,Some(0),Some(0)).unwrap();
+        assert_eq!(special_level_readout(true,false,Some(dark.0),Some(dark.1)),None);
+        for v in [
+            read(None,true,false,false,Some(42),Some(1024)),
+            read(None,true,true,true,Some(42),Some(1024)),
+            read(None,true,true,false,None,Some(1024)),
+            read(None,true,true,false,Some(42),None),
+            read(None,true,true,false,Some(255),Some(1024)),
+            read(None,false,true,false,Some(42),Some(1024)),
+        ] { assert_eq!(v,None,"unknown/unavailable/nonpending cannot fabricate readback"); }
+        // Retaining a visible numeric readout is not permission to keep the
+        // pending backlight's gesture. An actual readback then re-arms on a
+        // fresh contact only, not an old release.
+        let rect=Rect::from_min_max(pos2(10.,10.),pos2(350.,80.));
+        let bar=Rect::from_min_max(pos2(40.,54.),pos2(320.,60.));
+        let view=Some(HostTrackView{viewport:egui::ViewportId::ROOT,rect,visible:rect,travel:bar,
+            ink:bar,radius:12.,drag_radius:15.});
+        let center=bar.center();let end=pos2(bar.right(),center.y);
+        let touch=|id,phase,p|vec![
+            Event::Touch{device_id:TouchDeviceId(1),id:TouchId(id),phase,pos:p,force:None},
+            Event::PointerMoved(p),
+            Event::PointerButton{pos:p,button:PointerButton::Primary,pressed:phase==TouchPhase::Start,modifiers:Modifiers::NONE},
+        ];
+        let mut track=HostLevelTrack::default();
+        assert!(track.pointer(1,view,0.42,&[],None,false,false,true,true).is_none());
+        assert_eq!(track.pointer(2,view,0.42,&touch(1,TouchPhase::Start,center),Some(center),true,true,true,true),Some(center));
+        assert!(track.pointer(3,None,0.42,&[],Some(center),true,false,true,false).is_none());
+        assert_eq!(read(None,true,true,false,Some(42),Some(1024)),Some((42,1024)));
+        assert!(track.pointer(4,view,0.42,&touch(1,TouchPhase::End,end),Some(end),false,false,true,false).is_none());
+        assert!(track.pointer(5,view,0.42,&[],None,false,false,true,true).is_none());
+        assert_eq!(track.pointer(6,view,0.42,&touch(2,TouchPhase::Start,end),Some(end),true,true,true,true),Some(end));
+        assert_eq!(view.unwrap().value(end,5),Some(100));
+        assert_eq!(view.unwrap().value(pos2(bar.left(),bar.center().y),5),Some(5));
+        // Actual volume admission coalesces the producer's pending preview,
+        // and a correcting failure waits one matching frame before retry.
+        let mut panel=Panel::default();let mut sys=super::super::super::system::SystemStatus::default();
+        sys.controls.current=Some(output(1));
+        sys.can_set_volume=true;sys.volume_percent=Some(40);sys.controls.raw_volume=Some(40);
+        assert!(!panel.volume_ready(&sys));let (a,b,c)=panel.observe(&sys);
+        assert!(host_snapshot_needs_settle(a,c,b,true));
+        assert!(panel.volume_ready(&sys));let (a,b,c)=panel.observe(&sys);
+        assert!(!host_snapshot_needs_settle(a,c,b,true));
+        sys.controls.pending_audio=true;
+        for preview in [45,50,55] {
+            sys.volume_percent=Some(preview);
+            assert!(panel.volume_ready(&sys));panel.observe(&sys);
+        }
+        let (a,b,c)=panel.observe(&sys);assert!(!host_snapshot_needs_settle(a,c,b,true),"settled pending preview must not spin repaint");
+        sys.controls.pending_audio=false;sys.controls.audio_error=true;
+        sys.volume_percent=Some(40);
+        assert!(!panel.volume_ready(&sys));let (a,b,c)=panel.observe(&sys);
+        assert!(host_snapshot_needs_settle(a,c,b,true));
+        assert!(panel.volume_ready(&sys));let (a,b,c)=panel.observe(&sys);
+        assert!(!host_snapshot_needs_settle(a,c,b,true),"failure corrected once, fresh retry available");
+        sys.volume_muted=true;panel.observe(&sys);
+        assert_eq!(special_level_readout(true,true,Some(40),None),Some(t!("Muted")));
+        sys.volume_muted=false;assert!(!panel.volume_ready(&sys),"external unmute must not inherit action");
     }
 
     #[test]
