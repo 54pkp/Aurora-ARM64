@@ -5790,7 +5790,8 @@ fn draw_capsule_grid(
     let reflow_geometry = (interactive && scope.is_some() && bp.is_steam_skin() && bp.active
         && !bp.in_game() && bp.page() == super::super::Page::Tab(super::super::Tab::Library)
         && ui.ctx().viewport_id() == egui::ViewportId::ROOT
-        && model.active_tab == LibraryTab::AllGames && !shelf_recent
+        && matches!(model.active_tab, LibraryTab::AllGames | LibraryTab::Favorites)
+        && !shelf_recent
         && model.current_sort() != LibrarySortMode::Recent && model.search_query.is_empty()
         && collection.is_none() && input.returned_collection.is_none()
         && !model.loading_library && !model.offline_library_empty
@@ -5807,8 +5808,19 @@ fn draw_capsule_grid(
                 && old.matches(scope, model.active_tab, collection))?;
             let witness = old.reflow?;
             if old.focused.map(|(id, _)| id) != Some(witness.source) { return None; }
+            let direction_source = bp.focus.direction_source();
+            if model.active_tab == LibraryTab::Favorites {
+                // Only a real direction from this exact card can retire the old
+                // Favorites layout. A source that changed ordinal still
+                // belongs to normal anchor recovery, not geometry reflow.
+                if direction_source != Some((witness.source, Place::Page)) {
+                    return None;
+                }
+                return witness.restore_source(geometry, &plan, bp.focus.current, bp.focus.moved,
+                    bp.focus.by_pointer);
+            }
             witness.restore_direction_source(geometry, &plan, bp.focus.current, bp.focus.moved,
-                bp.focus.by_pointer, bp.focus.direction_source())
+                bp.focus.by_pointer, direction_source)
         })
     } else { None };
     if let Some((source, _)) = reflow_source {

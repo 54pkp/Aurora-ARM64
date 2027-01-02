@@ -780,4 +780,76 @@ mod tests {
         assert_eq!(raw["ac_minutes"], 15);
         assert_eq!(raw["battery_minutes"], 10);
     }
+
+    // One private file, runtime reader and fresh cache across reloads.
+    // Cancelling a draft never reaches the worker; only a reviewed choice can
+    // persist. Exercise every preset while preserving a valid custom duration.
+    #[test]
+    fn m57m_saver_never_custom_presets_roundtrip_and_cancelled_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILENAME);
+        std::fs::write(&path, br#"{"version":1,"ac_minutes":0,"battery_minutes":240,"future":19}"#).unwrap();
+        let initial_bytes = std::fs::read(&path).unwrap();
+        let at = Instant::now();
+        let mut cache = Cache::default();
+        let read = cache.begin_read(at).unwrap();
+        assert!(cache.finish(read, perform_at(&path, Work::Read), at));
+        let original = cache.snapshot(at);
+        let pair = |s: Snapshot| s.policy.map(|p| (p.minutes(true), p.minutes(false)));
+        assert_eq!(pair(original), Some((0, 240)));
+
+        // Browsing and returning without invoking update preserves bytes,
+        // active policy, revision and the absence of a pending writer.
+        let draft = original.policy.unwrap().edited(true, 5).unwrap();
+        assert_eq!(draft.minutes(true), 5);
+        assert_eq!(cache.snapshot(at), original);
+        assert_eq!(std::fs::read(&path).unwrap(), initial_bytes);
+        assert!(cache.pending.is_none());
+
+        for next in [5, 10, 15, 30, 60, 0] {
+            let reviewed = cache.snapshot(at);
+            let (ticket, work) = cache.begin_edit(reviewed, true, next, at).unwrap();
+            assert_eq!(pair(cache.snapshot(at)), pair(reviewed));
+            assert!(cache.snapshot(at).saving);
+            let receipt = perform_at(&path, work);
+            assert!(!receipt.failed);
+            assert!(cache.finish(ticket, receipt, at));
+            assert_eq!(pair(cache.snapshot(at)), Some((next, 240)));
+
+            let ctx = egui::Context::default();
+            let now = Instant::now();
+            let mut reload = Cache::default();
+            let sample = reload.begin_read(now).unwrap();
+            assert!(reload.finish(sample, perform_at(&path, Work::Read), now));
+            ctx.data_mut(|d| d.insert_temp(cache_id(), reload));
+            assert_eq!(saver_minutes(&ctx, true), next);
+            assert_eq!(saver_minutes(&ctx, false), 240);
+            assert_eq!(pair(reload.snapshot(now)), Some((next, 240)));
+            let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(raw["future"], 19);
+            assert_eq!(raw["ac_minutes"], next);
+            assert_eq!(raw["battery_minutes"], 240);
+        }
+        // Identical value after an explicit round trip is not the same review.
+        let restored = cache.snapshot(at);
+        assert_eq!(pair(restored), pair(original));
+        assert_ne!(restored.revision, original.revision);
+        assert!(cache.begin_edit(original, true, 5, at).is_none());
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(cache.snapshot(at), restored);
+        assert!(cache.pending.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let (ticket, work) = cache.begin_edit(restored, false, 0, at).unwrap();
+        let receipt = perform_at(&path, work);
+        assert!(!receipt.failed && cache.finish(ticket, receipt, at));
+        assert_eq!(pair(cache.snapshot(at)), Some((0, 0)));
+        let ctx = egui::Context::default();
+        let now = Instant::now();
+        let mut reload = Cache::default();
+        let sample = reload.begin_read(now).unwrap();
+        assert!(reload.finish(sample, perform_at(&path, Work::Read), now));
+        ctx.data_mut(|d| d.insert_temp(cache_id(), reload));
+        assert_eq!(saver_minutes(&ctx, true), 0);
+        assert_eq!(saver_minutes(&ctx, false), 0);
+    }
 }

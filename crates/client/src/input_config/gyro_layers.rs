@@ -678,4 +678,115 @@ mod tests {
         assert_eq!(&groups[..original.len()],&original);
     }
 
+    #[test]
+    fn m57f_parent_off_keeps_sparse_child_delta_separate_across_action_sets() {
+        use GyroBehaviorMode::{AsMouse, Inherit, Off};
+        let (doc, base, play, catalog) = fixture();
+        let (_, sets) = parse_vdf_summary(&doc.write());
+        let menu = gyro_scope_for_preset(&base, &doc, &sets, 1, "Menu").unwrap();
+        let aim = catalog.scope(&play, "Aim").unwrap();
+        let menu_aim = catalog.scope(&menu, "Aim").unwrap();
+        let default = ScopedAxisTuning::default();
+        let device = ScopedAxisTuning { gyro_mode: AsMouse, ..default };
+        let off = ScopedAxisTuning {
+            gyro_mode: Off,
+            gyro_mouse_response: ScopedGyroResponse {
+                sensitivity_pct: Some(175), deadzone_deg_s: Some(8),
+            },
+            ..default
+        };
+        let child = ScopedAxisTuning {
+            gyro_mode: AsMouse,
+            gyro_mouse_response: ScopedGyroResponse {
+                sensitivity_pct: None, deadzone_deg_s: Some(0),
+            },
+            ..default
+        };
+        let mut saved = vec![];
+        for (scope, tuning) in [(&base, device), (&play, off), (&aim, child)] {
+            assert!(NativeAxisGroup::set(42, &mut saved, scope, default, tuning));
+        }
+        let bytes = serde_json::to_vec(&saved).unwrap();
+        let mut saved: Vec<NativeAxisGroup> = serde_json::from_slice(&bytes).unwrap();
+        let stack = ["Aim".to_owned()];
+        let project = |scope: &Value, rows: &[NativeAxisGroup], layers: &[String]| {
+            resolve(&catalog, &base, scope, rows, layers).unwrap()
+        };
+
+        assert_eq!(NativeAxisGroup::desired(42, &saved, &menu), Some(default));
+        assert_eq!(NativeAxisGroup::desired(42, &saved, &play), Some(off));
+        let active = project(&play, &saved, &stack);
+        assert_eq!(active.gyro_mode, AsMouse);
+        assert_eq!(active.gyro_mouse_response, child.gyro_mouse_response,
+            "a zero stays explicit; missing gain cannot borrow a dormant Off response");
+        assert_eq!(project(&menu, &saved, &stack), device,
+            "same layer name and ordinal in Menu have no authority to read Play's row");
+        assert_eq!(project(&play, &saved, &[]).gyro_mode, Off);
+        assert_eq!(NativeAxisGroup::desired(42, &saved, &menu_aim), Some(default));
+        assert_eq!(serde_json::to_vec(&saved).unwrap(), bytes);
+
+        let inherited = ScopedAxisTuning { gyro_mode: Inherit, ..child };
+        assert!(NativeAxisGroup::set(42, &mut saved, &aim, child, inherited));
+        let inactive = project(&play, &saved, &stack);
+        assert_eq!(inactive.gyro_mode, Off);
+        assert_eq!(inactive.gyro_mouse_response, ScopedGyroResponse::default());
+        assert_eq!(NativeAxisGroup::desired(42, &saved, &aim), Some(inherited));
+        assert!(!NativeAxisGroup::set(42, &mut saved, &aim, child, default));
+        assert_eq!(project(&menu, &saved, &stack), device);
+        assert!(NativeAxisGroup::set(42, &mut saved, &aim, inherited, child));
+        assert_eq!(project(&play, &saved, &stack), active);
+        assert_eq!(serde_json::to_vec(&saved).unwrap(), bytes);
+    }
+
+    #[test]
+    fn m57f_template_reusing_layer_name_and_ordinal_cannot_import_saved_deltas() {
+        use GyroBehaviorMode::{AsMouse, Off};
+        let doc = LayoutDocument::parse(DOC).unwrap();
+        let (_, sets) = parse_vdf_summary(&doc.write());
+        let device = json!({"id":"fixture","backend":"SDL3","vendor":1,"product":2,
+            "generation":7,"epoch":"trial","gyro_source":"sdl3:7"});
+        let base_for = |doc: &LayoutDocument| scoped_native_base(
+            76561197960265729, 1, 42, &BindingChoice::Auto,
+            &layout_sha256(doc), Path::new("fixture-only"), &device,
+        ).unwrap();
+        let base = base_for(&doc);
+        let play = gyro_scope_for_preset(&base, &doc, &sets, 0, "Play").unwrap();
+        let old_aim = gyro_edit_layer_scopes(&play, &doc).remove(0);
+        let default = ScopedAxisTuning::default();
+        let off = ScopedAxisTuning { gyro_mode: Off, ..default };
+        let child = row(old_aim.clone(), AsMouse, 147, 8).tuning;
+        let mut saved = vec![];
+        assert!(NativeAxisGroup::set(42, &mut saved, &play, default, off));
+        assert!(NativeAxisGroup::set(42, &mut saved, &old_aim, default, child));
+        let old_bytes = serde_json::to_vec(&saved).unwrap();
+        let mut saved: Vec<NativeAxisGroup> = serde_json::from_slice(&old_bytes).unwrap();
+
+        // This synthetic imported template keeps the shared Aim key/index, but
+        // swaps the two base-set ordinals. Neither identity alone is authority.
+        let template = DOC.replace("\"id\" \"0\" \"name\" \"Play\"", "\"id\" \"0\" \"name\" \"Menu\"")
+            .replace("\"id\" \"1\" \"name\" \"Menu\"", "\"id\" \"1\" \"name\" \"Play\"");
+        let new_doc = LayoutDocument::parse(&template).unwrap();
+        let (_, new_sets) = parse_vdf_summary(&new_doc.write());
+        let new_base = base_for(&new_doc);
+        let new_menu = gyro_scope_for_preset(&new_base, &new_doc, &new_sets, 0, "Menu").unwrap();
+        let new_play = gyro_scope_for_preset(&new_base, &new_doc, &new_sets, 1, "Play").unwrap();
+        let new_aim = gyro_edit_layer_scopes(&new_menu, &new_doc).remove(0);
+        assert_eq!(new_aim[LAYER], old_aim[LAYER]);
+        assert_eq!(new_aim[ORDINAL], old_aim[ORDINAL]);
+        assert_ne!(new_base, base);
+        let stack = ["Aim".to_owned()];
+        let new_catalog = Catalog::new(&new_doc, &new_sets);
+        assert_eq!(resolve(&new_catalog, &new_base, &new_menu, &saved, &stack), Some(default));
+        assert_eq!(resolve(&new_catalog, &new_base, &new_play, &saved, &stack), Some(default));
+        assert_eq!(NativeAxisGroup::desired(42, &saved, &new_aim), Some(default));
+        assert!(!NativeAxisGroup::set(42, &mut saved, &new_aim, child, off));
+        assert_eq!(serde_json::to_vec(&saved).unwrap(), old_bytes, "import and stale edits cannot rewrite old scope");
+        assert!(NativeAxisGroup::set(42, &mut saved, &new_aim, default, off));
+        assert_eq!(resolve(&new_catalog, &new_base, &new_menu, &saved, &stack), Some(off));
+        assert_eq!(resolve(&new_catalog, &new_base, &new_play, &saved, &stack), Some(default));
+        let old_catalog = Catalog::new(&doc, &sets);
+        assert_eq!(resolve(&old_catalog, &base, &play, &saved, &stack), Some(child));
+        assert_eq!(resolve(&old_catalog, &base, &play, &saved, &[]), Some(off));
+    }
+
 }

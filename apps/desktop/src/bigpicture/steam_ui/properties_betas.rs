@@ -606,6 +606,18 @@
             && app != 0 && managed_app == Some(app)
     }
 
+    fn beta_chosen_branch<'a>(readback_current: bool, snapshot: Option<&'a str>,
+        installed: Option<&'a str>) -> &'a str {
+        if !readback_current { return ""; }
+        // A missing Manage snapshot is not an empty (default) preference.
+        // Preserve a proven installed copy, but never manufacture a selected
+        // public row from two absent readbacks merely because catalog data exists.
+        match snapshot {
+            Some(choice) => crate::builtin::library::display_branch(choice, installed.unwrap_or_default()),
+            None => installed.unwrap_or_default(),
+        }
+    }
+
     fn beta_proven_installed<'a>(
         readback_current: bool,
         app_id: AppId,
@@ -616,6 +628,92 @@
             return None;
         }
         manage.installed_build_for_copy(app_id, installed)
+    }
+
+    #[cfg(test)]
+    fn m57g_missing_manage_snapshot_never_fabricates_public_selection() {
+        let private_name = "fixture-hidden-release";
+        let long_name = "fixture-preview-branch-long-name-0123456789-abcdefghijklmnopqrstuvwxyz";
+        let app = 701;
+        let owned = model::OwnedApp {
+            app_id: app,
+            branches: vec![
+                model::Branch { name: "public".into(), build_id: 17, updated: 101, ..Default::default() },
+                model::Branch { name: long_name.into(), build_id: 23, updated: 102,
+                    description: "Synthetic long release notes.
+Second line of explanation remains separate from status.".repeat(3),
+                    ..Default::default() },
+                model::Branch { name: private_name.into(), build_id: 33, password: true, ..Default::default() },
+            ],
+            depots: vec![model::DepotInfo { id: 1, manifests: vec![
+                ("public".into(), 1011, 10), (long_name.into(), 1022, 20),
+            ], ..Default::default() }],
+            ..Default::default()
+        };
+        let cases = [
+            (true, None, None, "", None, None),
+            (true, Some(""), None, "public", Some(BetaVersionStatus::Selected), None),
+            (true, None, Some(("public", 17)), "public", Some(BetaVersionStatus::Installed), None),
+            (true, None, Some((long_name, 23)), long_name, None, Some(BetaVersionStatus::Installed)),
+            (true, Some(long_name), Some(("public", 17)), long_name,
+                Some(BetaVersionStatus::CurrentInstalled), Some(BetaVersionStatus::Pending)),
+            (true, Some("fixture-retired"), Some(("public", 17)), "fixture-retired",
+                Some(BetaVersionStatus::CurrentInstalled), None),
+            (false, Some(long_name), Some(("public", 17)), "", None, None),
+        ];
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        for (frame, (current, snapshot, installed, expected, public_status, long_status)) in cases.into_iter().enumerate() {
+            let owner = current.then_some(7);
+            let current = beta_readback_current(owner, 7, 11, app, Some(app));
+            let proven = current.then_some(installed).flatten();
+            let saved = current.then_some(snapshot).flatten().filter(|s| !s.is_empty());
+            let chosen = beta_chosen_branch(current, snapshot, proven.map(|(name, _)| name));
+            assert_eq!(chosen, expected, "frame {frame}: absent snapshot is not default");
+            let rows = if current { beta_table_rows(&owned.branches, proven.map_or("", |(name, _)| name), chosen, true) } else { vec![] };
+            assert_eq!(rows.len(), if current { 2 } else { 0 });
+            assert!(rows.iter().all(|row| row.name != private_name));
+            let (missing, missing_choice) = beta_missing_readbacks(&rows, proven, saved);
+            assert_eq!(missing, None);
+            assert_eq!(missing_choice, saved == Some("fixture-retired"));
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(420.0, 700.0));
+            let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.5);
+            let mut output = ctx.run_ui(raw, |ui| {
+                for row in &rows {
+                    let expected = if row.name == "public" { public_status } else { long_status };
+                    let status = beta_version_status((&row.name, row.build_id), chosen, proven, saved);
+                    assert_eq!(status, expected);
+                    let text = beta_row_text_for_lang(ui.painter(), row, status.map(|s| beta_status_label_for_lang(s, i18n::Lang::English)),
+                        300.0, 66.0, false, 1.5, i18n::Lang::English);
+                    assert_eq!(text.status.is_some(), expected.is_some());
+                    if row.name == long_name {
+                        let desc = text.description.as_ref().unwrap();
+                        assert!(text.name.rows.len() > 1 && desc.rows.len() > 1);
+                        assert!(text.height >= text.name.size().y + desc.size().y + text.status.as_ref().map_or(0.0, |g| g.size().y));
+                    }
+                }
+            });
+            textures.finish(&mut output);
+        }
+        // Withdrawal cannot grant a substitute, and B may only focus the
+        // still-current selected row or rail (not the missing review opener).
+        let scope = Id::new(("m57g", app, 1_u64));
+        let signature = public_beta_pick_signature(&owned, app, long_name, scope, "public").unwrap();
+        let opener = beta_branch_id(app, long_name).with("switch");
+        let public = beta_branch_id(app, "public");
+        let rail = GamePropertiesTab::Betas.id();
+        let review = PublicBetaReview { signature, opened_frame: 4, opener, presented_frame: 5, presentation: scope };
+        let mut refreshed = owned.clone();
+        refreshed.branches.retain(|b| b.name != long_name);
+        assert!(public_beta_pick_signature(&refreshed, app, long_name, scope, "public").is_none());
+        let same_name_other_app = model::OwnedApp { app_id: app + 1, ..owned.clone() };
+        assert!(public_beta_pick_signature(&same_name_other_app, app, long_name, scope, "public").is_none());
+        assert_eq!(beta_focus_return(Some(review), None, Some(public), rail), public);
+        assert_eq!(beta_focus_return(Some(review), None, None, rail), rail);
+        assert!(!public_beta_can_send(false, true, false, true));
+        assert!(!public_beta_can_send(true, true, true, true));
     }
 
     #[cfg(test)]
@@ -3327,6 +3425,7 @@
             m49r_beta_buffered_private_reply_is_discarded_on_same_scope_reentry();
             w52_m24c_beta_current_subscription_reflow_keeps_same_branch_visible();
             w52_m24f_beta_readback_retires_unbound_same_app();
+            m57g_missing_manage_snapshot_never_fabricates_public_selection();
             m29yn_betas_reopen_manifest_refresh_and_copy_provenance();
             beta_same_name_catalog_paints_exact_readback_in_both_layouts();
             w53_compact_public_beta_paints_current_description_and_retires_old_press();
@@ -3870,9 +3969,9 @@
         } else {
             (None, String::new())
         };
-    let chosen = if readback_current {
-        crate::builtin::library::display_branch(&snap.branch, &installed_branch).to_owned()
-    } else { String::new() };
+    let chosen = beta_chosen_branch(readback_current,
+        has_manage_snapshot.then_some(snap.branch.as_str()),
+        proven_build_id.map(|_| installed_branch.as_str())).to_owned();
     let proven_installed = proven_build_id.map(|build| (installed_branch.as_str(), build));
     let saved_choice = (readback_current && has_manage_snapshot && !snap.branch.is_empty()).then_some(snap.branch.as_str());
     let mut public_branches = owned.as_ref().filter(|o| readback_current && o.app_id == id)

@@ -1161,6 +1161,9 @@ impl ActionLayerEngine {
         self.action_sets.insert(name.clone(), set);
         if self.active_set.is_none() {
             self.active_set = Some(name);
+            // The pre-set controller sample may already contain held inputs.
+            // The first active set owns no edge from that previous scope.
+            self.retire_current_inputs();
         } else if is_active
             && let Some(active) = self.action_sets.get(&name)
         {
@@ -1663,6 +1666,93 @@ mod tests {
         assert!(!rt.tick(true, 1));
         assert!(rt.tick(true, 2));
     }
+
+    #[test]
+    fn m57f_first_set_admission_blocks_carried_controls_without_losing_fresh_input() {
+        let mut engine = ActionLayerEngine::new();
+        let carried = inputs(&["old", "release", "modifier"]);
+        assert!(engine.tick(&carried, 1).is_empty());
+        let layer = ActionLayer::new("Temporary")
+            .with_binding("old", ActionBinding::regular("Overlay action"))
+            .with_binding("release", ActionBinding::new("Overlay release", ActivatorKind::ReleasePress));
+        engine.register_action_set(ActionSet::new("Game")
+            .with_binding("old", ActionBinding::regular("Base action"))
+            .with_binding("release", ActionBinding::new("Base release", ActivatorKind::ReleasePress))
+            .with_binding("fresh", ActionBinding::regular("Fresh"))
+            .with_mode_shift(ModeShift::new("Shift", "modifier")
+                .with_binding("fresh", ActionBinding::regular("Shifted fresh")))
+            .with_layer(layer));
+        // A controller sample may precede the first game/set. Its held
+        // buttons and modifier must not be newly owned by the first set.
+        assert_eq!(engine.tick(&inputs(&["old","release","modifier","fresh"]), 2), actions(&["Fresh"]));
+        assert!(engine.push_layer("Temporary"));
+        assert!(engine.active_actions().contains("Fresh"));
+        assert_eq!(engine.tick(&inputs(&["old","modifier","fresh"]), 3), actions(&["Fresh"]));
+        assert_eq!(engine.tick(&inputs(&["old","fresh"]), 4), actions(&["Fresh"]));
+        assert!(engine.tick(&inputs(&[]), 5).is_empty());
+        assert_eq!(engine.tick(&inputs(&["old","release","modifier","fresh"]), 6),
+            actions(&["Overlay action","Shifted fresh"]));
+        assert!(engine.remove_layer("Temporary"));
+        assert_eq!(engine.tick(&inputs(&["old","fresh"]), 7), actions(&["Base action","Fresh"]));
+        assert!(engine.tick(&inputs(&[]), 8).is_empty(), "old overlay release cannot fire in base");
+        assert!(engine.tick(&inputs(&["release"]), 9).is_empty());
+        assert_eq!(engine.tick(&inputs(&[]), 10), actions(&["Base release"]));
+    }
+
+    #[test]
+    fn m57f_nested_layer_releases_restore_below_and_retire_only_old_routes() {
+        let mut engine = ActionLayerEngine::new();
+        let release = |s: &str| ActionBinding::new(s, ActivatorKind::ReleasePress);
+        let regular = |s: &str| ActionBinding::regular(s);
+        let lower = ActionLayer::new("Lower")
+            .with_binding("trigger", regular("Lower"))
+            .with_binding("edge", release("Lower release"))
+            .with_binding("left", regular("Shared"))
+            .with_binding("right", regular("Shared"))
+            .with_mode_shift(ModeShift::new("One", "lb").with_binding("trigger", regular("Shift")))
+            .with_mode_shift(ModeShift::new("Two", "rb").with_binding("trigger", regular("Shift")));
+        let upper = ActionLayer::new("Upper").with_binding("trigger", regular("Upper"))
+            .with_binding("edge", release("Upper release"));
+        engine.register_action_set(ActionSet::new("Game")
+            .with_binding("trigger", regular("Base"))
+            .with_binding("edge", release("Base release"))
+            .with_layer(lower).with_layer(upper));
+        engine.register_action_set(ActionSet::new("Menu")
+            .with_binding("trigger", regular("Menu"))
+            .with_binding("edge", release("Menu release"))
+            .with_binding("independent", regular("Independent"))
+            .with_layer(ActionLayer::new("Lower").with_binding("trigger", regular("Menu lower"))));
+        assert!(engine.push_layer("Lower"));
+        assert!(engine.push_layer("Upper"));
+        assert_eq!(engine.tick(&inputs(&["trigger","edge","lb","rb","left","right"]), 0),
+            actions(&["Upper","Shared"]));
+        assert_eq!(engine.pop_layer().as_deref(), Some("Upper"));
+        assert_eq!(engine.active_actions(), &actions(&["Shared"]));
+        assert_eq!(engine.tick(&inputs(&["trigger","edge","rb","right"]), 1), actions(&["Shift","Shared"]));
+        // A release after an intervening held sample must not arm the lower edge.
+        assert_eq!(engine.tick(&inputs(&["trigger","lb","right"]), 2), actions(&["Shift","Shared"]));
+        assert_eq!(engine.tick(&inputs(&["trigger","right"]), 3), actions(&["Lower","Shared"]));
+        assert_eq!(engine.tick(&inputs(&["trigger"]), 4), actions(&["Lower"]));
+        assert!(engine.remove_layer("Lower"));
+        assert!(engine.active_actions().is_empty());
+        assert_eq!(engine.tick(&inputs(&["trigger"]), 5), actions(&["Base"]));
+        assert_eq!(engine.tick(&inputs(&["trigger","edge"]), 6), actions(&["Base"]));
+        assert!(engine.push_layer("Lower"));
+        assert_eq!(engine.tick(&inputs(&["trigger","edge"]), 6), actions(&["Lower"]));
+        assert!(engine.switch_action_set("Menu"));
+        assert!(engine.layer_stack().is_empty());
+        assert!(engine.active_actions().is_empty());
+        assert_eq!(engine.tick(&inputs(&["trigger","edge","independent"]), 7), actions(&["Independent"]));
+        assert_eq!(engine.tick(&inputs(&["independent"]), 8), actions(&["Independent"]));
+        assert_eq!(engine.tick(&inputs(&["trigger","independent"]), 9), actions(&["Menu","Independent"]));
+        engine.on_disconnect();
+        assert!(engine.active_actions().is_empty());
+        assert!(engine.tick(&inputs(&["trigger","edge","independent"]), 10).is_empty());
+        assert!(engine.tick(&inputs(&[]), 11).is_empty());
+        assert!(engine.tick(&inputs(&["edge"]), 12).is_empty());
+        assert_eq!(engine.tick(&inputs(&[]), 13), actions(&["Menu release"]));
+    }
+
 
     #[test]
     fn action_layer_stack_lifo_precedence_and_operations() {

@@ -2289,30 +2289,60 @@ fn supplement_pack_fields<'a>(
         let mut values = row.lines().filter_map(|l| l.strip_prefix("POWER_SUPPLY_")?.split_once('='))
             .filter_map(|(k, v)| (k == key).then_some(v.trim()));
         let first = values.next()?;
-        values.all(|v| v == first).then_some(first)
+        Some(if values.all(|v| v == first) { first } else { "" })
     };
     if field("NAME") != Some("battery") || !field("TYPE").is_some_and(|v| v.eq_ignore_ascii_case("Battery"))
-        || field("SCOPE").is_some_and(|v| v.eq_ignore_ascii_case("Device")) || field("PRESENT") == Some("0") {
+        || field("SCOPE").is_some_and(|v| v.eq_ignore_ascii_case("Device"))
+        || !matches!(field("PRESENT"), None | Some("1")) {
         return Cow::Borrowed(row);
     }
-    let Some(status) = field("STATUS") else { return Cow::Borrowed(row); };
-    let need_vi = matches!(field("POWER_NOW"), None | Some("0"));
-    let keys = [("power_now", "POWER_NOW", true), ("voltage_now", "VOLTAGE_NOW", need_vi),
-        ("current_now", "CURRENT_NOW", need_vi), ("temp", "TEMP", true)];
-    if !keys.iter().any(|(_, key, needed)| *needed && field(key).is_none()) { return Cow::Borrowed(row); }
+    let Some(status) = field("STATUS").filter(|status| !status.is_empty()) else {
+        return Cow::Borrowed(row);
+    };
+    let vi = (field("VOLTAGE_NOW"), field("CURRENT_NOW"));
+    // Voltage and current may change without a STATUS change. When the
+    // event lacks half the pair, replace it with both reads from this attempt
+    // or leave the original incomplete. Do not repair contradictory fields.
+    let refill_vi = matches!(field("POWER_NOW"), None | Some("0"))
+        && (vi.0.is_none() || vi.1.is_none())
+        && vi.0 != Some("") && vi.1 != Some("");
+    let keys = [("power_now", "POWER_NOW"), ("temp", "TEMP")];
+    if !refill_vi && !keys.iter().any(|(_, key)| field(key).is_none()) {
+        return Cow::Borrowed(row);
+    }
     let same_status = |raw: Option<String>| raw.is_some_and(|s| s.trim().eq_ignore_ascii_case(status));
     if !same_status(read("status")) { return Cow::Borrowed(row); }
+    let mut read_number = |file| {
+        let value = read(file)?;
+        let value = value.trim();
+        (value.len() <= 24 && value.parse::<i64>().is_ok()).then(|| value.to_owned())
+    };
     let mut extra = String::new();
-    for (file, key, needed) in keys {
-        if needed && field(key).is_none() && let Some(raw) = read(file) {
-            let raw = raw.trim();
-            if raw.len() <= 24 && raw.parse::<i64>().is_ok() {
-                extra.push_str(&format!("\nPOWER_SUPPLY_{key}={raw}"));
-            }
+    for (file, key) in keys {
+        if field(key).is_none() && let Some(value) = read_number(file) {
+            extra.push_str(&format!("\nPOWER_SUPPLY_{key}={value}"));
         }
     }
-    if extra.is_empty() || !same_status(read("status")) { Cow::Borrowed(row) }
-    else { Cow::Owned(format!("{row}{extra}")) }
+    let pair = refill_vi.then(|| read_number("voltage_now").zip(read_number("current_now"))).flatten();
+    if let Some((voltage, current)) = pair.as_ref() {
+        extra.push_str(&format!("\nPOWER_SUPPLY_VOLTAGE_NOW={voltage}\nPOWER_SUPPLY_CURRENT_NOW={current}"));
+    }
+    if extra.is_empty() || !same_status(read("status")) {
+        return Cow::Borrowed(row);
+    }
+    if pair.is_some() {
+        let mut replacement = String::with_capacity(row.len() + extra.len());
+        for line in row.lines().filter(|line| {
+            !line.starts_with("POWER_SUPPLY_VOLTAGE_NOW=") && !line.starts_with("POWER_SUPPLY_CURRENT_NOW=")
+        }) {
+            replacement.push_str(line);
+            replacement.push('\n');
+        }
+        replacement.push_str(extra.trim_start_matches('\n'));
+        Cow::Owned(replacement)
+    } else {
+        Cow::Owned(format!("{row}{extra}"))
+    }
 }
 
 #[cfg(not(test))]
@@ -3339,6 +3369,113 @@ mod pack_power_tests {
         let peripheral = row.replace("NAME=battery", "NAME=mouse");
         assert_eq!(supplement_pack_fields(&peripheral, |_| panic!("peripheral read")), peripheral);
     }
+
+    fn m57m_hud(row: &str, phase: &str, ac: &str, eta: Option<&str>) -> HudBatteryValues {
+        let sysfs = sysfs_supplies([Some(row)]);
+        let pack = sample_worker_pack(sysfs, |key| match key {
+            "ac_status" => Some(ac),
+            "battery_status" => Some(phase),
+            "battery_percent" => Some("37"),
+            "secs_until_battery_full" if phase == "Charging" => eta,
+            "secs_until_shutdown_request" if phase == "Discharging" => eta,
+            _ => None,
+        }.map(str::to_owned), || None);
+        let started = Instant::now();
+        BatteryReadback { stamp: HostReadStamp { started, wake_epoch: 7 }, battery: pack }
+            .hud_at(started, 7).expect("known pack with current ticket").0
+    }
+
+    #[test]
+    fn m57m_partial_event_never_mixes_old_voltage_or_current_with_fresh_partner() {
+        for (phase, ac, old) in [
+            ("Charging", "1", "POWER_SUPPLY_VOLTAGE_NOW=4200000"),
+            ("Discharging", "0", "POWER_SUPPLY_CURRENT_NOW=1000000"),
+        ] {
+            let row = format!("POWER_SUPPLY_NAME=battery\nPOWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_STATUS={phase}\n{old}");
+            let supplemental = supplement_pack_fields(&row, |key| match key {
+                "status" => Some(phase),
+                "voltage_now" => Some("3700000"),
+                "current_now" => Some("-2000000"),
+                _ => None,
+            }.map(str::to_owned));
+            let view = m57m_hud(&supplemental, phase, ac, Some("89"));
+            assert_eq!(view.pack.terminal_watts, Some(7.4), "{phase}: only the new pair is coherent");
+            assert_eq!(view.pack.system_power_watts, (phase == "Discharging").then_some(7.4));
+            assert_eq!(view.pack.charging, Some(phase == "Charging"));
+            assert_eq!((view.eta_mins, view.eta_charging), (Some(1), Some(phase == "Charging")));
+        }
+    }
+
+    #[test]
+    fn m57m_incomplete_or_wrong_unit_fresh_pair_cannot_publish_old_power() {
+        let row = "POWER_SUPPLY_NAME=battery\nPOWER_SUPPLY_TYPE=Battery\n\
+                   POWER_SUPPLY_STATUS=Discharging\nPOWER_SUPPLY_VOLTAGE_NOW=4200000";
+        for raw_volts in [None, Some("3700")] {
+            let supplemented = supplement_pack_fields(row, |key| match key {
+                "status" => Some("Discharging"),
+                "voltage_now" => raw_volts,
+                "current_now" => Some("2000000"),
+                _ => None,
+            }.map(str::to_owned));
+            let view = m57m_hud(&supplemented, "Discharging", "0", None);
+            assert_eq!((view.pack.terminal_watts, view.pack.system_power_watts), (None, None));
+            assert_eq!((view.eta_mins, view.eta_charging), (None, None));
+        }
+    }
+
+    #[test]
+    fn m57m_phase_change_drops_partial_values_but_coherent_zero_reaches_hud() {
+        let row = "POWER_SUPPLY_NAME=battery\nPOWER_SUPPLY_TYPE=Battery\n\
+                   POWER_SUPPLY_STATUS=Discharging\nPOWER_SUPPLY_VOLTAGE_NOW=4200000";
+        let mut status_reads = 0;
+        let transition = supplement_pack_fields(row, |key| match key {
+            "status" => {
+                status_reads += 1;
+                Some(if status_reads == 1 { "Discharging" } else { "Charging" })
+            }
+            "voltage_now" => Some("3700000"),
+            "current_now" => Some("0"),
+            _ => None,
+        }.map(str::to_owned));
+        assert_eq!(transition, row);
+        let stale = m57m_hud(&transition, "Charging", "1", Some("4294967295"));
+        assert_eq!((stale.pack.terminal_watts, stale.eta_mins, stale.eta_charging), (None, None, None));
+
+        let zero = supplement_pack_fields(row, |key| match key {
+            "status" => Some("Discharging"), "voltage_now" => Some("3700000"),
+            "current_now" => Some("0"), _ => None,
+        }.map(str::to_owned));
+        let valid = m57m_hud(&zero, "Discharging", "0", Some("1"));
+        assert_eq!((valid.pack.terminal_watts, valid.pack.system_power_watts), (Some(0.0), Some(0.0)));
+        assert_eq!((valid.eta_mins, valid.eta_charging), (Some(1), Some(false)));
+    }
+
+    #[test]
+    fn m57m_rolled_back_capacity_and_eta_sentinels_do_not_become_live_samples() {
+        let base_row = "POWER_SUPPLY_NAME=battery\nPOWER_SUPPLY_TYPE=Battery\n\
+                        POWER_SUPPLY_STATUS=Discharging\nPOWER_SUPPLY_ENERGY_NOW=99\n\
+                        POWER_SUPPLY_ENERGY_EMPTY=100\nPOWER_SUPPLY_ENERGY_FULL=200\n\
+                        POWER_SUPPLY_POWER_NOW=4294967295\nPOWER_SUPPLY_TIME_TO_EMPTY_AVG=65535\n\
+                        POWER_SUPPLY_TIME_TO_FULL_NOW=12";
+        let started = Instant::now();
+        let current = BatteryReadback { stamp: HostReadStamp { started, wake_epoch: 4 },
+            battery: sysfs_supplies([Some(base_row)]) };
+        let view = current.hud_at(started, 4).unwrap().0;
+        assert_eq!((view.percent, view.eta_mins, view.pack.terminal_watts), (None, None, None));
+        let older = format!("{base_row}\nPOWER_SUPPLY_CAPACITY=85\nPOWER_SUPPLY_TIME_TO_EMPTY_NOW=120");
+        let mut slot = Some(current);
+        accept_battery_readback(&mut slot, BatteryReadback {
+            stamp: HostReadStamp { started: started - Duration::from_millis(1), wake_epoch: 4 },
+            battery: sysfs_supplies([Some(older.as_str())]),
+        });
+        assert_eq!(slot.unwrap().hud_at(started, 4).unwrap().0, view);
+        let paired = format!("{base_row}\nPOWER_SUPPLY_CHARGE_NOW=7\n\
+                              POWER_SUPPLY_CHARGE_EMPTY=7\nPOWER_SUPPLY_CHARGE_FULL=99");
+        let clean = BatteryReadback { battery: sysfs_supplies([Some(paired.as_str())]), ..current }
+            .hud_at(started, 4).unwrap().0;
+        assert_eq!((clean.percent, clean.eta_mins), (Some(0.0), None));
+    }
+
 }
 
 #[cfg(test)]

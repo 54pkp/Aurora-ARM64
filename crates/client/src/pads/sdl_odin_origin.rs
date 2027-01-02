@@ -285,6 +285,52 @@ mod tracking {
     mod tests {
         use super::*;
         #[test]
+        fn m57f_same_named_external_and_odin_replug_keep_independent_origin_and_button_rows() {
+            use crate::pads::sdl_mapping::{LocalButtonReader, opened_button_rows, fenced_button_read};
+            use crate::pads::transport_origin::TransportOrigin;
+            let now = Instant::now();
+            let mut odin = Tracker::default();
+            odin.selected = Some((7, 41, 3u64));
+            odin.grant.update(true, now, now);
+            let source = odin.observation(7, 41).unwrap();
+            assert_eq!(local_origin_kind(source.at(now), None), Some(LocalButtonOrigin::OdinHandheld));
+            assert_eq!(local_origin_kind(odin.observation(8, 42).is_some(), Some(TransportOrigin::Usb)),
+                Some(LocalButtonOrigin::PhysicalController));
+            let a = "03000000790000000600000010010000,Synthetic Same Name,south:b1,east:b0,west:b3,north:b2,leftshoulder:b5,rightshoulder:b4,";
+            let b = "03000000790000000700000010010000,Synthetic Same Name,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,";
+            let a_rows = opened_button_rows(a, |_| true);
+            let b_rows = opened_button_rows(b, |_| true);
+            let mut a_reader = LocalButtonReader::default();
+            let mut b_reader = LocalButtonReader::default();
+            // Enumeration is external-first; no ordinal or name is supplied
+            // to source issuance or either opened handle read.
+            let rb = b_reader.sample("external:8",42,now,||fenced_button_read(8,||Some(8),||Some(b_rows.clone()))).unwrap();
+            let ra = a_reader.sample("odin:7",41,now,||fenced_button_read(7,||Some(7),||Some(a_rows.clone()))).unwrap();
+            assert_eq!(ra.buttons(), Some(a_rows.as_slice()));
+            assert_eq!(rb.buttons(), Some(b_rows.as_slice()));
+            assert!(!ra.belongs_to("external:8"));
+            assert!(!rb.belongs_to("odin:7"));
+
+            // Actual disconnect retires the origin and drops its reader; the
+            // same SDL ID may reappear but receives an independent connection.
+            odin.disconnect(7,41);
+            drop(a_reader);
+            assert!(!source.at(now));
+            assert!(ra.buttons().is_none());
+            assert_eq!(rb.buttons(), Some(b_rows.as_slice()));
+            odin.selected=Some((7,43,3));
+            odin.grant.update(true, now, now);
+            assert!(odin.observation(7,41).is_none());
+            assert!(odin.observation(7,43).unwrap().at(now));
+            let mut anew = LocalButtonReader::default();
+            let fresh = anew.sample("odin:7",43,now,||fenced_button_read(7,||Some(7),||Some(a_rows.clone()))).unwrap();
+            assert!(fresh.matches("odin:7",43) && !fresh.matches("odin:7",41));
+            assert_eq!(fresh.buttons(), Some(a_rows.as_slice()));
+            assert_eq!(rb.buttons(), Some(b_rows.as_slice()));
+            assert_eq!(local_origin_kind(true,Some(TransportOrigin::Virtual)),None);
+        }
+
+        #[test]
         fn m48x_same_endpoint_refresh_preserves_only_the_original_snapshot_lifetime() {
             use crate::pads::transport_origin::TransportOrigin;
             let at = Instant::now();

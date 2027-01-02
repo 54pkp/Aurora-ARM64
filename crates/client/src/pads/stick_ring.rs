@@ -752,4 +752,116 @@ mod tests {
         sample(120, [0; 4], inverted, None, 0);
         assert_eq!(edges, [(10, a | x), (50, a), (80, a), (110, a)]);
     }
+    #[test]
+    fn m57f_unplug_and_reacquire_never_commit_a_held_or_old_ring_pair() {
+        use super::super::{
+            ActionDeviceDuration, ActionDeviceInstant, NativeActivator, NativeCommand,
+            NativeCommandBank, NativeCommandProgram, NativeSourceGate, NativeTarget,
+            haptics::apply_stick_curve,
+        };
+        use crate::vpad::VirtualPadState;
+        use std::collections::BTreeMap;
+        let [left, right] = NativeSource::RINGS;
+        let both = left.bit() | right.bit();
+        let entries = BTreeMap::from([(right, NativeTarget::X)]);
+        let commands = NativeCommandBank::from([(left, NativeCommandProgram {
+            commands: vec![
+                NativeCommand { id: 1, target: NativeTarget::A,
+                    activator: NativeActivator::Press, subcommands: vec![] },
+                NativeCommand { id: 2, target: NativeTarget::B,
+                    activator: NativeActivator::DoublePress { window_ms: 200 }, subcommands: vec![] },
+            ],
+        })]);
+        let scope = serde_json::json!({"preset": 7});
+        let linear = StickCurveConfig { inner_deadzone: 0.0, outer_deadzone: 1.0, ..Default::default() };
+        let (a, b, x) = (NativeTarget::A.mask(), NativeTarget::B.mask(), NativeTarget::X.mask());
+        for generation_after in [7_u32, 8] {
+            let mut gate = NativeSourceGate::default();
+            let start = ActionDeviceInstant::now();
+            let mut edges = vec![];
+            let mut prior = 0;
+            let mut sample = |ms, device: Option<u32>, raw: [i16; 4], blocked_expected, expected| {
+                let route = device.map(|epoch| ((1, 2, 3, 4), Some(epoch), Some((&scope, None)), &entries, &commands));
+                let shape = |i| {
+                    let (x, y) = apply_stick_curve(f32::from(raw[i]) / 32767.0, f32::from(raw[i+1]) / 32767.0, &linear);
+                    [(x * 32767.0).round() as i16, (y * 32767.0).round() as i16]
+                };
+                let [lx, ly] = shape(0);
+                let [rx, ry] = shape(2);
+                let analog = VirtualPadState { lx, ly, rx, ry, ..Default::default() };
+                let now = start + ActionDeviceDuration::from_millis(ms);
+                let (levels, blocked) = gate.sample_stick_rings(route, raw, analog, 0, now, [linear; 2]);
+                let mut out = analog;
+                gate.project_programs(route, levels, blocked, now).apply(&mut out);
+                assert_eq!((blocked, out.buttons), (blocked_expected, expected), "frame {ms}, replacement {generation_after}");
+                assert_eq!([out.lx, out.ly, out.rx, out.ry], [lx, ly, rx, ry]);
+                let rising = out.buttons & !prior;
+                if rising != 0 { edges.push((ms, rising)); }
+                prior = out.buttons;
+            };
+            let old = Some(7);
+            let new = Some(generation_after);
+            let held = [26_214, 0, 0, -26_214];
+            let reversed = [-26_214, 0, 0, 26_214];
+            let right_held = [0, 0, 0, -26_214];
+            sample(0, old, [0; 4], both, 0);
+            sample(10, old, held, 0, a | x);
+            sample(20, old, [22_936, 0, 0, -26_213], 0, x); // old first release, other held
+            sample(30, None, held, 0, 0); // unplug invalidates all output and programs
+            sample(40, new, reversed, both, 0); // replacement deflection is not a press
+            sample(50, new, [6_554, 0, 0, -26_214], both, 0); // not real center
+            sample(60, new, right_held, both, 0); // left neutral witness only
+            sample(70, new, held, right.bit(), a); // genuinely new left press, no old double
+            sample(80, new, [26_213, 0, 0, 0], right.bit(), a); // right real neutral
+            sample(90, new, [22_936, 0, 0, -26_214], 0, x);
+            sample(100, new, reversed, 0, a | b | x); // new pair, unrelated right held
+            sample(110, None, reversed, 0, 0); // unplug while two bindings active
+            sample(120, new, reversed, both, 0);
+            sample(130, new, [0; 4], both, 0);
+            sample(140, new, held, 0, a | x);
+            sample(150, new, [0; 4], 0, 0);
+            assert_eq!(edges, [(10, a | x), (70, a), (90, x), (100, a | b), (140, a | x)]);
+        }
+    }
+
+    #[test]
+    fn m57f_outer_deadzone_edit_while_deflected_requires_new_neutral_before_crossing() {
+        use super::super::haptics::apply_stick_curve;
+        let [left, right] = NativeSource::RINGS.map(NativeSource::bit);
+        let both = left | right;
+        let wide = StickCurveConfig {
+            inner_deadzone: 0.12, outer_deadzone: 0.95, anti_deadzone: 0.0, ..Default::default()
+        };
+        let narrow = StickCurveConfig { outer_deadzone: 0.50, ..wide };
+        let mut g = RingGate::default();
+        let mut sample = |raw: [i16; 4], left_response, boundary| {
+            let responses = [left_response, wide];
+            let effective = std::array::from_fn(|i| {
+                let (x, y) = apply_stick_curve(f32::from(raw[i*2]) / 32767.0,
+                    f32::from(raw[i*2+1]) / 32767.0, &responses[i]);
+                [(x * 32767.0).round() as i16, (y * 32767.0).round() as i16]
+            });
+            (g.sample_with_response(raw, effective, both, 0, boundary, responses), effective)
+        };
+        let held = [16_384, 0, 0, 32_767]; // 0.50: wide below enter, narrow at outer edge.
+        assert_eq!(sample([0;4], wide, true).0, (0,both));
+        let (out, shaped) = sample(held, wide, false);
+        assert_eq!(out, (right,0));
+        assert!(radius(shaped[0]) < EXIT);
+        let (out, shaped) = sample(held, narrow, false);
+        assert_eq!(out, (right,left));
+        assert!(radius(shaped[0]) >= ENTER);
+        assert_eq!(sample([-held[0],0,0,held[3]], narrow, false).0, (right,left));
+        // Reverting the outer deadzone is not a release. Re-enter narrow while still held.
+        assert_eq!(sample(held, wide, false).0,(right,left));
+        assert_eq!(sample(held, narrow, false).0,(right,left));
+        assert_eq!(sample([0,0,0,held[3]], narrow, false).0,(right,left));
+        assert_eq!(sample(held, narrow, false).0,(both,0));
+        // Widen while active: release the old contribution, do not trigger during reverse.
+        assert_eq!(sample(held, wide, false).0,(right,left));
+        assert_eq!(sample([-32767,0,0,held[3]], wide, false).0,(right,left));
+        assert_eq!(sample([0,0,0,held[3]], wide, false).0,(right,left));
+        assert_eq!(sample([-32767,0,0,held[3]], wide, false).0,(both,0));
+        assert_eq!(sample([0;4], wide, false).0,(0,0));
+    }
 }

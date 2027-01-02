@@ -451,7 +451,7 @@ fn validate_fields_common(
         if is_metadata_field(key) {
             continue;
         }
-        let logical = key.to_ascii_lowercase();
+        let logical = canonical_face_key(key).map(str::to_owned).unwrap_or_else(|| key.to_ascii_lowercase());
         if !seen_logical.insert(logical) {
             return Err("duplicate logical control key");
         }
@@ -576,8 +576,25 @@ fn parse_mapping_line(raw: &str) -> Option<(&str, &str, Vec<(String, String)>)> 
     Some((guid, name, fields))
 }
 
+// SDL3 positional aliases and legacy SDL2 face names denote the same
+// logical control. A manual alias must not be treated as a missing button,
+// and mixed spellings must not evade duplicate-control validation.
+fn canonical_face_key(key: &str) -> Option<&'static str> {
+    for (legacy, positional) in [("a", "south"), ("b", "east"), ("x", "west"), ("y", "north")] {
+        if key.eq_ignore_ascii_case(legacy) || key.eq_ignore_ascii_case(positional) {
+            return Some(legacy);
+        }
+    }
+    None
+}
+
+fn same_logical_field(field: &str, key: &str) -> bool {
+    field.eq_ignore_ascii_case(key) || canonical_face_key(field)
+        .is_some_and(|face| canonical_face_key(key) == Some(face))
+}
+
 fn find_field<'a>(fields: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    fields.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str())
+    fields.iter().find(|(k, _)| same_logical_field(k, key)).map(|(_, v)| v.as_str())
 }
 
 fn has_non_linux_platform(fields: &[(String, String)]) -> bool {
@@ -842,8 +859,14 @@ pub(crate) fn repair_linux_evdev_sdl_mapping(
         ("leftstick", layout.leftstick),
         ("rightstick", layout.rightstick),
     ] {
+        // Never choose between two definitions of an output, including one
+        // legacy and one positional alias. Let the validator fail closed.
+        if canonical_face_key(key).is_some()
+            && fields.iter().filter(|(field, _)| same_logical_field(field, key)).count() > 1 {
+            continue;
+        }
         let Some(btn) = expected else {
-            changed |= prune_absent_source(&mut fields, layout, |field| field.eq_ignore_ascii_case(key));
+            changed |= prune_absent_source(&mut fields, layout, |field| same_logical_field(field, key));
             continue;
         };
         let valid_existing = find_field(&fields, key)
@@ -853,7 +876,7 @@ pub(crate) fn repair_linux_evdev_sdl_mapping(
         }
         let had_invalid = find_field(&fields, key).is_some();
         if had_invalid {
-            fields.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
+            fields.retain(|(k, _)| !same_logical_field(k, key));
         }
         if !used_buttons.contains(&btn) {
             insert_before_platform(&mut fields, key, format!("b{btn}"));
@@ -943,6 +966,23 @@ pub struct SdlMappingEvidence {
     conflict: bool,
 }
 
+// The launch adapter's logical permutation accepts SDL2 face names. Only
+// canonicalize the four aliases on this private copy, retaining every physical
+// token, GUID/name, field order and metadata. Inventory readback is untouched.
+fn launch_face_keys(line: &str) -> Option<String> {
+    let (guid, name, fields) = parse_mapping_line(line)?;
+    if !fields.iter().any(|(key, _)| canonical_face_key(key)
+        .is_some_and(|face| !key.eq_ignore_ascii_case(face))) {
+        return None;
+    }
+    let mut out = format!("{guid},{name},");
+    for (key, value) in fields {
+        out.push_str(canonical_face_key(&key).unwrap_or(&key));
+        out.push(':'); out.push_str(&value); out.push(',');
+    }
+    Some(out)
+}
+
 impl SdlMappingEvidence {
     pub(crate) fn combine(&mut self, other: &Self) {
         if self != other {
@@ -961,9 +1001,10 @@ impl SdlMappingEvidence {
             // Inventory already repaired using the actual layout. In
             // particular, do NOT fill intentional missing sources again
             // before or after a manual logical permutation.
-            Some(Cow::Borrowed(raw))
+            Some(launch_face_keys(raw).map_or(Cow::Borrowed(raw), Cow::Owned))
         } else {
-            Some(repair_sdl_mapping_line(raw))
+            let line = repair_sdl_mapping_line(raw);
+            Some(launch_face_keys(&line).map_or(line, Cow::Owned))
         }
     }
 
@@ -1019,9 +1060,7 @@ pub(crate) fn opened_button_rows(line: &str, has_button: impl Fn(i32) -> bool) -
     let mut seen = [false; 15];
     for field in fields {
         let (key, value) = field.split_once(':').unwrap_or((field, ""));
-        let key = match key {
-            "south" => "a", "east" => "b", "west" => "x", "north" => "y", other => other,
-        };
+        let key = canonical_face_key(key).unwrap_or(key);
         let Some(i) = LOGICAL_BUTTONS.iter().position(|&k| k == key) else { continue; };
         // Conflicting or duplicate fields are ambiguous even if the last value is valid.
         if seen[i] { tokens[i] = None; continue; }
@@ -1797,4 +1836,44 @@ mod tests {
         assert!(evidence.validate_launch_line(&launch).is_err());
     }
 
+
+    #[test]
+    fn m57f_same_name_positional_aliases_preserve_manual_face_and_shoulders() {
+        // Held physical positions use noncanonical manual sources. The usual
+        // repair defaults b0..b3 remain unused; adding them alongside aliases
+        // would silently replace four user's mappings in SDL3.
+        let raw = "03000000790000000600000010010000,Synthetic Same Name,south:b6,east:b7,west:b8,north:b9,leftshoulder:b5,rightshoulder:b4,start:b10,leftx:a0,lefty:a1,rightx:a3,righty:a4,lefttrigger:a2,righttrigger:a5,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,platform:Linux,";
+        let layout = EvdevGamepadLayout::from_sysfs_caps(XPAD_360_KEY_CAPS,"3003f",0x0079,6,"Synthetic Same Name").unwrap();
+        let rows = opened_button_rows(raw, |_| true);
+        let (line, _, evidence) = sanitize_observed_sdl_mapping(Some(raw.into()), Some(layout.clone()));
+        let line = line.unwrap();
+        let map = token_map(&line);
+        for (key, value) in [("south","b6"),("east","b7"),("west","b8"),("north","b9"),("leftshoulder","b5"),("rightshoulder","b4")] {
+            assert_eq!(map.get(key).map(String::as_str), Some(value));
+        }
+        for legacy in ["a","b","x","y"] { assert!(!map.contains_key(legacy)); }
+        assert!(validate_sdl_mapping_for_layout(&line,&layout).is_ok());
+        let launch = evidence.launch_line(&line).unwrap();
+        let projected = token_map(&launch);
+        for (key,value) in [("a","b6"),("b","b7"),("x","b8"),("y","b9"),("leftshoulder","b5"),("rightshoulder","b4")] {
+            assert_eq!(projected.get(key).map(String::as_str),Some(value));
+        }
+        assert_eq!(opened_button_rows(&launch, |_|true).into_iter().filter(|(key,_)| ["a","b","x","y","leftshoulder","rightshoulder"].contains(key)).collect::<Vec<_>>(),
+            rows.into_iter().filter(|(key,_)| ["a","b","x","y","leftshoulder","rightshoulder"].contains(key)).collect::<Vec<_>>());
+        assert!(evidence.validate_launch_line(&launch).is_ok());
+        // The same logical control with different spellings and distinct
+        // physical tokens was previously accepted. Never guess either one.
+        let conflicting = format!("{raw}A:b0,");
+        assert_eq!(validate_sdl_mapping_for_layout(&conflicting,&layout), Err("duplicate logical control key"));
+        let repaired=repair_linux_evdev_sdl_mapping(&conflicting,&layout).unwrap_or(conflicting);
+        assert_eq!(validate_sdl_mapping_for_layout(&repaired,&layout), Err("duplicate logical control key"));
+        assert!(opened_button_rows(&repaired, |_|true).iter().all(|r| r.0!="a"));
+        // Missing physical source on a different device may retire its
+        // out-of-range alias; a usable manual alias itself must survive.
+        let invalid=raw.replace("south:b6","south:b99");
+        let repaired=repair_linux_evdev_sdl_mapping(&invalid,&layout).unwrap();
+        assert!(token_map(&repaired).get("south").is_none());
+        assert_eq!(token_map(&repaired).get("a").map(String::as_str),Some("b0"));
+        assert_eq!(token_map(&repaired).get("leftshoulder").map(String::as_str),Some("b5"));
+    }
 }
