@@ -698,10 +698,13 @@
         let height = (30.0 * scale).max(text.iter().map(|g| g.size().y).fold(0.0_f32, f32::max) + 6.0 * scale);
         let at = [pos2(pad, (height - text[0].size().y) * 0.5),
             pos2(policy, (height - text[1].size().y) * 0.5)];
+        // A fractional-scale glyph can start left of its logical origin
+        // without touching the family or its marker. Compare painted bounds.
+        let family_right = pad + text[0].mesh_bounds.right();
+        let policy_left = policy + text[1].mesh_bounds.left();
         if pad + text[0].mesh_bounds.left() >= mark_right
-            && pad + text[0].mesh_bounds.right() <= policy
+            && family_right <= policy && policy_left >= family_right.max(mark_right)
             && policy + text[1].mesh_bounds.right() <= width
-            && text[1].mesh_bounds.left() >= 0.0
         {
             return StatusLayout { text, at, mark: pos2(mark_x, height * 0.5), radius, height };
         }
@@ -731,19 +734,24 @@
             job.wrap.break_anywhere = true;
             p.layout_job(job)
         };
+        // The tessellator snaps each galley origin to a physical pixel.
+        // Leave that margin between its actual left bearing and the mark.
+        let pixel = p.ctx().pixels_per_point().recip();
+        let text_x = |pad: f32, mark_right: f32, text: &egui::Galley| {
+            pad.max(mark_right + pixel - text.mesh_bounds.left())
+        };
         let lane = width / 3.0;
         let pad = (18.0 * scale).min(lane * 0.20);
         let radius = (3.5 * scale).min(lane * 0.08);
         let mark_x = pad * 0.42;
         let mark_right = mark_x + radius + (radius * 0.32).max(0.7) * 0.5;
         let texts: Vec<_> = labels.iter().map(|(_, label)| make_text(label, lane - pad - 4.0 * scale)).collect();
-        if texts.iter().all(|g| pad + g.mesh_bounds.left() >= mark_right
-            && pad + g.mesh_bounds.right() <= lane)
+        if texts.iter().all(|g| text_x(pad, mark_right, g) + g.mesh_bounds.right() + pixel <= lane)
         {
             let h = texts.iter().map(|g| g.size().y).fold(0.0_f32, f32::max) + 4.0 * scale;
             let rows = labels.into_iter().zip(texts).enumerate().map(|(i, ((state, _), text))| {
                 let x = i as f32 * lane;
-                StatusLegendEntry { state, at: pos2(x + pad, (h - text.size().y) * 0.5),
+                StatusLegendEntry { state, at: pos2(x + text_x(pad, mark_right, &text), (h - text.size().y) * 0.5),
                     mark: pos2(x + mark_x, h * 0.5), text, radius }
             }).collect();
             return (rows, h);
@@ -752,12 +760,22 @@
         // focus/activation target. Give each its own full-width line budget.
         let pad = (18.0 * scale).min(width * 0.20);
         let radius = (3.5 * scale).min(width * 0.08);
+        let mark_x = pad * 0.42;
+        let mark_right = mark_x + radius + (radius * 0.32).max(0.7) * 0.5;
         let mut top = 0.0;
         let entries = labels.into_iter().map(|(state, label)| {
-            let text = make_text(&label, width - pad - 4.0 * scale);
+            // LCD glyph ink may extend left of the galley's logical origin.
+            // Keep that bearing inside the text lane, not over the status mark.
+            let budget = width - pad - 4.0 * scale;
+            let mut text = make_text(&label, budget);
+            let overflow = text_x(pad, mark_right, &text) + text.mesh_bounds.right() + pixel - width;
+            if overflow > 0.0 {
+                text = make_text(&label, budget - overflow);
+            }
+            let x = text_x(pad, mark_right, &text);
             let height = text.size().y + 4.0 * scale;
-            let entry = StatusLegendEntry { state, at: pos2(pad, top + 2.0 * scale),
-                mark: pos2(pad * 0.42, top + height * 0.5), text, radius };
+            let entry = StatusLegendEntry { state, at: pos2(x, top + 2.0 * scale),
+                mark: pos2(mark_x, top + height * 0.5), text, radius };
             top += height;
             entry
         }).collect();

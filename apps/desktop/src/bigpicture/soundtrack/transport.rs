@@ -2613,13 +2613,13 @@ mod tests {
             let (mut active, queued) = make(action);
             let mut plan = PlaybackPlan::new(3);
             plan.repeat = repeat;
-            assert_eq!(arbitrate_natural_eof(&mut active, 5, &grant, 6, at(20)),
-                (true, None), "an admitted manual press still gets first refusal");
+            assert_eq!(active.arbitrate_natural_eof(5, &grant, 6, at(20)),
+                (NaturalEofAction::DeferSkip, None), "an admitted manual press still gets first refusal");
             let ticket = active.consume_pending(queued, at(30)).unwrap();
             assert!(active.reject_skip_preflight(5, &grant, ticket, at(40)));
             assert!(active.worker_readback(5, &grant, None, at(45)));
             assert_eq!(active.pending, Some(ticket), "absent playback alone is not EOF");
-            assert_eq!(arbitrate_natural_eof(&mut active, 5, &grant, 6, at(50)), (false, None));
+            assert_eq!(active.arbitrate_natural_eof(5, &grant, 6, at(50)), (NaturalEofAction::Advance { start_paused: false }, None));
             assert_eq!(active.pending, None, "terminal readback retires the refused press");
             assert_eq!(plan.after(PlaybackIntent::Album, 2), expected);
             if expected.is_some() {
@@ -2627,7 +2627,7 @@ mod tests {
             }
             publish(&mut active, 7, at(60));
             assert!(active.consume_pending(queued, at(61)).is_none());
-            assert_eq!(arbitrate_natural_eof(&mut active, 5, &grant, 6, at(62)), (false, None));
+            assert_eq!(active.arbitrate_natural_eof(5, &grant, 6, at(62)), (NaturalEofAction::Stop, None));
             assert!(active.published_view_at(at(63)).is_some_and(|v| v.generation == 7));
         }
 
@@ -2636,15 +2636,15 @@ mod tests {
         assert!(active.reject_skip_preflight(5, &grant, ticket, at(40)));
         let mut other_grant = grant.clone();
         other_grant.app_id += 1;
-        assert_eq!(arbitrate_natural_eof(&mut active, 8, &grant, 6, at(50)), (false, None));
-        assert_eq!(arbitrate_natural_eof(&mut active, 5, &other_grant, 6, at(50)), (false, None));
-        assert_eq!(arbitrate_natural_eof(&mut active, 5, &grant, 7, at(50)), (false, None));
+        assert_eq!(active.arbitrate_natural_eof(8, &grant, 6, at(50)), (NaturalEofAction::Stop, None));
+        assert_eq!(active.arbitrate_natural_eof(5, &other_grant, 6, at(50)), (NaturalEofAction::Stop, None));
+        assert_eq!(active.arbitrate_natural_eof(5, &grant, 7, at(50)), (NaturalEofAction::Stop, None));
         assert_eq!(active.pending, Some(ticket));
 
         let (mut handed_off, queued) = make(Transport::Next);
         let started = handed_off.consume_pending(queued, at(30)).unwrap();
         assert!(handed_off.close_readback(6));
-        assert_eq!(arbitrate_natural_eof(&mut handed_off, 5, &grant, 6, at(50)), (false, None));
+        assert_eq!(handed_off.arbitrate_natural_eof(5, &grant, 6, at(50)), (NaturalEofAction::Advance { start_paused: false }, None));
         assert_eq!(handed_off.pending, Some(started), "handoff can never replay the old player");
     }
 
