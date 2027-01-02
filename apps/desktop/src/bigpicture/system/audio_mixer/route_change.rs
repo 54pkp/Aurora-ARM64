@@ -279,4 +279,63 @@ mod tests {
             assert_eq!(baseline[1].observed_pulse_volume(), Some(38));
         }
     }
+
+    #[test]
+    fn m52f_twin_game_late_gain_route_replacement_and_fresh_mute() {
+        // Same visible title/binary but separate native inputs and process
+        // births. Re-use one numeric input after a game/default-sink handoff.
+        // An old captured success cannot hide the independently observed loss.
+        use super::super::{parse_pulse_stream_sample, set_stream_mute};
+        use std::time::Duration;
+        let raw = |id: u32, pid: u32, serial: u64, sink: u32, game: u32, gain: u8, mute: bool| {
+            let native = u32::from(gain) * 65536 / 100;
+            let mute = if mute { "yes" } else { "no" };
+            format!("Sink Input #{id}\nSink: {sink}\nMute: {mute}\nChannel Map: mono\nVolume: mono: {native} / {gain}% / 0 dB\nProperties:\n\t\tapplication.name = \"Twin\"\n\t\tapplication.process.binary = \"player\"\n\t\tsteam.app_id = \"{game}\"\n\t\tpipewire.sec.pid = \"{pid}\"\n\t\tobject.serial = \"{serial}\"\n")
+        };
+        let peer = raw(42, 20, 75, 11, 99, 25, true);
+        let observe = |own: String, sink_serial: u64| {
+            let mut sample = parse_pulse_stream_sample(&format!("{own}{peer}"));
+            for row in &mut sample.streams {
+                let r = row.pulse_receipt.as_mut().expect("valid synthetic Pulse row");
+                r.track_owner = Some(PulseTrackOwner {
+                    daemon_cookie: 7,
+                    process_start: 100 + u64::from(r.process_pid.unwrap()),
+                    sink_serial: if r.sink == 9 { sink_serial } else { 502 },
+                });
+            }
+            sample
+        };
+        let old = observe(raw(41, 19, 74, 9, 42, 50, false), 501);
+        let old_confirm = observe(raw(41, 19, 74, 9, 42, 75, false), 501);
+        let fresh = observe(raw(41, 21, 87, 9, 77, 75, false), 900);
+        assert_eq!(old.streams[0].app_name, fresh.streams[0].app_name);
+        assert_eq!(old.streams[0].binary_name, fresh.streams[0].binary_name);
+        assert_eq!(old.streams[0].stream_id, fresh.streams[0].stream_id);
+        assert!(!lost_proven_tracks(&old.streams, &old_confirm.streams).any());
+        let lost = lost_proven_tracks(&old_confirm.streams, &fresh.streams);
+        assert_eq!(lost.lost_ids, BTreeSet::from([41]));
+        assert!(!lost.unparseable);
+        assert!(!old_confirm.streams[0].pulse_receipt.unwrap().same_track(fresh.streams[0].pulse_receipt.unwrap()));
+        assert!(old_confirm.streams[1].pulse_receipt.unwrap().same_track(fresh.streams[1].pulse_receipt.unwrap()));
+        let first = Instant::now();
+        let later = first + Duration::from_millis(1);
+        assert!(superseded_output_observation(Some(later), Some(first)));
+        assert!(!superseded_output_observation(Some(first), Some(later)));
+
+        let (cmd, _) = fresh.gains["41"].command("41", 25, 100).unwrap();
+        assert_eq!(cmd.args, ["set-sink-input-volume", "41", "16384"]);
+        let adjusted = observe(raw(41, 21, 87, 9, 77, 25, false), 900);
+        let muted = observe(raw(41, 21, 87, 9, 77, 25, true), 900);
+        let restored = observe(raw(41, 21, 87, 9, 77, 25, false), 900);
+        assert_eq!(set_stream_mute("41", true).unwrap().args, ["set-sink-input-mute", "41", "1"]);
+        assert_eq!(set_stream_mute("41", false).unwrap().args, ["set-sink-input-mute", "41", "0"]);
+        for pair in [(&fresh, &adjusted), (&adjusted, &muted), (&muted, &restored)] {
+            assert!(!lost_proven_tracks(&pair.0.streams, &pair.1.streams).any());
+            assert_eq!(pair.1.streams[1].observed_pulse_volume(), Some(25));
+            assert_eq!(pair.1.streams[1].observed_pulse_mute(), Some(true));
+        }
+        assert_eq!(muted.streams[0].observed_pulse_volume(), Some(25));
+        assert_eq!(muted.streams[0].observed_pulse_mute(), Some(true));
+        assert_eq!(restored.streams[0].observed_pulse_mute(), Some(false));
+    }
 }

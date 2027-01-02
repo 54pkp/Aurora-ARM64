@@ -2021,9 +2021,21 @@ fn detail_download_issue_subtitle(action: MainAction) -> Option<&'static str> {
     }
 }
 
-/// Extract a sanitized missing saved compatibility tool name from a cached
-/// launch-mode preview error (`G02a.06`).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn fallback_launch_preview_visible(bp: &BigPicture, ui: &Ui, f: &Frame, id: AppId, target: GameButton) -> bool {
+    bp.page() == Page::Game(id) && target == GameButton::Normal
+        && !bp.in_game() && !f.app.demo && !f.app.exiting
+        && ui.is_visible() && ui.is_enabled() && ui.opacity() >= 0.99
+        && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+        && !bp.launch_dialog && bp.menu.is_none() && bp.quick_access.is_none()
+        && bp.game_gear_menu.is_none() && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+        && !bp.cloud_conflict.is_open() && !f.app.overlay.is_visible()
+        && super::handoff::focused(ui.ctx())
+}
+
+/// Extract a sanitized missing saved compatibility tool name for display
+/// only. Use the exact, untrimmed observed pin for a checked reset.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn detect_missing_compat_tool(mode: Option<&client::LaunchMode>) -> Option<String> {
     let client::LaunchMode::NoSteam { reason } = mode? else {
         return None;
@@ -18150,80 +18162,77 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         super::identity::request_family_display_at(ui.ctx(), wake);
     }
 
-    if client::STANDALONE_ARM && !f.app.demo
-        && let Some(game) = &installed
-        && let Some(app) = f.app.state.apps.as_ref().and_then(|apps| apps.get(&id)).filter(|app| !app.is_dlc())
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
-        // The same installation as Library::run_main_action. Never wait for a filesystem scan here.
-        let mode = client::launch_mode_peek(app, &game.install_dir);
-        let hint = crate::builtin::library::launch_hint::preview(mode.as_ref());
-        let text = format!("{} · {}", t!("Launch preview"), hint);
-        let note = paint::wrapped(ui.painter(), pos2(left, y), &text, w::font(20.0 * s), f.t.text_dim, right - left, usize::MAX);
-        y = note.bottom() + 18.0 * s;
-        #[cfg(target_os = "linux")]
-        if let Some(missing_tool) = detect_missing_compat_tool(mode.as_ref())
-            && !bp.in_game()
-            && f.app.state.launching.is_none()
-            && f.app.state.playing.is_none()
+        use crate::builtin::library::launch_hint;
+        const SURFACE: &str = "fallback-detail";
+        let visible = !copy_unavailable && fallback_launch_preview_visible(bp, ui, f, id, target);
+        if let Some(observed) = launch_hint::observe_legacy_preview(ui, SURFACE, bp.page_focus_epoch,
+            &f.app.state, &f.app.local, id, installed.as_ref(), action, visible, true)
+            && let Some(game) = &installed
         {
-            let reset_key = Id::unique(("bp-game-reset-compat", f.app.state.steam_id, id));
-            let reset_rect = Rect::from_min_size(
-                pos2(left, y),
-                vec2((right - left).min(950.0 * s), (56.0 * s).max(44.0)),
-            );
-            let reset_hit = compact_row(
-                bp,
-                ui,
-                f,
-                reset_key,
-                reset_rect,
-                icons::REFRESH,
-                t!("Reset compatibility preference"),
-                &missing_tool,
-            );
-            y = reset_rect.bottom() + 16.0 * s;
-            if reset_hit.activated
-                && ui.is_enabled()
-                && !bp.launch_dialog
-                && bp.menu.is_none()
-                && bp.quick_access.is_none()
-                && super::handoff::focused(ui.ctx())
+            let sample = observed.fresh_sample();
+            let hint = launch_hint::legacy_preview_text(sample);
+            let text = format!("{} \u{2014} {}", t!("Launch preview"), hint);
+            let note = paint::wrapped(ui.painter(), pos2(left, y), &text, w::font(20.0 * s), f.t.text_dim, right - left, usize::MAX);
+            y = note.bottom() + 18.0 * s;
+            if let Some((expires, mode, Some(pin))) = sample
+                && let Some(label) = detect_missing_compat_tool(Some(mode))
             {
-                match client::runtime_config::set_compat_tool(id, None) {
-                    Ok(_) => {
-                        bp.compat_cache = None;
-                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                // A replacement observation, login or copy must not inherit a
+                // press from the previous Reset row.
+                let reset_key = Id::unique(("bp-game-reset-compat", bp.page_focus_epoch,
+                    f.app.state.steam_id, f.app.state.launch_epoch, id, &game.library,
+                    &game.install_dir, expires, pin));
+                let reset_rect = Rect::from_min_size(pos2(left, y),
+                    vec2((right - left).min(950.0 * s), (56.0 * s).max(44.0)));
+                let hit = compact_row(bp, ui, f, reset_key, reset_rect, icons::REFRESH,
+                    t!("Reset compatibility preference"), &label);
+                y = reset_rect.bottom() + 16.0 * s;
+                if hit.activated {
+                    let current = || {
+                        let scope = fallback_launch_preview_visible(bp, ui, f, id, target)
+                            && bp.installation(f.app, id).is_some_and(|selected| launch_hint::same_legacy_copy(game, selected))
+                            && launch_hint::legacy_preview_eligible(&f.app.state, &f.app.local, id, game, action)
+                            && f.app.local.scanned_library(&game.library).is_ok();
+                        launch_hint::legacy_reset_current(scope, std::time::Instant::now(), *expires,
+                            observed.preferences, client::preferences_revision())
+                    };
+                    if current() {
+                        // Compare the EXACT saved key and recheck the UI/copy
+                        // inside the existing checked edit, not the display label.
+                        match client::runtime_config::set_compat_tool_if_current_with_registration(
+                            id, Some(pin.as_str()), None, None, || current()
+                                && f.app.local.scanned_library(&game.library).is_ok_and(|volume|
+                                    volume.check_launch(&game.install_dir).is_ok()))
                         {
-                            client::odin_display::forget_launch_preview(id, &game.install_dir);
-                            bp.odin_display_cache = None;
+                            Ok(_) => {
+                                launch_hint::retire_legacy_preview(ui, SURFACE);
+                                client::odin_display::forget_launch_preview(id, &game.install_dir);
+                                bp.compat_cache = None;
+                                bp.odin_display_cache = None;
+                                f.actions.push(Action::Toast(t!("Reset compatibility preference").into()));
+                                ui.ctx().request_repaint();
+                            }
+                            Err(err) => f.actions.push(Action::Toast(compat_tool_save_error(&err))),
                         }
-                        let _ = client::launch_mode_peek(app, &game.install_dir);
-                        f.actions.push(Action::Toast(t!("Reset compatibility preference").into()));
-                        ui.ctx().request_repaint();
-                    }
-                    Err(err) => {
-                        f.actions.push(Action::Toast(compat_tool_save_error(&err)));
                     }
                 }
             }
-        }
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if action == MainAction::Play && !bp.in_game() && f.app.state.launching.is_none() && f.app.state.playing.is_none() {
-            // An external library or a missing tool can return while the cached
-            // preview still reports the previous failure. Never retry Play here.
-            let key = Id::unique(("bp-check-launch", f.app.state.steam_id, id, &game.install_dir));
+
+            // Refresh is a new observation of this exact copy, never Retry/Play.
+            let key = Id::unique(("bp-check-launch", f.app.state.steam_id, f.app.state.launch_epoch,
+                bp.page_focus_epoch, id, &game.library, &game.install_dir));
             let rect = Rect::from_min_size(pos2(left, y), vec2((right - left).min(950.0 * s), 56.0 * s));
             let hit = compact_row(bp, ui, f, key, rect, icons::REFRESH, t!("Refresh launch preview without starting"), "");
             y = rect.bottom() + 16.0 * s;
-            if hit.activated && ui.is_enabled() && !bp.launch_dialog && bp.menu.is_none() && bp.quick_access.is_none()
-                && super::handoff::focused(ui.ctx())
-            {
+            if hit.activated && fallback_launch_preview_visible(bp, ui, f, id, target) {
+                launch_hint::retire_legacy_preview(ui, SURFACE);
                 client::odin_display::forget_launch_preview(id, &game.install_dir);
                 bp.compat_cache = None;
                 bp.odin_display_cache = None;
-                // Start the same bounded preview read now. One deferred paint
-                // lets idle pages pick up the result without a polling loop.
-                let _ = client::launch_mode_peek(app, &game.install_dir);
+                let _ = launch_hint::observe_legacy_preview(ui, SURFACE, bp.page_focus_epoch,
+                    &f.app.state, &f.app.local, id, Some(game), action, true, true);
                 f.actions.push(Action::Toast(t!("Launch preview refreshed").into()));
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
             }

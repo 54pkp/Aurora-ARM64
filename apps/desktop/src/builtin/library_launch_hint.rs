@@ -6,6 +6,160 @@ pub(crate) fn preview(mode: Option<&LaunchMode>) -> String {
     preview_for_surface(mode, false)
 }
 
+pub(crate) type LegacyModeSample = (std::time::Instant, LaunchMode, Option<String>);
+
+#[derive(Clone, PartialEq, Eq)]
+struct LegacyPreviewBinding {
+    owner: model::SteamId,
+    login: u64,
+    catalog: u64,
+    visit: u64,
+    app: model::AppId,
+    library: std::path::PathBuf,
+    dir: std::path::PathBuf,
+    updated: Option<u64>,
+    preferences: u64,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    scan: u64,
+}
+
+#[derive(Clone)]
+struct LegacyPreviewVisit {
+    binding: LegacyPreviewBinding,
+    frame: u64,
+    ticket: std::sync::Arc<()>,
+}
+
+pub(crate) struct LegacyPreview {
+    sample: Option<LegacyModeSample>,
+    pub(crate) preferences: u64,
+}
+
+impl LegacyPreview {
+    pub(crate) fn fresh_sample(&self) -> Option<&LegacyModeSample> {
+        self.sample.as_ref().filter(|(expires, _, _)| {
+            std::time::Instant::now() < *expires && self.preferences == client::preferences_revision()
+        })
+    }
+}
+
+fn legacy_preview_key(ui: &egui::Ui, surface: &'static str) -> egui::Id {
+    egui::Id::unique(("legacy-current-copy-launch-preview", ui.ctx().viewport_id(), surface))
+}
+
+pub(crate) fn retire_legacy_preview(ui: &egui::Ui, surface: &'static str) {
+    if ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard() {
+        let key = legacy_preview_key(ui, surface);
+        ui.ctx().data_mut(|data| data.remove::<LegacyPreviewVisit>(key));
+    }
+}
+
+fn legacy_visit_ticket(
+    old: Option<LegacyPreviewVisit>, binding: LegacyPreviewBinding, frame: u64,
+) -> LegacyPreviewVisit {
+    let ticket = old.filter(|prior| prior.binding == binding
+        && (prior.frame == frame || prior.frame.checked_add(1) == Some(frame)))
+        .map_or_else(|| std::sync::Arc::new(()), |prior| prior.ticket);
+    LegacyPreviewVisit { binding, frame, ticket }
+}
+
+pub(crate) fn same_legacy_copy(a: &model::InstalledGame, b: &model::InstalledGame) -> bool {
+    a.app_id == b.app_id && a.library == b.library && a.install_dir == b.install_dir
+        && a.last_updated == b.last_updated && a.state == b.state
+}
+
+fn unique_legacy_copy(copy: &model::InstalledGame, rows: &[model::InstalledGame]) -> bool {
+    let mut matches = rows.iter().filter(|row| row.app_id == copy.app_id
+        && (row.library == copy.library || row.install_dir == copy.install_dir));
+    matches.next().is_some_and(|row| same_legacy_copy(copy, row)) && matches.next().is_none()
+}
+
+pub(crate) fn legacy_preview_eligible(
+    state: &client::State, local: &local::LocalState, id: model::AppId,
+    copy: &model::InstalledGame, action: super::MainAction,
+) -> bool {
+    if action != super::MainAction::Play || copy.app_id != id
+        || copy.state != model::InstallState::Installed || state.account == "demo"
+        || state.phase != client::state::Phase::LoggedIn || !state.has_current_catalog_license(id)
+        || state.playing.is_some() || state.launching.is_some()
+        || model::art::is_shortcut_app_id(id)
+        || super::family_launch_block(state, id).is_some()
+        || matches!(state.current_cloud_presentation(id), Some(
+            client::state::CurrentCloudPresentation::Syncing | client::state::CurrentCloudPresentation::Conflict))
+    {
+        return false;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { local.incomplete_scans.is_empty() && unique_legacy_copy(copy, &local.installations) }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { unique_legacy_copy(copy, &local.games) }
+}
+
+pub(crate) fn observe_legacy_preview(
+    ui: &egui::Ui, surface: &'static str, visit: u64, state: &client::State, local: &local::LocalState,
+    id: model::AppId, copy: Option<&model::InstalledGame>, action: super::MainAction,
+    visible: bool, offer_reset: bool,
+) -> Option<LegacyPreview> {
+    let ctx = ui.ctx();
+    if ctx.current_pass_index() != 0 || ctx.will_discard() { return None; }
+    let Some((copy, app)) = copy.filter(|copy| visible && ui.is_visible() && ui.is_enabled()
+        && ctx.viewport_id() == egui::ViewportId::ROOT && legacy_preview_eligible(state, local, id, copy, action))
+        .zip(state.apps.as_ref().and_then(|apps| apps.get(&id)).filter(|app| app.app_id == id && !app.is_dlc()))
+    else {
+        retire_legacy_preview(ui, surface);
+        return None;
+    };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let Ok(volume) = local.scanned_library(&copy.library) else {
+        retire_legacy_preview(ui, surface);
+        return None;
+    };
+    let preferences = client::preferences_revision();
+    let binding = LegacyPreviewBinding {
+        owner: state.steam_id, login: state.launch_epoch,
+        catalog: state.current_catalog_license.as_ref().map_or(0, |row| row.turn),
+        visit, app: id, library: copy.library.clone(), dir: copy.install_dir.clone(),
+        updated: copy.last_updated, preferences,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        scan: local.scanned_volume_gen,
+    };
+    let key = legacy_preview_key(ui, surface);
+    let frame = ctx.cumulative_frame_nr();
+    let ticket = ctx.data_mut(|data| {
+        let next = legacy_visit_ticket(data.get_temp(key), binding, frame);
+        let ticket = next.ticket.clone();
+        data.insert_temp(key, next);
+        ticket
+    });
+    let sample = LaunchMode::peek_fresh_copy(app, copy,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))] &volume,
+        &ticket, offer_reset);
+    // No probe or wait on the render thread; re-evaluate cold and aged results
+    // only while the eligible source is drawn.
+    let wake = sample.as_ref().map_or(std::time::Duration::from_millis(200),
+        |(expires, _, _)| expires.saturating_duration_since(std::time::Instant::now()));
+    ctx.request_repaint_after(wake);
+    Some(LegacyPreview { sample, preferences })
+}
+
+pub(crate) fn legacy_preview_text(sample: Option<&LegacyModeSample>) -> String {
+    if let Some((_, LaunchMode::NoSteam { reason }, None)) = sample
+        && client::missing_compat_tool_name(reason).is_some()
+    {
+        // Do not advertise an Automatic reset without an observed per-game pin.
+        return t!("The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility.").to_owned();
+    }
+    preview(sample.map(|(_, mode, _)| mode))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn legacy_reset_current(
+    same_scope: bool, now: std::time::Instant, expires: std::time::Instant,
+    preferences: u64, live_preferences: u64,
+) -> bool {
+    same_scope && now < expires && preferences == live_preferences
+}
+
 fn preview_for_surface(mode: Option<&LaunchMode>, detail: bool) -> String {
     match mode {
         Some(LaunchMode::OfficialSteam { anti_cheat }) => {
@@ -176,6 +330,52 @@ fn pending() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m52f_legacy_visit_retires_on_copy_owner_catalog_or_frame_change() {
+        use std::sync::Arc;
+        let binding = LegacyPreviewBinding {
+            owner: 7, login: 2, catalog: 9, visit: 1, app: 42,
+            library: "/fixture/first".into(), dir: "/fixture/first/game".into(),
+            updated: Some(10), preferences: 1,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            scan: 3,
+        };
+        let first = legacy_visit_ticket(None, binding.clone(), 20);
+        let next = legacy_visit_ticket(Some(first.clone()), binding.clone(), 21);
+        assert!(Arc::ptr_eq(&first.ticket, &next.ticket));
+        let gap = legacy_visit_ticket(Some(first.clone()), binding.clone(), 22);
+        assert!(!Arc::ptr_eq(&first.ticket, &gap.ticket));
+        for other in [
+            LegacyPreviewBinding { dir: "/fixture/first/other".into(), ..binding.clone() },
+            LegacyPreviewBinding { library: "/fixture/next".into(), ..binding.clone() },
+            LegacyPreviewBinding { owner: 8, ..binding.clone() },
+            LegacyPreviewBinding { login: 3, ..binding.clone() },
+            LegacyPreviewBinding { catalog: 10, ..binding.clone() },
+            LegacyPreviewBinding { preferences: 2, ..binding.clone() },
+            LegacyPreviewBinding { visit: 2, ..binding.clone() },
+        ] {
+            let changed = legacy_visit_ticket(Some(first.clone()), other, 21);
+            assert!(!Arc::ptr_eq(&first.ticket, &changed.ticket));
+        }
+    }
+
+    #[test]
+    fn m52f_fallback_reset_dies_at_expiry_and_requires_exact_scope() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let expiry = now + Duration::from_secs(1);
+        assert!(legacy_reset_current(true, now, expiry, 4, 4));
+        assert!(!legacy_reset_current(true, expiry, expiry, 4, 4));
+        assert!(!legacy_reset_current(false, now, expiry, 4, 4));
+        assert!(!legacy_reset_current(true, now, expiry, 4, 5));
+        let mode = LaunchMode::NoSteam { reason: client::format_missing_compat_tool("Fixture-Pin") };
+        let unbound = (expiry, mode.clone(), None);
+        let bound = (expiry, mode, Some("Fixture-Pin".to_owned()));
+        assert!(!legacy_preview_text(Some(&unbound)).contains("Fixture-Pin"));
+        assert!(legacy_preview_text(Some(&bound)).contains("Fixture-Pin"));
+        assert!(!legacy_preview_text(None).contains("Fixture-Pin"));
+    }
 
     #[test]
     fn m35t_update_preview_does_not_advertise_a_ready_route() {

@@ -887,12 +887,15 @@ impl FlowBlock {
 #[derive(Clone)]
 pub(super) struct ArticleFlow {
     scope:Id,frame:u64,blocks:Vec<FlowBlock>,
+    // When the positional index is full, retain only the actual last
+    // measured block separately. The capped index is not an end witness.
+    overflow_tail: Option<FlowBlock>,
     scroll_end: Option<f32>,
     forward_end: bool,
     language: Option<&'static str>,
 }
 impl ArticleFlow {
-    pub(super) fn new(scope:Id,frame:u64)->Self{Self{scope,frame,blocks:Vec::new(),scroll_end:None,forward_end:false,language:None}}
+    pub(super) fn new(scope:Id,frame:u64)->Self{Self{scope,frame,blocks:Vec::new(),overflow_tail:None,scroll_end:None,forward_end:false,language:None}}
     pub(super) fn reader_language(&mut self, language: &'static str) {
         self.language = Some(language);
     }
@@ -912,7 +915,10 @@ impl ArticleFlow {
         if self.scope != old.scope || self.frame <= old.frame {
             return None;
         }
-        let (last, previous_last) = (self.blocks.last()?, old.blocks.last()?);
+        let (last, previous_last) = (
+            self.overflow_tail.as_ref().or_else(|| self.blocks.last())?,
+            old.overflow_tail.as_ref().or_else(|| old.blocks.last())?,
+        );
         let same_end = if self.locale_changed(old) {
             // This also checks that the last block is the same parallel slot
             // (or the same non-text resource), not merely the same last words.
@@ -950,8 +956,8 @@ impl ArticleFlow {
     }
     fn parallel_text(&mut self,id:Id,role:Id,start:f32,galley:Arc<egui::Galley>){
         let end=start+galley.size().y;
-        if start.is_finite() && end.is_finite() && end>start && self.blocks.len()<1024 {
-            self.blocks.push(FlowBlock{id,start,end,galley:Some(galley),relative:false,parallel:Some(role)});
+        if start.is_finite() && end.is_finite() && end>start {
+            self.record_block(FlowBlock{id,start,end,galley:Some(galley),relative:false,parallel:Some(role)});
         }
     }
     pub(super) fn extent(&mut self,id:Id,start:f32,end:f32){
@@ -964,8 +970,15 @@ impl ArticleFlow {
         self.extent_kind(id,start,end,true);
     }
     fn extent_kind(&mut self,id:Id,start:f32,end:f32,relative:bool){
-        if start.is_finite() && end.is_finite() && end>start && self.blocks.len()<1024 {
-            self.blocks.push(FlowBlock{id,start,end,galley:None,relative,parallel:None});
+        if start.is_finite() && end.is_finite() && end>start {
+            self.record_block(FlowBlock{id,start,end,galley:None,relative,parallel:None});
+        }
+    }
+    fn record_block(&mut self, block: FlowBlock) {
+        if self.blocks.len() < 1024 {
+            self.blocks.push(block);
+        } else {
+            self.overflow_tail = Some(block);
         }
     }
     pub(super) fn delta(&self,old:&Self,scroll:f32)->Option<f32> {
@@ -1646,6 +1659,106 @@ fn w52_feed_gallery_keeps_zoom_available_before_the_photo_enters_view() {
     assert!(state.apply(Larger, &images, consult));
     assert!(!state.enabled(Larger, &images, false));
 }
+
+
+#[cfg(test)]
+#[test]
+fn m52d_news_tail_receipt_uses_actual_final_block_beyond_anchor_budget() {
+    let ctx = egui::Context::default();
+    let view = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 280.0));
+    let scope = Id::new(("synthetic-home-news", 42_u64, 7_u32, "gid", 123_u64));
+    let mut observed = None;
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+        let draw = |frame, width: f32, size: f32, tail: &str, other: bool| {
+            let key = if other { scope.with("different-visit") } else { scope };
+            let mut flow = ArticleFlow::new(key, frame);
+            flow.reader_language("english");
+            let font = egui::FontId::proportional(size);
+            let mut y = 12.0;
+            // The production external reader uses (block type, ordinal)
+            // in the exact article/visit scope for each measured paragraph.
+            for ordinal in 0..1024 {
+                let galley = reader_galley(ui.painter(), "Prelude.", font.clone(), Color32::WHITE, width);
+                flow.text(key.with(("paragraph", ordinal, false)), y, galley.clone());
+                y += galley.size().y + 16.0;
+            }
+            if !tail.is_empty() {
+                let galley = reader_galley(ui.painter(), tail, font.clone(), Color32::WHITE, width);
+                flow.text(key.with(("paragraph", 1024, false)), y, galley.clone());
+                y += galley.size().y + 16.0;
+            }
+            flow.set_home_view_end(y + 40.0, view.height());
+            flow
+        };
+        let old = draw(1, 480.0, 18.0, "", false);
+        let added = draw(2, 480.0, 18.0, &"Unread new paragraph. ".repeat(300), false);
+        let old_end = old.scroll_end.unwrap();
+        let new_end = added.scroll_end.unwrap();
+        let same_layout = draw(3, 480.0, 18.0, "", false);
+        let resized = draw(4, 240.0, 27.0, &"Unread new paragraph. ".repeat(300), false);
+        let changed = draw(5, 240.0, 27.0, &"Different final paragraph. ".repeat(250), false);
+        let other = draw(6, 240.0, 27.0, &"Unread new paragraph. ".repeat(300), true);
+        observed = Some((
+            old_end, new_end, added.settled_end(&old, old_end, old_end),
+            added.forward_end(&old, old_end - 12.0, old_end + 20.0),
+            added.reflow_scroll(&old, old_end, old_end),
+            same_layout.settled_end(&old, old_end, old_end),
+            resized.settled_end(&added, new_end, new_end), resized.scroll_end.unwrap(),
+            changed.settled_end(&added, new_end, new_end),
+            changed.forward_end(&added, new_end - 12.0, new_end + 20.0),
+            other.settled_end(&added, new_end, new_end),
+            old.blocks.len(), added.blocks.len(), resized.blocks.len(),
+        ));
+    });
+    crate::test_textures::finish_frame(&ctx, &mut out);
+    let (old_end, new_end, stale_settled, stale_forward, mapped, same, resized, resized_end,
+        replaced_tail, replaced_pending, wrong_visit, old_len, added_len, resized_len) = observed.unwrap();
+    assert!(new_end > old_end && resized_end > new_end);
+    assert_eq!((old_len, added_len, resized_len), (1024, 1024, 1024),
+        "the positional anchor budget remains bounded");
+    assert_eq!(stale_settled, None, "appending unread paragraphs above the cap must not finish the new article");
+    assert_eq!(stale_forward, None, "queued Down is not the new article's end proof");
+    assert_eq!(mapped, None, "unchanged earlier position stays put, not a jump over unread text");
+    assert_eq!(same, Some(old_end), "exactly 1024 blocks is a valid terminal witness");
+    assert_eq!(resized, Some(resized_end), "same true tail still follows real reflow beyond the cap");
+    assert_eq!(replaced_tail, None);
+    assert_eq!(replaced_pending, None);
+    assert_eq!(wrong_visit, None);
+}
+
+#[cfg(test)]
+#[test]
+fn m52d_news_bounded_index_keeps_actual_final_media_witness() {
+    let scope = Id::new(("synthetic-home-reader", 42_u64, 12_u32, "same-gid", 81_u64));
+    let draw = |frame, scale: f32, video: &str, appended: bool| {
+        let mut flow = ArticleFlow::new(scope, frame);
+        for ordinal in 0..1024 {
+            let y = ordinal as f32 * 40.0 * scale;
+            flow.extent(scope.with(("paragraph", ordinal)), y, y + 32.0 * scale);
+        }
+        let y = 1024.0 * 40.0 * scale;
+        flow.card_extent(scope.with(("video", 1024, video)), y, y + 400.0 * scale);
+        let mut end = y + 400.0 * scale;
+        if appended {
+            flow.image_extent(scope.with(("image", 1025, "new-image")), end + 20.0, end + 900.0);
+            end += 900.0;
+        }
+        flow.set_home_view_end(end + 40.0, 280.0);
+        flow
+    };
+    let old = draw(1, 1.0, "original", false);
+    let old_end = old.scroll_end.unwrap();
+    let resized = draw(2, 1.5, "original", false);
+    let new_end = resized.scroll_end.unwrap();
+    assert_eq!(resized.reflow_scroll(&old, old_end, old_end), Some((new_end, new_end)));
+    let different = draw(3, 1.5, "replacement", false);
+    let appended = draw(4, 1.5, "original", true);
+    for wrong in [&different, &appended] {
+        assert_eq!(wrong.settled_end(&old, old_end, old_end), None);
+        assert_eq!(wrong.forward_end(&old, old_end - 60.0, old_end + 20.0), None);
+    }
+}
+
 
 #[cfg(test)]
 #[test]

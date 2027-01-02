@@ -4874,6 +4874,7 @@ struct LibraryGridReflowWitness {
     source: Id,
     source_app: AppId,
     ordinal: usize,
+    count: usize,
 }
 
 impl LibraryGridReflowWitness {
@@ -4891,6 +4892,41 @@ impl LibraryGridReflowWitness {
             || plan.app_ids.get(self.ordinal) != Some(&self.source_app)
         { return None; }
         Some((self.source, self.ordinal))
+    }
+
+    fn restore_direction_source(self, geometry: LibraryGridReflowGeometry, plan: &LibraryGridPlan,
+        proposed: Option<Id>, moved: bool, pointer_owned: bool, direction_source: Option<(Id, Place)>)
+        -> Option<(Id, usize)>
+    {
+        if plan.ids.len() >= self.count {
+            return self.restore_source(geometry, plan, proposed, moved, pointer_owned);
+        }
+        // Filter/removal can move the exact old source to a new ordinal while
+        // the tentative neighbour was resolved against the previous graph.
+        // Unlike an arbitrary reorder, a shrinking projection can retain this
+        // source only with an actual Page-direction witness from Focus::begin.
+        // The old tentative destination need not survive the filter.
+        if !moved || pointer_owned || proposed.is_none_or(|id| id == self.source)
+            || direction_source != Some((self.source, Place::Page))
+            || geometry.viewport != self.geometry.viewport
+            || geometry.frame.checked_sub(1) != Some(self.geometry.frame)
+        {
+            return None;
+        }
+        let index = plan.index_of(self.source)?;
+        if plan.app_ids.get(index) != Some(&self.source_app) {
+            return None;
+        }
+        // Never inherit a producer's ambiguous duplicate row. This bounded
+        // identity check occurs only on a shrinking, direction-owned frame;
+        // the normal cached repaint and cover loader are unchanged.
+        if plan.ids.iter().zip(&plan.app_ids)
+            .filter(|(id, app)| **id == self.source || **app == self.source_app)
+            .take(2).count() != 1
+        {
+            return None;
+        }
+        Some((self.source, index))
     }
 }
 
@@ -5771,7 +5807,8 @@ fn draw_capsule_grid(
                 && old.matches(scope, model.active_tab, collection))?;
             let witness = old.reflow?;
             if old.focused.map(|(id, _)| id) != Some(witness.source) { return None; }
-            witness.restore_source(geometry, &plan, bp.focus.current, bp.focus.moved, bp.focus.by_pointer)
+            witness.restore_direction_source(geometry, &plan, bp.focus.current, bp.focus.moved,
+                bp.focus.by_pointer, bp.focus.direction_source())
         })
     } else { None };
     if let Some((source, _)) = reflow_source {
@@ -6275,7 +6312,7 @@ fn draw_capsule_grid(
         let anchor = index.and_then(|index| super::super::screens::library_search::GridAnchor::at(
             index, ids.len(), |i| ids[i]));
         let reflow = reflow_geometry.zip(index).map(|(geometry, ordinal)| LibraryGridReflowWitness {
-            geometry, ordinal, source: ids[ordinal], source_app: plan.app_ids[ordinal],
+            geometry, ordinal, count: ids.len(), source: ids[ordinal], source_app: plan.app_ids[ordinal],
         });
         ui.ctx().data_mut(|data| data.insert_temp(observation_key, LibraryGridFocusObservation {
             scope, tab: model.active_tab, collection: collection.cloned(),
@@ -10139,7 +10176,7 @@ mod tests {
         let source = model.games[0].focus_id;
         let wrong = model.games[6].focus_id;
         let witness = LibraryGridReflowWitness { geometry: old, source,
-            source_app: model.games[0].app_id, ordinal: 0 };
+            source_app: model.games[0].app_id, ordinal: 0, count: model.games.len() };
         let build = |m: &LibraryModel| LibraryGridPlan::build(m, new_metrics.cols,
             new_metrics.card_h + new_metrics.row_gap, None, false, None, None);
         let plan = build(&model);
@@ -10157,6 +10194,183 @@ mod tests {
         model.games.swap(0, 1);
         model.games[0].app_id += 1;
         assert_eq!(witness.restore_source(new, &build(&model), Some(wrong), true, false), None);
+    }
+
+
+    #[test]
+    fn m52d_direction_shrink_keeps_exact_app_at_new_ordinal() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 964.0));
+        let (mut model, _, _) = multirow_fixture(view);
+        let seed = model.games[0].clone();
+        model.games = (0..1000).map(|n| {
+            let app_id = 8_200_000 + n;
+            LibraryCapsuleItem { app_id, focus_id: Id::new(("m52d", app_id)), ..seed.clone() }
+        }).collect();
+        let old_metrics = compute_library_grid_metrics(view, 1.5);
+        let new_metrics = compute_library_grid_metrics(view, 1.15);
+        let old = LibraryGridReflowGeometry { frame: 5, viewport: egui::ViewportId::ROOT,
+            metrics: old_metrics, left: old_metrics.gutter, clip: view };
+        let new = LibraryGridReflowGeometry { frame: 6, metrics: new_metrics,
+            left: new_metrics.gutter, ..old };
+        let source = model.games[997].clone();
+        let proposed = model.games[998].focus_id;
+        let witness = LibraryGridReflowWitness { geometry: old, source: source.focus_id,
+            source_app: source.app_id, ordinal: 997, count: 1000 };
+        let build = |m: &LibraryModel| LibraryGridPlan::build(m, new_metrics.cols,
+            new_metrics.card_h + new_metrics.row_gap, None, false, None, None);
+        let project = |m: &LibraryModel, g, moved, pointer, direction| {
+            witness.restore_direction_source(g, &build(m), Some(proposed), moved, pointer, direction)
+        };
+        let from = Some((source.focus_id, Place::Page));
+        // Same AppID is the sole survivor. Old right-hand neighbour no longer exists.
+        model.games = vec![source.clone()];
+        assert_eq!(project(&model, new, true, false, from), Some((source.focus_id, 0)));
+        // Shrink without a zoom change also invalidates the old graph, once.
+        assert_eq!(project(&model, LibraryGridReflowGeometry {frame: 6, ..old},
+            true, false, from), Some((source.focus_id, 0)));
+        assert_eq!(project(&model, new, true, false, Some((source.focus_id, Place::Bar))), None);
+        assert_eq!(project(&model, new, true, false, None), None);
+        assert_eq!(project(&model, new, false, false, from), None);
+        assert_eq!(project(&model, new, true, true, from), None);
+        assert_eq!(project(&model, LibraryGridReflowGeometry {frame: 7, ..new},
+            true, false, from), None);
+        model.games.push(source.clone());
+        assert_eq!(project(&model, new, true, false, from), None);
+        model.games.pop();
+        model.games[0].app_id += 1;
+        assert_eq!(project(&model, new, true, false, from), None);
+        model.games.clear();
+        assert_eq!(project(&model, new, true, false, from), None);
+    }
+
+    #[test]
+    fn m52d_sparse_registration_keeps_tail_without_full_scan() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 964.0));
+        let (mut model, _, _) = multirow_fixture(view);
+        let seed = model.games[0].clone();
+        for n in [0usize, 1, 1000] {
+            model.games = (0..n).map(|i| {
+                let app_id = 7_000_000 + i as AppId;
+                LibraryCapsuleItem {app_id, focus_id: Id::new(i), ..seed.clone()}
+            }).collect();
+            for scale in [1.5, 1.15] {
+                let m = compute_library_grid_metrics(view, scale);
+                let stride = m.card_h + m.row_gap;
+                let plan = LibraryGridPlan::build(&model, m.cols, stride, None, false, None, None);
+                let focus = n.checked_sub(1);
+                let row = focus.map(|i| i / m.cols);
+                let top = -(row.unwrap_or(0) as f32) * stride;
+                let registered: Vec<_> = sparse_library_indices(plan.registration_ranges(
+                    top, view, m.card_h, 0.0, stride, row, None)).collect();
+                assert!(registered.windows(2).all(|w| w[0] < w[1]));
+                assert!(registered.iter().all(|i| *i < n));
+                if let Some(i) = focus { assert!(registered.contains(&i)); }
+                if n == 1000 { assert!(registered.len() < 64, "no full scan of 1000"); }
+                if n <= 1 { assert_eq!(registered.len(), n); }
+            }
+        }
+    }
+
+    #[test]
+    fn m52d_repacked_card_contact_requires_same_app_and_unclipped_receipt() {
+        let scope = Id::new("m52d-paint");
+        let old = Id::new(("m52d", 17u32)).with(17u32);
+        let next = Id::new(("m52d", 18u32)).with(18u32);
+        let rect = Rect::from_min_size(pos2(12.0, 20.0), vec2(120.0, 180.0));
+        let mut history = CardPaintHistory::default();
+        history.begin(10, scope);
+        assert!(!history.visible(old, rect, true));
+        history.begin(11, scope);
+        assert!(history.visible(old, rect, true));
+        let touch = (egui::TouchDeviceId(1), egui::TouchId(2));
+        history.pointer = Some((old, rect, CardPointerSource::Touch(touch)));
+        history.begin(12, scope);
+        assert!(!history.visible(next, rect, true), "same rectangle is not the old AppID");
+        let crop = Rect::from_min_max(rect.min, pos2(rect.right(), rect.center().y));
+        let native = InstalledTouchFrame {contact: Some(touch), end: true,
+            bounds: Some(Rect::from_min_max(rect.center() + vec2(0.0, 10.0),
+                rect.center() + vec2(0.0, 10.0))), ..Default::default()};
+        assert!(native.released_on(CardPointerSource::Touch(touch), rect));
+        assert!(!native.released_on(CardPointerSource::Touch(touch), crop));
+        assert!(!history.visible(old, rect, false), "clipped old card retires contact");
+        assert!(history.pointer.is_none());
+        history.begin(13, scope);
+        assert!(history.visible(next, rect, true), "fresh stable neighbor is independently eligible");
+        assert!(history.pointer.is_none(), "old release cannot be reconstructed by a new proof");
+        history.begin(15, scope);
+        assert!(!history.visible(next, rect, true), "frame gap retires prior paint");
+    }
+
+    #[test]
+    fn m52d_real_capsule_shrink_retires_old_right_and_confirm() {
+        use super::super::super::Tab;
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 56.0), pos2(1920.0, 1020.0));
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let state = w41_fixture_identity();
+        let theme = Theme::default();
+        let (mut model, _, _) = multirow_fixture(view);
+        let seed = model.games[0].clone();
+        model.games = (0..1000).map(|n| {
+            let app_id = 8_300_000 + n;
+            LibraryCapsuleItem { app_id, focus_id: Id::new(("m52d-live", app_id)), ..seed.clone() }
+        }).collect();
+        model.counts.all_games = 1000;
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.tab = Tab::Library;
+        bp.stack.clear();
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        model.filter_scope = Some(FilterScope {owner: 7, visit: bp.page_since.to_bits(),
+            epoch: bp.page_focus_epoch});
+        let source = model.games[996].clone();
+        let neighbour = model.games[997].focus_id;
+        bp.focus.current = Some(source.focus_id);
+        let m = compute_library_grid_metrics(view, 1.5);
+        let offset = (996 / m.cols) as f32 * (m.card_h + m.row_gap);
+        bp.scroller("page").pos = offset;
+        bp.scroller("page").target = offset;
+        let mut frame = |bp: &mut BigPicture, model: &LibraryModel, scale, direction, confirm| {
+            let m = compute_library_grid_metrics(view, scale);
+            let top = view.top() + 12.0 - bp.scroller("page").pos;
+            let mut before = None;
+            let mut action = None;
+            let mut out = ctx.run_ui(egui::RawInput {screen_rect: Some(screen), focused: true,
+                ..Default::default()}, |ui| {
+                ui.set_clip_rect(view);
+                bp.preferred = None;
+                bp.focus.begin(ui, direction, confirm);
+                before = bp.focus.current;
+                let mut input = base_draw_input(view, &theme);
+                input.scale = scale;
+                input.family_state = Some(&state);
+                input.gallery_contrast = Some(false);
+                action = draw_capsule_grid(bp, ui, view.left() + m.gutter, top,
+                    view.width() - 2.0 * m.gutter, view, &input, &m, model, scale).1;
+                let preferred: Vec<_> = bp.preferred.into_iter().collect();
+                bp.focus.end(&preferred, model.active_tab.id());
+            });
+            textures.finish(&mut out);
+            (before, action)
+        };
+        assert_eq!(frame(&mut bp, &model, 1.5, None, false).1, None);
+        assert_eq!(frame(&mut bp, &model, 1.5, None, false).1, None);
+        model.games = vec![source.clone()];
+        model.counts.all_games = 1;
+        let (before, action) = frame(&mut bp, &model, 1.15, Some(Dir::Right), true);
+        assert_eq!(before, Some(neighbour));
+        assert_eq!(action, None);
+        assert_eq!(bp.focus.current, Some(source.focus_id));
+        assert!(bp.scroller("page").target < offset);
+        // Settle the fixture's actual requested reveal, then fresh confirm.
+        let target = bp.scroller("page").target;
+        bp.scroller("page").pos = target;
+        assert_eq!(frame(&mut bp, &model, 1.15, None, false).1, None);
+        assert_eq!(frame(&mut bp, &model, 1.15, None, false).1, None);
+        assert_eq!(frame(&mut bp, &model, 1.15, None, true).1,
+            Some(LibraryAction::OpenGame(source.app_id)));
     }
 
     #[test]

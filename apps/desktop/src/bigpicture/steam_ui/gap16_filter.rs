@@ -1624,7 +1624,7 @@ fn inline_installed_summary(p: &Painter, viewport: Rect, y: f32, units: FilterUn
     p.line_segment([center+vec2(-5.0,0.0)*s,center+vec2(-1.5,4.0)*s],stroke);
     p.line_segment([center+vec2(-1.5,4.0)*s,center+vec2(6.0,-5.0)*s],stroke);
     let text=Rect::from_min_max(pos2(viewport.left()+23.0*s,y),pos2(viewport.right(),y+h));
-    wrapped_row_text(p,text,label,14.0*s,ink);
+    wrapped_row_text(p,text,label,14.0*t,ink);
     y+h
 }
 
@@ -2685,6 +2685,229 @@ mod w40_library_filter_tests {
             assert!(fits && !label.contains('|') && !label.is_empty(),
                 "{lang:?}, scale {scale}, width {width}, label {label:?}");
         }
+    }
+
+
+    #[test]
+    fn m52d_installed_summary_uses_native_text_size_and_preserves_scroll_tail() {
+        let label = InstallScope::InstalledLocal.localized_label();
+        for css in [0.8_f32, 1.0, 1.42] {
+            for factor in [1.0_f32, 1.25, 1.5] {
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 700.0));
+                let viewport = Rect::from_min_size(pos2(34.0, 48.0), vec2(182.0, 600.0));
+                let unit = FilterUnits { css, text: css * factor };
+                let long = Choice {
+                    id: Id::unique("long-facet"), label: "Shared screen cooperative adventure".into(),
+                    checked: true, action: None,
+                };
+                let mut measured = None;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let painter = ui.painter().with_clip_rect(viewport);
+                    let y = viewport.top() + 10.0;
+                    let end = inline_installed_summary(&painter, viewport, y, unit, Color32::WHITE);
+                    let h = checkbox_height(&painter, viewport, (29.0*css).max(paint::MIN_HIT_TARGET_PX), unit, &long);
+                    let row = FacetCheckboxLayout::new(viewport, end+4.0*css, h, css);
+                    let text_h = row_text_height(&painter, row.label.width(), &long.label, 14.0*unit.text, 0.0);
+                    wrapped_row_text(&painter.with_clip_rect(row.label), row.label, &long.label, 14.0*unit.text, Color32::WHITE);
+                    let tail_y = row.row.bottom()+12.0*css;
+                    let tail_h = (40.0*css).max(24.0*unit.text+12.0*css).max(paint::MIN_HIT_TARGET_PX);
+                    let (cancel, apply) = scroll_tail_buttons(viewport, tail_y, tail_h, 6.0*css);
+                    assert!(row.row.top() >= end && row.label.height() >= text_h);
+                    assert!(cancel.top() > row.row.bottom() && apply.top() > row.row.bottom());
+                    assert!(cancel.right() < apply.left() && viewport.contains_rect(cancel) && viewport.contains_rect(apply));
+                    assert!(FilterControlPaint::visible(cancel,viewport).is_some() && FilterControlPaint::visible(apply,viewport).is_some());
+                    measured = Some((y, end));
+                });
+                textures.finish(&mut out);
+                let (start,end) = measured.unwrap();
+                let painted = out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == label => Some(text),
+                    _ => None,
+                }).expect("actual installed summary text");
+                let font = painted.galley.job.sections[0].format.font_id.size;
+                assert!((font-14.0*unit.text).abs() < 0.05,
+                    "installed summary uses text preference: css={css} factor={factor}, painted={font}");
+                assert!(painted.pos.y >= start-0.05 && painted.pos.y+painted.galley.size().y <= end+0.05);
+            }
+        }
+    }
+
+
+    #[test]
+    fn m52d_mixed_tag_removal_keeps_stable_focus_and_clear_receipt() {
+        let mut committed = FilterDraft::default();
+        let a = "A cooperative";
+        let b = "B long intermediate tag that wraps over multiple lines";
+        let c = "C strategy";
+        for tag in [a,b,c] { committed.stage(LibraryAction::ToggleTag(Some(tag.into()))); }
+        committed.stage(LibraryAction::SetInstallScope(InstallScope::InstalledLocal));
+        committed.stage(LibraryAction::SetSteamOsFilter(SteamOsFilter::CompatibleOrUntested));
+        let mut draft = committed.clone();
+        assert_eq!(pending_facet_count(&draft,LibrarySortMode::Recent), 5);
+        for (mode, count, allowed) in [
+            (SteamOsFilter::Compatible,5,[false,false,true]),
+            (SteamOsFilter::CompatibleOrUntested,5,[true,false,true]),
+            (SteamOsFilter::All,4,[true,true,true]),
+        ] {
+            let mut switched=draft.clone();
+            switched.stage(LibraryAction::SetSteamOsFilter(mode));
+            assert_eq!([None,Some(1),Some(2)].map(|rating| mode.includes(rating)),allowed);
+            assert_eq!(pending_facet_count(&switched,LibrarySortMode::Recent),count);
+            switched.stage(LibraryAction::SetInstallScope(InstallScope::All));
+            assert_eq!(pending_facet_count(&switched,LibrarySortMode::Recent),count-1);
+        }
+        let selection = |draft: &FilterDraft| FilterValues {
+            deck: draft.deck_filter, steamos: draft.steamos_filter, controller_full: draft.controller_full_only,
+            install: draft.install_scope, categories: draft.gap16_facets.categories.iter().copied().collect(),
+            played: draft.gap16_facets.played, language: draft.gap16_facets.language.clone(),
+            tags: draft.selected_tags.clone(), ready: Some(draft.ready_only),
+        };
+        let catalog = [a,b,c].map(str::to_owned);
+        let rows = |draft: &FilterDraft, catalog: &[String]| effective_genre_choices(catalog,&draft.selected_tags)
+            .into_iter().map(|(name,checked)| Choice {
+                id: drawer_tag_id(name), label: name.into(), checked,
+                action: Some(LibraryAction::ToggleTag(Some(name.into()))),
+            }).collect::<Vec<_>>();
+        let mut drawer = LibraryFilterDrawerState::new(1.0);
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 640.0));
+        let viewport = screen.shrink(48.0);
+        let units = FilterUnits { css: 1.0, text: 1.5 };
+        let mut time = 0.0;
+        let middle = drawer_tag_id(b);
+        let mut frame = |drawer: &mut LibraryFilterDrawerState, draft: &FilterDraft, rows: &[Choice], press: bool| {
+            time += 0.016;
+            let mut activated = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, time: Some(time), ..Default::default()
+            }, |ui| {
+                if ui.ctx().current_pass_index()!=0 {return;}
+                drawer.gap16.live_input.begin(ui.ctx().cumulative_frame_nr(), true, &selection(draft));
+                drawer.focus.begin_drawer(ui,None,press, |_| false,false);
+                let p = ui.painter().with_clip_rect(viewport);
+                let mut y = viewport.top();
+                for row in rows {
+                    let height = checkbox_height(&p,viewport,paint::MIN_HIT_TARGET_PX,units,row);
+                    if draw_checkbox(drawer,ui,&p,viewport,y,height,units,Color32::WHITE,row,false) {
+                        activated.extend(row.action.clone());
+                    }
+                    y += height+2.0;
+                }
+                drawer.focus.end(&[middle],middle);
+            });
+            textures.finish(&mut out);
+            activated
+        };
+        let initial = rows(&draft,&catalog);
+        drawer.gap16.remember_choices(&[(Group::Genre, initial.clone())]);
+        drawer.gap16.anchors[Group::Genre as usize] = Some(middle);
+        drawer.focus.current = Some(middle);
+        assert!(frame(&mut drawer,&draft,&initial,false).is_empty());
+        let fired = frame(&mut drawer,&draft,&initial,true);
+        assert_eq!(fired,[LibraryAction::ToggleTag(Some(b.into()))]);
+        for action in fired { draft.stage(action); }
+        assert_eq!(pending_facet_count(&draft,LibrarySortMode::Recent),4);
+        assert!(draft.selected_tags.contains(a) && !draft.selected_tags.contains(b) && draft.selected_tags.contains(c));
+        assert_eq!(draft.steamos_filter,committed.steamos_filter);
+        assert_eq!(draft.install_scope,committed.install_scope);
+        let retained=rows(&draft,&catalog);
+        assert_eq!(drawer.gap16.choice_anchor(Group::Genre,&retained),Some(middle));
+        assert!(frame(&mut drawer,&draft,&retained,false).is_empty());
+        assert_eq!(drawer.focus.current,Some(middle));
+        let removed=rows(&draft,&[c.to_owned(),a.to_owned()]);
+        assert_eq!(drawer.gap16.choice_anchor(Group::Genre,&removed),Some(drawer_tag_id(c)),
+            "when the unchecked middle choice disappears, recover its old surviving neighbor");
+        let mut cleared = draft.clone();
+        cleared.stage(LibraryAction::ClearFilters);
+        assert_eq!(pending_facet_count(&cleared,LibrarySortMode::Recent),0);
+        assert_eq!(pending_facet_count(&committed,LibrarySortMode::Recent),5);
+        assert!(committed.selected_tags.contains(b), "a draft-only clear cannot mutate committed tags");
+    }
+
+
+    #[test]
+    fn m52d_mixed_filter_middle_tag_and_cancel_clear_live_drawer() {
+        let mut m = model(LibraryTab::AllGames, "");
+        let tags = ["Cooperative", "Long shared screen adventure with translated multiplayer", "Strategy"];
+        m.available_tags = tags.map(str::to_owned).to_vec();
+        for tag in tags { m.selected_tags.toggle(Some(tag.into())); }
+        m.steamos_filter = SteamOsFilter::CompatibleOrUntested;
+        m.install_scope = InstallScope::InstalledLocal;
+        m.sort_mode = LibrarySortMode::Recent;
+        m.active_filter_count = 5;
+        let original = FilterDraft::from_model(&m);
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 620.0));
+        let view = Rect::from_min_max(screen.min, pos2(screen.right(), 564.0));
+        let mut drawer = LibraryFilterDrawerState::new(1.0);
+        drawer.bind_scope(m.filter_scope.unwrap());
+        let middle = drawer_tag_id(tags[1]);
+        let mut now = 1.0;
+        let mut frame = |drawer: &mut LibraryFilterDrawerState| {
+            now += 0.1;
+            let mut painted = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, time: Some(now), ..Default::default()
+            }, |ui| {
+                crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(ui.ctx(), 150);
+                assert_eq!(draw_centered_live(drawer,ui,view,1.0,&m),(None,false));
+                if ui.ctx().current_pass_index()==0 {painted=Some(ui.ctx().cumulative_frame_nr());}
+            });
+            textures.finish(&mut out);
+            painted.unwrap()
+        };
+        let settle = |drawer: &mut LibraryFilterDrawerState, target, frame: &mut dyn FnMut(&mut LibraryFilterDrawerState)->u64| {
+            for _ in 0..96 {
+                let nr = frame(drawer);
+                if drawer.focus.current==Some(target)
+                    && (drawer.scroll.pos-drawer.scroll.target).abs()<=0.01
+                    && let Some((r,clip))=drawer.gap16.test_current_control_paint(target,nr)
+                {
+                    assert!(clip.bottom() < view.bottom());
+                    return (r,clip);
+                }
+            }
+            panic!("focus target must have an actual settled paint");
+        };
+        frame(&mut drawer);
+        drawer.focus.current=Some(Group::Genre.id());
+        settle(&mut drawer,Group::Genre.id(),&mut frame);
+        assert!(!drawer.handle_press(Press::A,2.0));
+        frame(&mut drawer);
+        assert_eq!(drawer.focus.current,Some(drawer_tag_id(tags[0])));
+        assert!(!drawer.handle_press(Press::Move(Dir::Down),2.1));
+        frame(&mut drawer);
+        settle(&mut drawer,middle,&mut frame);
+        assert!(!drawer.handle_press(Press::A,2.2));
+        frame(&mut drawer);
+        let reduced=drawer.draft_for_live(&m,None).unwrap();
+        assert_eq!(pending_facet_count(&reduced,m.sort_mode),4);
+        assert!(!reduced.selected_tags.contains(tags[1]));
+        assert_eq!(drawer.focus.current,Some(middle));
+        assert!(!drawer.handle_press(Press::B,2.3));
+        settle(&mut drawer,Group::Genre.id(),&mut frame);
+        assert!(!drawer.handle_press(Press::A,2.4));
+        frame(&mut drawer);
+        settle(&mut drawer,middle,&mut frame);
+        assert!(!drawer.handle_press(Press::B,2.5));
+        frame(&mut drawer);
+        drawer.focus.current=Some(drawer_clear_filters_id());
+        settle(&mut drawer,drawer_clear_filters_id(),&mut frame);
+        assert!(!drawer.handle_press(Press::A,2.6));
+        frame(&mut drawer);
+        assert_eq!(pending_facet_count(&drawer.draft_for_live(&m,None).unwrap(),m.sort_mode),0);
+        drawer.focus.current=Some(centered_apply_id());
+        let (apply,clip)=settle(&mut drawer,centered_apply_id(),&mut frame);
+        assert!(clip.contains_rect(apply));
+        assert!(drawer.handle_press(Press::B,2.7));
+        assert_eq!(drawer.finish_filter(false),(None,true));
+        assert_eq!(FilterDraft::from_model(&m),original);
+        assert_eq!(m.active_filter_count,5);
+        assert_eq!(m.sort_mode,LibrarySortMode::Recent);
     }
 
     #[test]

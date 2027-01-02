@@ -334,6 +334,14 @@ impl SearchIme {
             // The physical frame still belongs to the same edit, not to a new
             // result/card/submit edge. Retire a preedit on a real scope change.
             if self.scope != Some(scope) {
+                if self.scope.is_some_and(|old| !old.same_field(scope)) {
+                    // A second layout pass may see a different editor visit,
+                    // account, login or language. It cannot grant native
+                    // ownership to that field from the earlier physical pass.
+                    // The next real editor paint may acquire its own witness.
+                    self.owned = false;
+                    self.fenced = true;
+                }
                 if self.preediting {
                     self.retired = true;
                     self.retired_boundary = false;
@@ -2430,6 +2438,146 @@ impl SearchCardActivation {
 #[cfg(test)]
 mod card_activation_tests {
     use super::*;
+
+    #[test]
+    fn m52d_same_frame_other_field_does_not_inherit_native_terminal_or_back() {
+        use egui::{Event, ImeEvent};
+        let old = SearchImeScope { visit: 7, account: 42, session: (3, 4),
+            language: "schinese", edit_epoch: 5 };
+        let header = Some(top_search_id());
+        let preedit = || Event::Ime(ImeEvent::Preedit { text: "xing".into(), active_range_chars: None });
+        let terminal = |s: &str| Event::Ime(ImeEvent::Commit(s.into()));
+        for next in [
+            SearchImeScope { visit: 8, ..old },
+            SearchImeScope { account: 43, ..old },
+            SearchImeScope { session: (3, 5), ..old },
+            SearchImeScope { language: "english", ..old },
+        ] {
+            let mut ime = SearchIme::default();
+            assert_eq!(ime.take(old, 1, true, &mut vec![]), (String::new(), false));
+            assert_eq!(ime.take(old, 2, true, &mut vec![]), (String::new(), false));
+            // The second layout pass sees a different Search field and has
+            // no current native input authority (as in Entry::prepare).
+            let _ = ime.take(next, 2, false, &mut vec![]);
+            let mut late = vec![terminal("\u{65e7}")];
+            let (text, fenced) = ime.take(next, 3, search_field_owns_ime(false, false, header), &mut late);
+            assert!(text.is_empty(), "old direct terminal inherited a different field: {next:?}");
+            assert!(fenced && late.is_empty());
+            // A later genuine fresh candidate still commits exactly once.
+            assert_eq!(ime.take(next, 4, true, &mut vec![preedit()]), (String::new(), true));
+            assert_eq!(ime.take(next, 5, true, &mut vec![terminal("\u{661f}")]), ("\u{661f}".into(), true));
+            assert_eq!(ime.take(next, 5, false, &mut vec![terminal("duplicate")]), (String::new(), true));
+
+            let mut ime = SearchIme::default();
+            ime.take(old, 1, true, &mut vec![]);
+            ime.take(old, 2, true, &mut vec![]);
+            ime.take(next, 2, false, &mut vec![]);
+            // B is processed by the parent before this new field's physical
+            // paint. An old editor cannot consume it as candidate cancellation.
+            assert!(!ime.cancel_candidate_on_back(next, 3, true));
+            assert_eq!(ime.take(next, 3, true, &mut vec![preedit()]), (String::new(), true));
+            assert!(ime.cancel_candidate_on_back(next, 4, false));
+            assert_eq!(ime.take(next, 4, true, &mut vec![terminal("retired")]), (String::new(), true));
+            assert!(!ime.cancel_candidate_on_back(next, 5, false));
+        }
+    }
+
+    #[test]
+    fn m52d_scope_replacement_fences_five_tab_submission_and_keeps_current_back_identity() {
+        use egui::{Event, ImeEvent};
+        let owner = Owner { account: 42, language: "schinese", country: Some("US".into()),
+            online: true, demo: false, store_allowed: true };
+        let terminal = |s: &str| Event::Ime(ImeEvent::Commit(s.into()));
+        for tab in SearchTab::ALL {
+            let mut visit = Visit::default();
+            let old = SearchImeScope { visit: 10, account: owner.account, session: (3, 4),
+                language: owner.language, edit_epoch: 1 };
+            let now = SearchImeScope { visit: 11, ..old };
+            visit.sync_session(old.session);
+            visit.sync(owner.clone(), "ab", old.edit_epoch, 1, false);
+            visit.scope = tab.projection_scope();
+            let old_store = visit.key(Source::Store, 17);
+            let old_friend = visit.friend_key(17);
+            visit.store_polled();
+            visit.set_source_count(Source::Store, Some(2));
+
+            let mut ime = SearchIme::default();
+            let mut established = None;
+            let mut submitted = "ab".to_owned();
+            ime.take(old, 1, true, &mut vec![]);
+            fence_search_submission(&mut established, old, false, "ab", &mut submitted);
+            ime.take(old, 2, true, &mut vec![]);
+            let (_, fenced) = ime.take(now, 2, false, &mut vec![]);
+            fence_search_submission(&mut established, now, fenced, "ab", &mut submitted);
+            assert!(submitted.is_empty(), "{tab:?}: old submit survived the field boundary");
+            visit.sync(owner.clone(), "ab", now.edit_epoch, 2, false);
+            visit.scope = tab.projection_scope();
+            assert!(!visit.current(old_store, &owner, "ab", now.edit_epoch));
+            if let Some(old_friend) = old_friend { assert!(!visit.friend_current(old_friend, &owner, "ab", now.edit_epoch)); }
+            assert!(visit.pill_count(Scope::Store).is_none());
+            assert_eq!(visit.store_poll(&owner, now.session, "ab", now.edit_epoch, &submitted, fenced), None);
+            assert_eq!(ime.take(now, 3, true, &mut vec![terminal("old response")]), (String::new(), true));
+            let label = match tab {
+                SearchTab::Friends => "\u{661f}\u{6cb3} Friend",
+                SearchTab::Tools => "\u{661f}\u{6cb3} SDK",
+                SearchTab::Store => "\u{661f}\u{6cb3} Store title",
+                _ => "\u{661f}\u{6cb3} Game",
+            };
+            assert!(!library_search::Query::new("ab").matches(label));
+            let candidate = Event::Ime(ImeEvent::Preedit { text: "xing".into(), active_range_chars: None });
+            assert_eq!(ime.take(now, 4, true, &mut vec![candidate]), (String::new(), true));
+            let (query, fenced) = ime.take(now, 5, true, &mut vec![terminal("\u{661f}\u{6cb3}")]);
+            assert_eq!(query, "\u{661f}\u{6cb3}");
+            assert!(fenced);
+            assert!(library_search::Query::new(&query).matches(label));
+            assert!(!library_search::Query::new(&query).matches("Unrelated synthetic title"));
+            let committed = SearchImeScope { edit_epoch: 2, ..now };
+            visit.sync(owner.clone(), &query, committed.edit_epoch, 2, false);
+            visit.scope = tab.projection_scope();
+            assert_eq!(visit.store_poll(&owner, now.session, &query, committed.edit_epoch, "", fenced), None);
+            // A real fresh submit can expose the selected source's row. No
+            // network or action dispatch; test the actual Visit admission.
+            assert_eq!(visit.store_poll(&owner, now.session, &query, committed.edit_epoch, &query, false), Some(true));
+            visit.observe_store(true, &Projection::Ready(vec![17u32]));
+            let anchor = match tab {
+                SearchTab::Friends => FocusAnchor::Friend { key: visit.friend_key(17).unwrap(), slot: 2 },
+                SearchTab::Store => FocusAnchor::Row(visit.key(Source::Store, 17)),
+                _ => FocusAnchor::Row(visit.key(Source::Library, 17)),
+            };
+            visit.remember_focus(anchor);
+            assert_eq!(visit.sync(owner.clone(), &query, committed.edit_epoch, 3, true), (false, true));
+            assert_eq!(visit.focus_anchor(), Some(anchor));
+
+            // Each committed deletion is a separate edit, including blank.
+            // Old result keys never resolve to a same-slot idle row.
+            let mut raw = query;
+            let old_anchor = anchor;
+            let old_editor = visit.editor_result().unwrap();
+            for edit in [3, 4] {
+                raw.pop();
+                assert!(visit.sync(owner.clone(), &raw, edit, 3, false).0);
+                assert!(visit.focus_anchor().is_none());
+                assert!(visit.resolve_editor_result(old_editor, [old_anchor]).is_none());
+                assert_eq!(visit.store_poll(&owner, now.session, &raw, edit, "", false), None);
+            }
+            assert!(raw.is_empty() && library_search::Query::new(&raw).is_empty());
+            assert_eq!(SearchTab::visible(&raw, 0), &SearchTab::ALL);
+        }
+    }
+
+    #[test]
+    fn m52d_same_field_commit_replay_does_not_revoke_next_fresh_edit() {
+        use egui::{Event, ImeEvent};
+        let initial = SearchImeScope { visit: 1, account: 42, session: (3, 4),
+            language: "schinese", edit_epoch: 1 };
+        let edited = SearchImeScope { edit_epoch: 2, ..initial };
+        let terminal = |s: &str| Event::Ime(ImeEvent::Commit(s.into()));
+        let mut ime = SearchIme::default();
+        ime.take(initial, 1, true, &mut vec![]);
+        assert_eq!(ime.take(initial, 2, true, &mut vec![terminal("\u{661f}")]), ("\u{661f}".into(), true));
+        assert_eq!(ime.take(edited, 2, false, &mut vec![terminal("replay")]), (String::new(), true));
+        assert_eq!(ime.take(edited, 3, true, &mut vec![terminal("\u{6cb3}")]), ("\u{6cb3}".into(), true));
+    }
 
     #[test]
     fn w41_system_ime_claims_one_frame_and_commits_literal_unicode_only_once() {

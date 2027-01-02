@@ -466,7 +466,25 @@ impl Local {
         Some(target.resolve(keys))
     }
 
-    // A later pass may have lost its shelf altogether. Preserve the return
+    // Only a current, foreground, non-discarded renderer can consume or
+    // re-resolve a return. A later pass that lost the surface must repark
+    // the original observed order; it cannot spend the first pass's
+    // receipt or redirect focus over the cover.
+    fn recover_group_visible_frame(
+        &mut self,
+        frame: u64,
+        surface: bool,
+        ready: bool,
+        keys: impl IntoIterator<Item = u64>,
+    ) -> Option<Option<u64>> {
+        if !surface {
+            self.repark_group_frame(frame);
+            return None;
+        }
+        self.recover_group_frame(frame, ready, keys)
+    }
+
+    // A later pass may have lost its shelf or input surface. Preserve the return
     // for a real retry, rather than consuming it against unavailable data.
     fn repark_group_frame(&mut self, frame: u64) {
         if self.recovered_group_frame.as_ref().is_some_and(|(seen, _)| *seen == frame) {
@@ -1984,15 +2002,13 @@ fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: S
             && membership_surface(bp, ui, f, visit);
         let sample_grid = sample_options && !options_key;
         let card_clip = ui.clip_rect().intersect(f.view).intersect(ui.ctx().content_rect());
-        let restore_ready = browse && settled && !pointer_busy && !bp.focus.moved
-            && !options_key && !f.y && !f.lb && !f.rb && card_clip.is_positive()
+        let return_surface = browse && card_clip.is_positive()
             && membership_surface(bp, ui, f, visit);
-        let recovered = if browse {
-            bp.local_groups.recover_group_frame(frame, restore_ready, groups.iter().map(|g| g.0))
-                .map(|key| key.map_or_else(|| item(1, 0), |key| item(4, key)))
-        } else {
-            None
-        };
+        let restore_ready = return_surface && settled && !pointer_busy && !bp.focus.moved
+            && !options_key && !f.y && !f.lb && !f.rb;
+        let recovered = bp.local_groups.recover_group_visible_frame(
+            frame, return_surface, restore_ready, groups.iter().map(|g| g.0))
+            .map(|key| key.map_or_else(|| item(1, 0), |key| item(4, key)));
         if let Some(id) = recovered {
             // No trailing A/Back click becomes a membership change. Keep the
             // selection through repeat layout passes in this same frame.
@@ -7123,6 +7139,49 @@ mod tests {
             let clipped=tile.translate(vec2(0.0, clip.bottom()-tile.bottom()+35.0));
             reveal_returned_tile(&mut scroll,clipped,clip);
             assert_eq!(scroll.target,765.0); // follow only the currently resolved tile
+        }
+    }
+
+
+    #[test]
+    fn m52d_cancel_return_reparks_if_the_same_frame_loses_its_presentation() {
+        let shelf: Shelf = serde_json::from_str(
+            r#"{"owner":41,"generation":8,"ids":[11,73,14],"groups":[{"name":"Left","games":[]},{"name":"Original","games":[]},{"name":"Same Name","games":[]}]}"#
+        ).unwrap();
+        let visit = MembershipVisit { owner: 41, login: 5, subject: EditSubject::Steam(7), visit: 8 };
+        for mode in [Mode::Options(73), Mode::Rules(73), Mode::Rename(73), Mode::Delete(73)] {
+            let mut local = Local { owner: 41, mode, shelf: Some(shelf.clone()), ..Default::default() };
+            assert!(!local.bind_edit_visit(visit));
+            local.draft = "Same Name".into();
+            assert!(local.cancel());
+            assert_eq!(local.shelf.as_ref(), Some(&shelf));
+            assert!(local.draft.is_empty());
+            assert_eq!(local.recover_group_visible_frame(10, true, true, [91,14,73,11]), Some(Some(73)));
+
+            // Repeated discarded/covered pass may see a different projection.
+            // Neither its empty list nor its stale same-name card can seize
+            // focus; preserve the original observed order for a fresh paint.
+            assert_eq!(local.recover_group_visible_frame(10, false, false, [91,14]), None);
+            assert_eq!(local.reveal_group, Some(GroupReturn::Around(73, vec![11,73,14])));
+            assert_eq!(local.recover_group_visible_frame(11, false, false, []), None);
+            assert_eq!(local.recover_group_visible_frame(12, true, false, [91,73,14,11]), None);
+            assert_eq!(local.recover_group_visible_frame(13, true, true, [91,73,14,11]), Some(Some(73)));
+
+            // Same-frame currently valid reflow keeps the existing positive
+            // behavior even while scroll is settling. A lost target chooses
+            // the prior neighbor, not the new same-name/ordinal card.
+            assert_eq!(local.recover_group_visible_frame(13, true, false, [91,14,11]), Some(Some(14)));
+            assert_eq!(local.recover_group_visible_frame(13, false, false, []), None);
+            assert_eq!(local.recover_group_visible_frame(14, true, true, [91,99]), Some(None));
+            assert_eq!(local.recover_group_visible_frame(15, true, true, [73,91]), None);
+
+            // A new login/visit cannot inherit even an unspent return.
+            local.mode = mode;
+            assert!(local.cancel());
+            assert_eq!(local.recover_group_visible_frame(20, false, false, []), None);
+            assert!(local.bind_edit_visit(MembershipVisit { login: 6, ..visit }));
+            assert_eq!(local.recover_group_visible_frame(21, true, true, [73,14]), None);
+            assert_eq!(local.shelf.as_ref(), Some(&shelf));
         }
     }
 

@@ -433,13 +433,12 @@ pub fn mode_peek(app: &OwnedApp, install_dir: &Path) -> Option<LaunchMode> {
     found.map(|(_, m)| m)
 }
 
-// Native Game Info is a separate, read-only current-visit observation. The
-// legacy path deliberately returns a stale mode while refreshing; never use
-// that value as a current personal copy preview.
-#[cfg(all(target_os="linux",target_arch="aarch64"))]
+// Current-copy previews use an isolated, read-only observation. mode_peek
+// deliberately still returns stale data for its unrelated legacy callers.
 mod detail_preview {
     use super::*;
-    use local::odin_storage::{self,LibraryId,StorageError};
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    use local::odin_storage::{self, LibraryId, StorageError};
     use std::sync::{Arc,Weak};
     use std::sync::atomic::{AtomicBool,Ordering};
 
@@ -449,19 +448,35 @@ mod detail_preview {
         app:AppId,
         root:PathBuf,
         path:PathBuf,
-        volume:LibraryId,
-        prefs:u64,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        volume: LibraryId,
+        prefs: u64,
+        offer_reset: bool,
     }
+
+    #[derive(Clone)]
+    pub(super) struct Observation {
+        at: Instant,
+        pub(super) mode: LaunchMode,
+        pub(super) reset_pin: Option<String>,
+    }
+
+    impl Observation {
+        pub(super) fn valid_until(&self) -> Instant {
+            self.at + FRESH
+        }
+    }
+
     #[derive(Default)]
     struct Cell {
-        pending:AtomicBool,
-        result:Mutex<Option<(Instant,LaunchMode)>>,
+        pending: AtomicBool,
+        result: Mutex<Option<Observation>>,
     }
     impl Cell {
-        fn fresh(&self,now:Instant)->Option<LaunchMode>{
+        fn fresh(&self, now: Instant) -> Option<Observation> {
             self.result.lock().ok()?.as_ref()
-                .filter(|(at,_)|now.checked_duration_since(*at).is_some_and(|age|age<FRESH))
-                .map(|(_,mode)|mode.clone())
+                .filter(|observation| observation.at <= now && now < observation.valid_until())
+                .cloned()
         }
     }
     struct Entry {
@@ -501,6 +516,7 @@ mod detail_preview {
     // No probing or filesystem scan on the UI thread. The paired LocalState
     // identity is additionally checked against the live mount inside the
     // read-only worker both before and after the existing mode inspection.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn copy_matches(req:&Request)->Result<(),StorageError> {
         if odin_storage::scanned_library(&req.root)?!=req.volume {
             return Err(StorageError::LibraryChanged);
@@ -508,6 +524,7 @@ mod detail_preview {
         req.volume.check_launch(&req.path)
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn unavailable(error:StorageError)->LaunchMode {
         let reason=match error {
             StorageError::LibraryChanged=>"Storage changed. Select the library again.",
@@ -518,14 +535,32 @@ mod detail_preview {
         LaunchMode::NoSteam{reason:reason.into()}
     }
 
-    pub(super) fn peek(app:&OwnedApp,root:&Path,dir:&Path,volume:&LibraryId,visit:&Arc<()>)->Option<LaunchMode>{
-        if app.app_id==0||root.as_os_str().is_empty()||dir.as_os_str().is_empty(){return None;}
-        let req=Request{app:app.app_id,root:root.to_owned(),path:dir.to_owned(),
-            volume:volume.clone(),prefs:crate::preferences_revision()};
-        let cell=CACHE.lock().ok()?.cell_for(visit,&req);
-        let found=cell.fresh(Instant::now());
-        if found.is_some(){
-            return (crate::preferences_revision()==req.prefs).then_some(found).flatten();
+    // A global/default missing-tool diagnostic uses the same message format.
+    // It must not make the per-game Reset row actionable.
+    fn matching_reset_pin(mode: &LaunchMode, pin: Option<String>) -> Option<String> {
+        let LaunchMode::NoSteam { reason } = mode else { return None; };
+        let reported = super::proton_preflight::missing_compat_tool_name(reason)?;
+        pin.filter(|pin| pin.as_str() == reported)
+    }
+
+    pub(super) fn peek(
+        app: &OwnedApp,
+        root: &Path,
+        dir: &Path,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))] volume: &LibraryId,
+        visit: &Arc<()>,
+        offer_reset: bool,
+    ) -> Option<Observation> {
+        if app.app_id == 0 || root.as_os_str().is_empty() || dir.as_os_str().is_empty() { return None; }
+        let req = Request {
+            app: app.app_id, root: root.to_owned(), path: dir.to_owned(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            volume: volume.clone(),
+            prefs: crate::preferences_revision(), offer_reset,
+        };
+        let cell = CACHE.lock().ok()?.cell_for(visit, &req);
+        if let Some(found) = cell.fresh(Instant::now()) {
+            return (crate::preferences_revision() == req.prefs).then_some(found);
         }
         // Share the existing bounded preview worker budget, never wait for a
         // result or retain a queue of closures when the previous view retires.
@@ -540,11 +575,26 @@ mod detail_preview {
             // fresh observation. A dead visit cannot publish into a new one.
             let guard=pending;
             if !still_current(&req,&owner){return;}
-            let result=match copy_matches(&req){Ok(())=>mode(&owned,&req.path),Err(error)=>unavailable(error)};
-            if !still_current(&req,&owner){return;}
-            let result=match copy_matches(&req){Ok(())=>result,Err(error)=>unavailable(error)};
-            if still_current(&req,&owner){
-                if let Ok(mut record)=guard.cell.result.lock(){*record=Some((Instant::now(),result));}
+            let pin = req.offer_reset.then(|| app_proton(req.app)).flatten();
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let result = match copy_matches(&req) {
+                Ok(()) => mode(&owned, &req.path),
+                Err(error) => unavailable(error),
+            };
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let result = mode(&owned, &req.path);
+            if !still_current(&req, &owner) { return; }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let result = match copy_matches(&req) {
+                Ok(()) => result,
+                Err(error) => unavailable(error),
+            };
+            let reset_pin = matching_reset_pin(&result, pin)
+                .filter(|pin| app_proton(req.app).as_ref() == Some(pin));
+            if still_current(&req, &owner) {
+                if let Ok(mut record) = guard.cell.result.lock() {
+                    *record = Some(Observation { at: Instant::now(), mode: result, reset_pin });
+                }
             }
         });
         None
@@ -552,19 +602,37 @@ mod detail_preview {
 
     #[cfg(test)]
     #[test]
+    fn m52f_preview_expiry_and_explicit_pin_are_independent() {
+        let at = Instant::now();
+        let mode = LaunchMode::NoSteam {
+            reason: super::proton_preflight::format_missing_compat_tool("Fixture-Pin"),
+        };
+        assert_eq!(matching_reset_pin(&mode, Some("Fixture-Pin".into())).as_deref(), Some("Fixture-Pin"));
+        assert!(matching_reset_pin(&mode, None).is_none()); // same global diagnostic, no app pin
+        assert!(matching_reset_pin(&mode, Some("Different".into())).is_none());
+        assert!(matching_reset_pin(&LaunchMode::Aurora, Some("Fixture-Pin".into())).is_none());
+        let cell = Cell::default();
+        *cell.result.lock().unwrap() = Some(Observation { at, mode, reset_pin: Some("Fixture-Pin".into()) });
+        assert!(cell.fresh(at - Duration::from_millis(1)).is_none());
+        assert!(cell.fresh(at + FRESH - Duration::from_millis(1)).unwrap().reset_pin.is_some());
+        assert!(cell.fresh(at + FRESH).is_none());
+    }
+
+    #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+    #[test]
     fn w53_detail_launch_preview_cache_uses_exact_visit_copy_and_freshness() {
         let root=PathBuf::from("/synthetic/root");
         let make_volume=|mount|serde_json::from_value::<LibraryId>(serde_json::json!({
             "root":root,"canonical":root,"boot":"fixture","mount":mount,"unique_mount":mount,
             "mount_point":"/","device":1,"root_inode":2,"apps_inode":3,"apps_device":1
         })).unwrap();
-        let mut req=Request{app:7,root:root.clone(),path:root.join("steamapps/common/test"),volume:make_volume(1),prefs:4};
+        let mut req=Request{app:7,root:root.clone(),path:root.join("steamapps/common/test"),volume:make_volume(1),prefs:4,offer_reset:false};
         let mut cache=Entries::default();
         let visit=Arc::new(());
         let a=cache.cell_for(&visit,&req);
         let now=Instant::now();
-        *a.result.lock().unwrap()=Some((now,LaunchMode::Aurora));
-        assert_eq!(a.fresh(now),Some(LaunchMode::Aurora));
+        *a.result.lock().unwrap()=Some(Observation { at: now, mode: LaunchMode::Aurora, reset_pin: None });
+        assert_eq!(a.fresh(now).map(|sample| sample.mode),Some(LaunchMode::Aurora));
         assert!(a.fresh(now+FRESH).is_none());
         assert!(Arc::ptr_eq(&a,&cache.cell_for(&visit,&req)));
         req.prefs+=1;
@@ -576,7 +644,9 @@ mod detail_preview {
         assert!(!Arc::ptr_eq(&b,&c));
         let next=Arc::new(());
         let d=cache.cell_for(&next,&req);
-        *c.result.lock().unwrap()=Some((now,LaunchMode::OfficialSteam{anti_cheat:"fixture".into()}));
+        *c.result.lock().unwrap()=Some(Observation {
+            at: now, mode: LaunchMode::OfficialSteam{anti_cheat:"fixture".into()}, reset_pin: None,
+        });
         assert!(d.fresh(now).is_none(),"late old visit is not the current copy");
         drop(visit);
         cache.cell_for(&next,&req);
@@ -591,7 +661,27 @@ impl LaunchMode {
     /// hit nor a returned failure is permission to start or change a game.
     pub fn peek_detail_copy(app:&OwnedApp,root:&Path,dir:&Path,volume:&local::odin_storage::LibraryId,
         visit:&std::sync::Arc<()>)->Option<Self> {
-        detail_preview::peek(app,root,dir,volume,visit)
+        detail_preview::peek(app, root, dir, volume, visit, false).map(|sample| sample.mode)
+    }
+}
+
+impl LaunchMode {
+    /// Nonblocking, fresh-only presentation for an exact eligible visit and
+    /// copy. A miss schedules a bounded read only. The expiry and optional
+    /// exact per-game pin are observations, not launch or write authority.
+    pub fn peek_fresh_copy(
+        app: &OwnedApp,
+        copy: &model::InstalledGame,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        volume: &local::odin_storage::LibraryId,
+        visit: &std::sync::Arc<()>,
+        offer_reset: bool,
+    ) -> Option<(Instant, Self, Option<String>)> {
+        if app.app_id != copy.app_id || copy.state != model::InstallState::Installed { return None; }
+        let sample = detail_preview::peek(app, &copy.library, &copy.install_dir,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))] volume,
+            visit, offer_reset)?;
+        Some((sample.valid_until(), sample.mode, sample.reset_pin))
     }
 }
 

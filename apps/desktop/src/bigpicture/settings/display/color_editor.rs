@@ -1830,9 +1830,7 @@ mod managed_hdr_runtime {
         ctx.data_mut(|d| {
             let mut slot = d.get_temp::<Slot>(id).filter(|s|
                 s.visit == visit && s.reconciler.wake == wake && s.generation == generation && s.lease.strong_count() != 0)?;
-            if slot.last_receipt_at.is_some_and(|at| now.saturating_duration_since(at) >= TTL) {
-                slot.reconciler.retire_live();
-                slot.last_receipt_at = None;
+            if slot.expire_readback(now) {
                 d.insert_temp(id, slot.clone());
             }
             Some(slot)
@@ -1842,7 +1840,7 @@ mod managed_hdr_runtime {
     pub(super) fn gesture_readback(ctx: &egui::Context, shown: HdrDraft) -> Option<HdrReadback> {
         let slot = view(ctx, slot_id(ctx), shown.visit, shown.wake, shown.generation, Instant::now())?;
         // Poll jobs and timestamps alone must not cancel a valid drag.
-        Some((slot.reconciler.saved, slot.reconciler.live, slot.scope_readback_ready && !slot.reconciler.saved_error))
+        Some((slot.reconciler.saved, slot.reconciler.live, slot.review_readback_ready() && !slot.reconciler.saved_error))
     }
 
     fn take_save(ctx: &egui::Context, id: Id, visit: Visit, wake: u64, generation: u64,
@@ -1852,7 +1850,12 @@ mod managed_hdr_runtime {
         ctx.data_mut(|d| {
             let mut slot = d.get_temp::<Slot>(id).filter(|s| s.visit == visit &&
                 s.generation == generation && s.reconciler.wake == wake && s.lease.strong_count() != 0)?;
-            if slot.busy || slot.retirement_required || !slot.scope_readback_ready || painted_scope.is_none() ||
+            // A previously painted action may run after the readback expires.
+            if slot.expire_readback(now) {
+                d.insert_temp(id, slot);
+                return None;
+            }
+            if slot.busy || !slot.review_readback_ready() || painted_scope.is_none() ||
                 slot.observed_scope != painted_scope || !slot.reconciler.eligible() || slot.reconciler.saved_error ||
                 !slot.saved_loaded || slot.reconciler.saved != Some(painted) || desired == painted {
                 return None;
@@ -1875,6 +1878,38 @@ mod managed_hdr_runtime {
     }
 
     impl Slot {
+        fn expire_readback(&mut self, now: Instant) -> bool {
+            if !self.last_receipt_at.is_some_and(|at| now.saturating_duration_since(at) >= TTL) {
+                return false;
+            }
+            self.reconciler.retire_live();
+            self.scope_readback_ready = false;
+            self.last_receipt_at = None;
+            true
+        }
+
+        fn review_readback_ready(&self) -> bool {
+            self.scope_readback_ready && !self.retirement_required &&
+                self.reconciler.live.is_some_and(|r| r.valid() && self.observed_scope == Some(r.scope_tuple()))
+        }
+
+        fn receive_readback(&mut self, wake: u64, receipt: Option<ManagedHdrReceipt>,
+            edit: Option<(ManagedHdrReceipt, ManagedHdrMappingId)>, at: Instant)
+        {
+            observe_slot_scope(self, receipt);
+            if let Some((base, desired)) = edit {
+                // An ACK is not an independent review of the output.
+                self.scope_readback_ready = false;
+                self.reconciler.observe_set_ack(wake, base, desired, receipt);
+            } else {
+                self.reconciler.observe_get(wake, receipt);
+                // Invalid/absent/stale GETs revoke review but do not invent
+                // a new output identity or discard the user's local draft.
+                self.scope_readback_ready = !self.retirement_required && self.reconciler.live.is_some();
+            }
+            self.last_receipt_at = self.reconciler.live.is_some().then_some(at);
+        }
+
         fn owns_job(&self, visit: Visit, wake: u64, generation: u64, token: &Arc<()>) -> bool {
             self.visit == visit && self.reconciler.wake == wake && self.generation == generation
                 && self.lease.strong_count() != 0 && !self.retirement_required
@@ -1940,16 +1975,13 @@ mod managed_hdr_runtime {
                 });
             slot.reconciler.observe_wake(wake);
             slot.reconciler.observe_capability(capability);
-            if slot.last_receipt_at.is_some_and(|at| now.saturating_duration_since(at) >= TTL) {
-                slot.reconciler.retire_live();
-                slot.last_receipt_at = None;
-            }
+            slot.expire_readback(now);
             if slot.busy || slot.retirement_required || now < slot.next_poll || !slot.reconciler.eligible() {
                 d.insert_temp(id, slot);
                 return None;
             }
             let need_load = !slot.saved_loaded;
-            let edit = if need_load || !slot.scope_readback_ready { None } else { slot.reconciler.next_compositor_edit() };
+            let edit = if need_load || !slot.review_readback_ready() { None } else { slot.reconciler.next_compositor_edit() };
             slot.busy = true;
             slot.next_poll = now + REFRESH;
             let identity = slot.reconciler.identity.clone();
@@ -1987,14 +2019,7 @@ mod managed_hdr_runtime {
                         slot.reconciler.load_saved(|_| load);
                     }
                 }
-                let changed = observe_slot_scope(&mut slot, receipt);
-                if let Some((base, desired)) = edit {
-                    slot.reconciler.observe_set_ack(wake, base, desired, receipt);
-                } else {
-                    slot.reconciler.observe_get(wake, receipt);
-                    if !changed && !slot.retirement_required && slot.reconciler.live.is_some() { slot.scope_readback_ready = true; }
-                }
-                slot.last_receipt_at = slot.reconciler.live.is_some().then_some(done_at);
+                slot.receive_readback(wake, receipt, edit, done_at);
                 d.insert_temp(id, slot);
             });
             ctx.request_repaint();
@@ -2050,9 +2075,7 @@ mod managed_hdr_runtime {
                     let Some(mut slot) = d.get_temp::<Slot>(id)
                         .filter(|s| s.owns_job(visit, wake, generation, &token)) else { return; };
                     slot.busy = false;
-                    observe_slot_scope(&mut slot, ack);
-                    slot.reconciler.observe_set_ack(wake, base, target, ack);
-                    slot.last_receipt_at = slot.reconciler.live.is_some().then_some(done_at);
+                    slot.receive_readback(wake, ack, Some((base, target)), done_at);
                     d.insert_temp(id, slot);
                 });
             }
@@ -2143,7 +2166,7 @@ mod managed_hdr_runtime {
             shown,
             &slot.reconciler,
             controls_enabled,
-            slot.busy || !slot.scope_readback_ready,
+            slot.busy || !slot.review_readback_ready(),
             |desired| {
                 let save = save.clone();
                 act(move |bp, f, ctx| {
@@ -2477,10 +2500,43 @@ mod managed_hdr_runtime {
                     let now = Instant::now();
                     let lease = Arc::downgrade(bp.settings.hdr_preview_lease.as_ref().unwrap());
                     let observed_scope = r.last_scope;
+                    let receipt = r.live.unwrap();
                     let slot = Slot { visit, reconciler:r, busy:false, saved_loaded:true, scope_readback_ready:true,
                         observed_scope, retirement_required:false, generation:shown.generation, lease, job:Arc::new(()),
-                        next_poll:now + REFRESH, last_receipt_at:Some(if expired {now - TTL} else {now}) };
+                        next_poll:now + REFRESH, last_receipt_at:Some(now) };
                     ctx.data_mut(|d| d.insert_temp(id,slot));
+                    if expired {
+                        // Even a Save painted before expiry cannot claim a job at TTL.
+                        assert!(take_save(ctx,id,visit,wake,shown.generation,observed_scope,
+                            ManagedHdrMappingId::Stock,ManagedHdrMappingId::SoftHighlights,now+TTL).is_none());
+                        let mut stale_rows = Vec::new();
+                        hdr_rows(&mut stale_rows,shown,true);
+                        decorate_with(&mut stale_rows,0,bp,f,ctx,visit,wake,shown,true,
+                            |_,_,_| ManagedHdrCapability::OdinInternalAutoSdr,
+                            |_,_,_,_,_,_,_| {}, |_,_,_,_,_,_,_,_| panic!("expired Save dispatched"));
+                        assert!(!stale_rows.iter().any(|row| matches!(row,Row::Button{key,..} if key=="disp-hdr-mapping-save")));
+                        assert_eq!(bp.settings.hdr_preview_draft,Some(shown));
+                        let mut slot = ctx.data(|d|d.get_temp::<Slot>(id)).unwrap();
+                        assert!(slot.reconciler.live.is_none());
+                        for rejected in [None, Some(ManagedHdrReceipt { revision: 0, ..receipt }),
+                            Some(ManagedHdrReceipt { revision: receipt.revision - 1, ..receipt })] {
+                            slot.receive_readback(wake, Some(receipt), None, Instant::now());
+                            assert!(slot.review_readback_ready());
+                            slot.receive_readback(wake, rejected, None, Instant::now());
+                            assert!(!slot.review_readback_ready());
+                        }
+                        slot.receive_readback(wake, Some(receipt), None, Instant::now());
+                        let ack = ManagedHdrReceipt {
+                            revision: receipt.revision + 1, selected: ManagedHdrMappingId::SoftHighlights,
+                            applied: None, confirmed: None, ..receipt
+                        };
+                        slot.receive_readback(wake, Some(ack), Some((receipt, ack.selected)), Instant::now());
+                        assert_eq!(slot.reconciler.live, Some(ack));
+                        assert!(!slot.review_readback_ready(), "only GET may restore saved-review authority");
+                        let fresh = ManagedHdrReceipt { revision: ack.revision + 1, ..receipt };
+                        slot.receive_readback(wake, Some(fresh), None, Instant::now());
+                        ctx.data_mut(|d|d.insert_temp(id,slot));
+                    }
                     let called = calls.clone();
                     let mut rows = vec![];
                     hdr_rows(&mut rows,shown,true);
@@ -2496,7 +2552,7 @@ mod managed_hdr_runtime {
                             called.set(called.get()+1);
                         });
                     let cached = ctx.data(|d| d.get_temp::<Slot>(id)).unwrap();
-                    assert_eq!(cached.reconciler.live.is_none(), expired);
+                    assert!(cached.review_readback_ready(), "fresh independent GET is required to show Save");
                     // Execute the actual row callback (including all gesture/capability guards).
                     let effect = rows.into_iter().find_map(|row| match row {
                         Row::Button {key, act:Act::Effect(f), ..} if key=="disp-hdr-mapping-save" => Some(f), _=>None,

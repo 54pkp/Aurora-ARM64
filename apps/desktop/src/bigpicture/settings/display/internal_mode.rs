@@ -25,7 +25,7 @@ impl Scope {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ReviewUi {
     scope: Scope, generation: u64, ticket: u64, choice: ModeChoice,
-    identity: [u8;32], original: Mode, target: Mode, rotation: &'static str,
+    identity: [u8;32], original: Mode, original_choice: Option<ModeChoice>, target: Mode, rotation: &'static str,
     last_frame: u64, preview_frame: Option<u64>, keep_at: std::time::Instant,
     decision: Option<bool>,
 }
@@ -41,6 +41,20 @@ impl ReviewUi {
         self.matches(scope, source, frame) && self.decision.is_none()
             && source.phase == Phase::Preview && source.remaining_ms != 0
             && self.preview_frame.is_some_and(|painted| frame > painted)
+    }
+
+    fn admits_decision(&self, painted: &Self, scope: Option<Scope>, source: &Readback,
+        frame: u64, focus: Option<Id>, keep: bool) -> bool {
+        // The current view may still be a valid review without being this
+        // particular painted action. Never spend a Keep edge on Cancel or
+        // an old Cancel on Keep merely because both belong to this review.
+        focus == Some(row_id(if keep { KEEP } else { CANCEL }))
+            && painted.scope == self.scope && painted.generation == self.generation
+            && painted.ticket == self.ticket && painted.identity == self.identity
+            && painted.original == self.original && painted.original_choice == self.original_choice
+            && painted.choice == self.choice && painted.target == self.target
+            && painted.rotation == self.rotation && painted.decision.is_none()
+            && self.deliberate(scope, source, frame)
     }
 }
 fn review(ctx: &egui::Context) -> Option<ReviewUi> { ctx.data(|d| d.get_temp(key())) }
@@ -312,6 +326,9 @@ fn state_key(s: &Readback, choice: ModeChoice) -> String {
     format!("internal:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{choice:?}:{:?}",
         s.generation,s.ticket,s.phase,s.current,s.rotation,s.choice,s.target_for(choice))
 }
+fn mode_option_key(s: &Readback, scope: Scope, choice: ModeChoice) -> String {
+    format!("{scope:?}:{:?}:{:?}:{:?}:{}", s.identity, s.resolutions, s.preferred, state_key(s,choice))
+}
 fn start_at(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
     scope: Scope, source: &Readback, choice: ModeChoice, return_row: &'static str) {
     let live = Scope::current(bp,f,ctx,launcher_output_scope(ctx));
@@ -328,7 +345,8 @@ fn start_checked(f: &mut Frame, ctx: &egui::Context, scope: Scope, live: Option<
     let Some(target)=source.target_for(choice) else {return;};
     let Some(rotation)=panel_refresh::known_panel_rotation(&source.rotation) else {return;};
     if let Ok(ticket) = begin(source,choice) {
-        store_review(ctx, ReviewUi { scope,generation:source.generation,ticket,choice,identity,original,target,rotation,
+        store_review(ctx, ReviewUi { scope,generation:source.generation,ticket,choice,identity,original,
+            original_choice:source.choice,target,rotation,
             last_frame:ctx.cumulative_frame_nr(),preview_frame:None,
             keep_at:std::time::Instant::now(),decision:None });
         ctx.data_mut(|d| d.insert_temp(review_return_key(),(scope,source.generation,ticket,return_row)));
@@ -350,7 +368,7 @@ fn step_with(s: &Readback, scope: Scope, include_auto: bool, return_row: &'stati
             ModeChoice::Override(_) => target,
         };
         // Fence renewal after a visit/output change even if visible names coincide.
-        let key = format!("{scope:?}:{:?}:{:?}:{:?}:{}", s.identity, s.resolutions, s.preferred, state_key(s,c));
+        let key = mode_option_key(s,scope,c);
         (key, label)
     }).collect();
     let source = s.clone();
@@ -560,7 +578,12 @@ fn terminal_review(s: &Readback, r: &ReviewUi, scope: Option<Scope>) -> Option<T
             .map(TerminalReview::Save)
             .unwrap_or(TerminalReview::Unverified),
         Phase::Reverted if s.ready() && s.generation == r.generation && s.remaining_ms == 0
-            && s.identity == Some(r.identity) && s.rotation == r.rotation && s.current == Some(r.original) =>
+            && s.identity == Some(r.identity) && s.rotation == r.rotation && s.current == Some(r.original)
+            // The guardian's observed readback may lose an Auto/Override
+            // policy witness when its catalogue changes. Equal physical
+            // timing alone does not establish the original preference.
+            && s.choice == r.original_choice
+            && r.original_choice.is_none_or(|choice| s.target_for(choice) == Some(r.original)) =>
             TerminalReview::Reverted(RevertReason::from_guardian(&s.detail)),
         Phase::Failed => TerminalReview::Failed,
         _ => TerminalReview::Unverified,
@@ -588,8 +611,7 @@ fn decide(bp: &mut BigPicture,f: &mut Frame,ctx: &egui::Context,painted: ReviewU
     let Some(mut current)=review(ctx) else{return;};
     let source=backend::snapshot();
     let scope=Scope::current(bp,f,ctx,launcher_output_scope(ctx));
-    if current.scope != painted.scope || current.generation != painted.generation || current.ticket != painted.ticket
-        || !review_focus(bp) || !current.deliberate(scope,&source,ctx.cumulative_frame_nr()) {return;}
+    if !current.admits_decision(&painted,scope,&source,ctx.cumulative_frame_nr(),bp.focus.current,keep) {return;}
     let result=if keep { backend::confirm(current.generation,current.ticket) }
         else { backend::cancel(current.generation,current.ticket) };
     if result.is_ok() {
@@ -1240,7 +1262,7 @@ mod tests {
         s.ticket = Some(11);
         let r = ReviewUi {
             scope: scope(), generation: s.generation, ticket: 11, choice: ModeChoice::Auto,
-            identity: s.identity.unwrap(), original, target, rotation: "90", last_frame: 10,
+            identity: s.identity.unwrap(), original, original_choice: s.choice, target, rotation: "90", last_frame: 10,
             preview_frame: None, keep_at: std::time::Instant::now(), decision: None,
         };
         (s, r)
@@ -1407,7 +1429,7 @@ mod tests {
         let target = Mode { width:720, height:1280, ..original };
         let choice = ModeChoice::Override(target.into());
         let r = ReviewUi { scope:scope(), generation:s.generation, ticket:71, choice,
-            identity:s.identity.unwrap(), original, target, rotation:"90", last_frame:10,
+            identity:s.identity.unwrap(), original, original_choice:s.choice, target, rotation:"90", last_frame:10,
             preview_frame:Some(9), keep_at:Instant::now(), decision:Some(true) };
         s.resolutions.push(target.into());
         let terminal = Readback { generation:s.generation+1, current:Some(target),
@@ -1610,7 +1632,7 @@ mod tests {
         let choice = ModeChoice::Override(target.into());
         let review = ReviewUi {
             scope: returned, generation: only_60.generation + 1, ticket: 31,
-            choice, identity: only_60.identity.unwrap(), original, target, rotation: "90",
+            choice, identity: only_60.identity.unwrap(), original, original_choice: only_60.choice, target, rotation: "90",
             last_frame: 10, preview_frame: Some(10), keep_at: Instant::now(), decision: None,
         };
         let mut trial = Readback {
@@ -1690,6 +1712,109 @@ mod tests {
         assert!(matches!(&preview_rows(&s, r)[..], [Row::Choice { note, .. }]
             if note == t!("Waiting for exact display mode readback...")));
         assert!(!r.deliberate(Some(scope()), &s, 11));
+    }
+
+
+
+    #[test]
+    fn m52f_equal_size_modes_keep_distinct_keys_after_refresh_and_replacement() {
+        let (mut s, _) = resolution_review_fixture();
+        s.preferred = Some(s.current.unwrap().into());
+        s.choice = Some(ModeChoice::Auto);
+        let entries = |s: &Readback| choices(s, true).iter()
+            .map(|&c| (c, mode_option_key(s,scope(),c), s.target_for(c))).collect::<Vec<_>>();
+        let old = entries(&s);
+        assert_eq!(old.len(), 3);
+        assert_eq!(old[0].2, old[1].2, "same raster and Hz, different policy");
+        assert_ne!(old[0].1, old[1].1);
+        assert_eq!(entries(&s), old);
+        for refreshed in [
+            Readback { current: Some(Mode { mhz: 60_000, ..s.current.unwrap() }), ..s.clone() },
+            Readback { identity: Some([9;32]), ..s.clone() },
+            Readback { resolutions: vec![s.current.unwrap().into()], ..s.clone() },
+            Readback { generation: s.generation + 1, ..s.clone() },
+        ] {
+            let live = entries(&refreshed);
+            assert!(!live.is_empty());
+            assert!(live.iter().all(|(_, key, _)| old.iter().all(|(_, before, _)| before != key)));
+            assert!(live.iter().any(|(choice,_,_)| Some(*choice) == refreshed.choice));
+        }
+        let missing = Readback { resolutions: vec![], ..s };
+        assert!(entries(&missing).is_empty(), "an invalid catalogue cannot offer the old mode");
+    }
+
+    #[test]
+    fn m52f_same_timing_cancel_must_prove_original_policy() {
+        let (mut s, mut r) = resolution_review_fixture();
+        // Auto and explicit Override can mean the identical physical timing.
+        r.target = r.original;
+        r.choice = ModeChoice::Override(r.original.into());
+        r.original_choice = Some(ModeChoice::Auto);
+        r.preview_frame = Some(10);
+        r.decision = Some(false);
+        s.preferred = Some(r.original.into());
+        s.phase = Phase::Reverted;
+        s.remaining_ms = 0;
+        s.choice = r.original_choice;
+        s.detail = "Internal mode cancelled".into();
+        assert_eq!(terminal_review(&s, &r, Some(scope())),
+            Some(TerminalReview::Reverted(RevertReason::Cancelled)));
+        // A refreshed preferred-mode catalogue can invalidate the old Auto
+        // witness while the exact pixels/mHz are still the original mode.
+        let mut vanished = s.clone();
+        vanished.preferred = s.resolutions.iter().copied().find(|c| *c != r.original.into());
+        vanished.choice = None;
+        assert_eq!(terminal_review(&vanished, &r, Some(scope())), Some(TerminalReview::Unverified));
+        let stale_auto = Readback { choice: r.original_choice, ..vanished };
+        assert_eq!(terminal_review(&stale_auto, &r, Some(scope())), Some(TerminalReview::Unverified));
+        let wrong = Readback { choice: Some(r.choice), ..s.clone() };
+        assert_eq!(terminal_review(&wrong, &r, Some(scope())), Some(TerminalReview::Unverified));
+        assert!(preference::confirmed(&r, &wrong).is_none());
+        // Unknown previous policy remains unknown; never silently claim Auto.
+        let unknown = ReviewUi { original_choice: None, ..r };
+        assert_eq!(terminal_review(&Readback { choice: None, ..s.clone() }, &unknown, Some(scope())),
+            Some(TerminalReview::Reverted(RevertReason::Cancelled)));
+        assert_eq!(terminal_review(&s, &unknown, Some(scope())), Some(TerminalReview::Unverified));
+        // Exact explicit Keep after a fresh review is still allowed even when
+        // the policy changes at the identical physical mode.
+        let kept = Readback { generation: r.generation + 1, phase: Phase::Confirmed,
+            choice: Some(r.choice), ..s };
+        assert!(matches!(terminal_review(&kept, &ReviewUi { decision: Some(true), ..r }, Some(scope())),
+            Some(TerminalReview::Save(_))));
+        assert!(preference::confirmed(&r, &kept).is_none());
+    }
+
+    #[test]
+    fn m52f_review_action_requires_exact_painted_row_and_target() {
+        let (mut s, mut r) = resolution_review_fixture();
+        r.preview_frame = Some(10);
+        r.last_frame = 11;
+        s.current = Some(r.target);
+        s.phase = Phase::Preview;
+        s.remaining_ms = 5_000;
+        let accept = |painted: &ReviewUi, state: &Readback, focus, keep|
+            r.admits_decision(painted, Some(scope()), state, 11, focus, keep);
+        assert!(accept(&r, &s, Some(row_id(KEEP)), true));
+        assert!(accept(&r, &s, Some(row_id(CANCEL)), false));
+        assert!(!accept(&r, &s, Some(row_id(CANCEL)), true), "old Confirm cannot use Cancel focus");
+        assert!(!accept(&r, &s, Some(row_id(KEEP)), false), "old Cancel cannot use Confirm focus");
+        assert!(!accept(&r, &s, Some(row_id(MODE)), true));
+        assert!(!accept(&r, &s, None, true));
+        let mut old_rate = r;
+        old_rate.target.mhz = 60_000;
+        assert!(!accept(&old_rate, &s, Some(row_id(KEEP)), true));
+        let old_choice = ReviewUi { choice: ModeChoice::Override(r.target.into()), ..r };
+        assert!(!accept(&old_choice, &s, Some(row_id(KEEP)), true));
+        let old_policy = ReviewUi { original_choice: Some(ModeChoice::Auto), ..r };
+        assert!(!accept(&old_policy, &s, Some(row_id(KEEP)), true));
+        let mut replaced = s.clone();
+        replaced.identity = Some([4;32]);
+        assert!(!accept(&r, &replaced, Some(row_id(KEEP)), true));
+        let new_rate = Readback { current: Some(Mode { mhz: 60_000, ..r.target }), ..s.clone() };
+        assert!(!accept(&r, &new_rate, Some(row_id(KEEP)), true));
+        assert!(!r.admits_decision(&r, Some(scope()), &s, 10, Some(row_id(KEEP)), true));
+        assert!(!r.admits_decision(&r, Some(Scope { visit: 8, ..scope() }), &s,
+            11, Some(row_id(KEEP)), true));
     }
 
     #[test]
@@ -2111,7 +2236,7 @@ mod tests {
         replay_internal_row_focus();
         let mut s=fixture();s.ticket=Some(11);s.phase=Phase::Preview;s.remaining_ms=9000;
         let r=ReviewUi{scope:scope(),generation:7,ticket:11,choice:ModeChoice::Auto,
-            identity:[3;32],original:s.current.unwrap(),target:s.current.unwrap(),rotation:"90",
+            identity:[3;32],original:s.current.unwrap(),original_choice:s.choice,target:s.current.unwrap(),rotation:"90",
             last_frame:10,preview_frame:Some(10),keep_at:std::time::Instant::now(),decision:None};
         let rows=preview_rows(&s,r);
         assert!(matches!(&rows[1],Row::Button{key,..} if key==CANCEL));

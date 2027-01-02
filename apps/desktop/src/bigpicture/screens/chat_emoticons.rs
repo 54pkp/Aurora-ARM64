@@ -1080,11 +1080,14 @@ impl TrayHistory {
     }
 
     fn variant_extras(&self, available: &[PickerItem]) -> Vec<PickerItem> {
-        // A Recent variant remains selectable only while its parent is in
-        // the current catalog/filter. No variants are added to the All strip.
+        // Recent and Favorites share only currently eligible parent variants.
+        // A successful favorite outlives the bounded MRU; neither adds variants
+        // to All, and dropping the parent from the filter still hides its tones.
         available.iter().filter_map(PickerItem::variant_base)
             .flat_map(|base| emoji_family(base).iter().copied().skip(1))
-            .map(picker_emoji).filter(|item| self.recent.contains(item)).collect()
+            .map(picker_emoji)
+            .filter(|item| self.recent.contains(item) || self.favorites.contains(item))
+            .collect()
     }
 
     fn remember(&mut self, item: &PickerItem) {
@@ -4826,4 +4829,81 @@ mod tests {
         assert_eq!(full.len(), MAX_DRAFT_CHARS - 1);
     }
 
+
+    #[test]
+    fn m52d_favorited_recent_tone_outlives_mru_eviction_only_in_its_category() {
+        let bases = collect_items_from_inventory(None);
+        let mut history = TrayHistory::default();
+        let owner = Id::new((42_u64, 1_u64));
+        history.bind(Some(owner));
+        let base = picker_emoji("\u{1f44d}");
+        let tone = picker_emoji("\u{1f44d}\u{1f3fd}");
+        let other_tone = picker_emoji("\u{1f44d}\u{1f3ff}");
+        let project = |history: &TrayHistory, tab: TrayTab, available: &[PickerItem]| {
+            if tab == TrayTab::All { return history.items(tab, available); }
+            let expanded: Vec<_> = available.iter().cloned()
+                .chain(history.variant_extras(available)).collect();
+            history.items(tab, &expanded)
+        };
+
+        // Successful insertion enters Recent, where the actual tray exposes
+        // Favorite. Selecting another tone must not borrow this favorite.
+        history.remember(&tone);
+        history.remember(&other_tone);
+        history.toggle_favorite(&tone);
+        assert_eq!(project(&history, TrayTab::Recent, &bases), vec![other_tone.clone(), tone.clone()]);
+        assert_eq!(project(&history, TrayTab::Favorites, &bases), vec![tone.clone()]);
+        assert!(!project(&history, TrayTab::All, &bases).contains(&tone));
+        assert_eq!(history.variant_extras(&bases).iter().filter(|item| *item == &tone).count(), 1);
+
+        // Exact production MRU limit, not a synthetic direct deletion.
+        for item in bases.iter().take(MAX_OWNED_EMOTICONS) {
+            history.remember(item);
+        }
+        assert_eq!(history.recent.len(), MAX_OWNED_EMOTICONS);
+        assert!(!history.recent.contains(&tone));
+        assert!(!history.recent.contains(&other_tone));
+        assert!(history.favorites.contains(&tone));
+        assert_eq!(project(&history, TrayTab::Favorites, &bases), vec![tone.clone()]);
+        assert!(!project(&history, TrayTab::Recent, &bases).contains(&tone));
+        assert!(!project(&history, TrayTab::All, &bases).contains(&tone));
+        assert_eq!(history.variant_extras(&[base.clone()]), vec![tone.clone()]);
+        assert!(history.variant_extras(&[picker_emoji("\u{1f44e}")]).is_empty());
+
+        // Explicit removal after eviction works and another login cannot
+        // project stale favorites even though the exact parent exists.
+        history.toggle_favorite(&tone);
+        assert!(project(&history, TrayTab::Favorites, &bases).is_empty());
+        history.remember(&tone);
+        history.toggle_favorite(&tone);
+        history.bind(Some(Id::new((42_u64, 2_u64))));
+        assert!(history.variant_extras(&bases).is_empty());
+        assert!(project(&history, TrayTab::Favorites, &bases).is_empty());
+        assert!(project(&history, TrayTab::Recent, &bases).is_empty());
+    }
+
+    #[test]
+    fn m52d_missing_art_token_keeps_distinct_cell_and_draft_plan_on_partial_tail() {
+        let base = "\u{1f44d}";
+        let tone = "\u{1f44d}\u{1f3fd}";
+        let missing = picker_emoji_with(tone, |_| None);
+        let base_item = picker_emoji(base);
+        assert_eq!(missing.token(), tone);
+        assert_eq!(picker_emoji_with(tone, |_| Some((base.len(), "base".into()))), missing);
+        let scope = Id::new("m52d-synthetic-picker");
+        assert_ne!(cell_id(scope, TrayTab::Recent, &missing), cell_id(scope, TrayTab::Recent, &base_item));
+        assert_ne!(cell_id(scope, TrayTab::Recent, &missing), cell_id(scope, TrayTab::Favorites, &missing));
+        for scale in [1.0, 1.42, 1.5] {
+            let scale = picker_scale(scale, 430.0, 225.0).unwrap();
+            let layout = tray_layout(Rect::from_min_size(Pos2::ZERO, vec2(430.0, 225.0)), scale).unwrap();
+            let cap = layout.cols * layout.max_rows;
+            let count = cap + 1;
+            assert_eq!(tray_wheel_index(cap - 1, count, cap, true), Some(cap));
+            assert_eq!(tray_next(cap, count, layout.cols, Dir::Right), Some(0));
+            assert_eq!(tray_grid_height(count, cap, layout.cols, tray_cell_height(scale), 6.0 * scale),
+                tray_grid_height(cap, cap, layout.cols, tray_cell_height(scale), 6.0 * scale));
+        }
+        assert_eq!(insertion_plan_with((2, 2, false), &missing.token()), Some((2, false)));
+        assert_eq!(insertion_plan_with((2, 1, false), &missing.token()), None);
+    }
 }

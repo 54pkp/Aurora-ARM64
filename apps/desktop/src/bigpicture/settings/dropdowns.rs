@@ -483,7 +483,11 @@ fn wide_slider_pointer_id(id: Id, kind: WideSliderKind, visit: u64, fraction: Op
     if let WideSliderKind::NightTint(revision, wake) = kind {
         return range.with((visit, revision, wake));
     }
-    if matches!(kind, WideSliderKind::ViewScale | WideSliderKind::AccessibilityViewScale | WideSliderKind::Magnifier) {
+    if matches!(kind, WideSliderKind::ViewScale | WideSliderKind::AccessibilityViewScale |
+        WideSliderKind::TextScale | WideSliderKind::Magnifier) {
+        // Display's text rail uses the generic Settings pointer lease; its
+        // press must bind the exact visit and readback just like ViewScale.
+        // Accessibility's dedicated scoped lease keeps its existing path.
         range.with((visit, fraction.map(f32::to_bits)))
     } else { range }
 }
@@ -503,6 +507,70 @@ pub(super) fn settings_wide_slider_pick(slider: WideSlider, fraction: Option<f32
     let fraction = fraction.unwrap_or(0.0);
     let travel = primitives::compute_sp_slider_geometry(field, fraction, scale).track;
     settings_wide_slider_index(x, fraction, travel, slider.steps)
+}
+
+#[test]
+fn w53_display_text_range_rejects_replaced_readback_and_visit_at_all_scales() {
+    let rail = Id::unique(("bp-set-row", DISPLAY, "disp-acc-text-scale"));
+    let key = |visit, readback: Option<f32>|
+        wide_slider_pointer_id(rail, WideSliderKind::TextScale, visit, readback);
+    assert_ne!(key(7, Some(0.5)), key(8, Some(0.5)));
+    assert_ne!(key(7, Some(0.5)), key(7, Some(0.6)));
+    assert_ne!(key(7, Some(0.5)), key(7, None));
+    assert_eq!(key(7, Some(0.5)), key(7, Some(0.5)));
+
+    for scale in [1.0, 1.42, 1.5] {
+        for (new_visit, new_value, outside) in [
+            (7, 125u8, false), (8, 125, false), (7, 130, false), (7, 125, true),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let row = Rect::from_min_size(pos2(60.0, 80.0), vec2(600.0, 100.0 * scale));
+            let track = Rect::from_min_size(pos2(100.0, 100.0), vec2(520.0, 26.0 * scale));
+            let clip = Rect::from_min_size(Pos2::ZERO, vec2(850.0, 640.0));
+            let touch = track.expand2(vec2(0.0, 10.0 * scale)).intersect(row).intersect(clip);
+            let travel = primitives::compute_sp_slider_geometry(track, 0.5, scale).track;
+            let end = pos2(travel.right(), travel.center().y);
+            let button = |pressed| egui::Event::PointerButton {
+                pos: end, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            let slider = WideSlider { kind: WideSliderKind::TextScale, steps: TEXT_SCALE_STEPS.len(), enabled: true };
+            let mut frames = vec![(vec![egui::Event::PointerMoved(end)], 7, 125), (vec![button(true)], 7, 125)];
+            if outside { frames.push((vec![egui::Event::PointerMoved(pos2(end.x, 400.0))], 7, 125)); }
+            frames.push((vec![button(false)], new_visit, new_value));
+            let first_release = frames.len() - 1;
+            // A rejected old contact must not consume a genuinely new drag.
+            frames.extend([(vec![egui::Event::PointerMoved(end)], new_visit, new_value),
+                (vec![button(true)], new_visit, new_value), (vec![button(false)], new_visit, new_value)]);
+            let last_release = frames.len() - 1;
+            let mut effects = Vec::new();
+            for (frame, (events, visit, current)) in frames.into_iter().enumerate() {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events, ..Default::default() }, |ui| {
+                    let fraction = Some(f32::from(current - 100) / 50.0);
+                    let id = wide_slider_pointer_id(rail, slider.kind, visit, fraction);
+                    let body = W21BodyInput { native: true, active: true, scrolling: false, direction: None,
+                        clip, reveal: std::cell::Cell::new(None) };
+                    let reply = ui.interact(touch, id, egui::Sense::click_and_drag());
+                    // Exact production generic wide-range pointer admission.
+                    let accepted = body.pointer(ui, id, if body.visible(row, Some(track)) { touch } else { Rect::NOTHING },
+                        Some(&reply), reply.clicked_by(egui::PointerButton::Primary) || reply.drag_stopped());
+                    if accepted {
+                        let pick = reply.interact_pointer_pos()
+                            .and_then(|pos| settings_wide_slider_pick(slider, fraction, track, scale, pos.x))
+                            .and_then(|index| TEXT_SCALE_STEPS.get(index).copied());
+                        effects.push((frame, pick));
+                    }
+                });
+                textures.finish(&mut out);
+            }
+            let first_admitted = new_visit == 7 && new_value == 125 && !outside;
+            let mut expected = Vec::new();
+            if first_admitted { expected.push((first_release, Some(150))); }
+            expected.push((last_release, Some(150)));
+            assert_eq!(effects, expected, "scale={scale} visit={new_visit} value={new_value} outside={outside}");
+        }
+    }
 }
 
 #[test]

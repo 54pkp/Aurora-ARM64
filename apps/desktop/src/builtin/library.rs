@@ -10361,6 +10361,7 @@ impl Library {
             }
 
             let mut preview = None;
+            let mut play_cta = false;
             // Play bar.
             egui::Frame::new().fill(t.chrome).corner_radius(t.corner()).inner_margin(Margin::symmetric(20, 14)).outer_margin(Margin::symmetric(24, 0)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -10479,6 +10480,7 @@ impl Library {
                             }
                             Some(g) => {
                                 let r = w::button(ui, t, Some(icons::PLAY), t!("Play"), w::Kind::Play, w::Size::Lg);
+                                play_cta = ui.is_enabled() && !r.clicked();
                                 if r.clicked() {
                                     let args = self.launch_args_for(id);
                                     self.launch_or_notice(ctx, id, g.install_dir.clone(), args);
@@ -10511,21 +10513,24 @@ impl Library {
                         }
                         if let Some(g) = &installed {
                             w::stat(ui, t, t!("Size"), &ui::bytes(g.size_on_disk));
-                            // Where the game's Steam features come from (see docs/steam-compatibility.md).
-                            // Worked out in the background: reading the install folder
-                            // would hold up the frame (the stat appears a moment later).
-                            let mode = (!soundtrack).then(|| owned.as_ref().and_then(|o| client::launch_mode_peek(o, &g.install_dir))).flatten();
-                            if !soundtrack && owned.is_some() && mode.is_none() && viewport_visible(ui) {
-                                ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
-                            }
-                            if !soundtrack && client::STANDALONE_ARM && owned.is_some() {
-                                preview = Some(launch_hint::preview(mode.as_ref()));
-                            } else if let Some(mode) = mode {
+                            // Use the real Play face plus the shared detail projection,
+                            // which can also see the current Verify/Pending states.
+                            let current = play_cta && !soundtrack && self.selected == Some(id)
+                                && self.dialog.is_none() && !self.launch_dialog_pending()
+                                && viewport_visible(ui) && ui.opacity() >= 0.99;
+                            let action = if current { self.detail_action_for_copy(ctx, id, Some(g)) }
+                                else { MainAction::StorePage };
+                            let observed = launch_hint::observe_legacy_preview(ui, "library", 0,
+                                ctx.state, ctx.local, id, Some(g), action, current, false);
+                            let sample = observed.as_ref().and_then(launch_hint::LegacyPreview::fresh_sample);
+                            if client::STANDALONE_ARM {
+                                preview = observed.as_ref().map(|_| launch_hint::legacy_preview_text(sample));
+                            } else if let Some((_, mode, _)) = sample {
                                 let (mode, why) = match mode {
                                     client::LaunchMode::Aurora => (t!("Aurora"), t!("Achievements, cloud saves and friends work through Aurora.").to_string()),
                                     client::LaunchMode::OfficialSteam { anti_cheat } => (if anti_cheat == client::STEAM_DRM { t!("Runs through Steam (Steam DRM)") } else if cfg!(windows) { t!("Runs through Steam (anti-cheat)") } else { t!("Runs through Steam") }, t!("Uses {name}: starts through the official Steam client, which opens in the background.", name = anti_cheat)),
                                     client::LaunchMode::HeadlessHost { .. } => (t!("Your Steam (no window)"), t!("Starts a limited, windowless instance of your own installed Steam in the background, with no store or friends. It signs in and closes when the game does.").to_string()),
-                                    client::LaunchMode::NoSteam { reason } => (t!("Starts without Steam"), i18n::tr_dyn(&reason)),
+                                    client::LaunchMode::NoSteam { reason } => (t!("Starts without Steam"), i18n::tr_dyn(reason)),
                                 };
                                 ui.add_space(20.0);
                                 ui.scope(|ui| w::stat(ui, t, t!("Steam features"), mode)).response.on_hover_text(why);
@@ -10560,6 +10565,9 @@ impl Library {
                     });
                 });
             });
+            if !play_cta {
+                launch_hint::retire_legacy_preview(ui, "library");
+            }
             ui.add_space(10.0);
             if !soundtrack && let Some(app) = &owned {
                 let labels = compat_label::compatibility_summary(app.deck, preview.as_deref());

@@ -278,7 +278,7 @@ mod tests {
     fn review()->ReviewUi {
         ReviewUi{scope:Scope{visit:1,wake:2,owner:4,login:5,viewport:egui::ViewportId::ROOT},
             generation:7,ticket:11,choice:ModeChoice::Auto,identity:[3;32],
-            original:Mode{width:720,height:1280,mhz:120000},
+            original:Mode{width:720,height:1280,mhz:120000},original_choice:None,
             target:Mode{width:1080,height:1920,mhz:120000},rotation:"90",last_frame:12,
             preview_frame:Some(10),keep_at:std::time::Instant::now(),decision:Some(true)}
     }
@@ -448,5 +448,36 @@ mod tests {
             assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
             assert_eq!(std::fs::read(&target).unwrap(), b"untouched-target");
         }
+    }
+
+    #[test]
+    fn m52f_cancelled_same_geometry_policy_does_not_overwrite_saved_preference() {
+        let mut r = review();
+        r.target = r.original;
+        r.original_choice = Some(ModeChoice::Override(r.original.into()));
+        r.choice = ModeChoice::Auto;
+        let prior = ReviewUi { choice: r.original_choice.unwrap(), ..r };
+        let old = confirmed(&prior, &final_state(&prior)).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(BASENAME);
+        persist_at(&old, &path, || true).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        r.decision = Some(false);
+        let reverted = Readback { generation:r.generation, phase:Phase::Reverted,
+            choice:r.original_choice, ..final_state(&r) };
+        assert!(confirmed(&r, &reverted).is_none());
+        assert!(confirmed(&r, &final_state(&r)).is_none(), "late Keep receipt cannot spend a Cancel");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        r.decision = Some(true);
+        let mut new_rate = final_state(&r);
+        new_rate.current.as_mut().unwrap().mhz = 60_000;
+        assert!(confirmed(&r, &new_rate).is_none(), "same geometry at other refresh is not the choice");
+        assert_eq!(read(&path).unwrap(), Some(old));
+        let fresh = confirmed(&r, &final_state(&r)).unwrap();
+        persist_at(&fresh, &path, || true).unwrap();
+        assert_eq!(read(&path).unwrap(), Some(fresh));
+        assert_ne!(std::fs::read(&path).unwrap(), before);
     }
 }
