@@ -9942,3 +9942,110 @@ mod support_read_order_tests {
         assert!(matches!(&st.support_tickets, Some(Ok(rows)) if rows.is_empty()));
     }
 }
+
+#[cfg(test)]
+mod m54j_room_ticket_tests {
+    use super::*;
+    use crate::{
+        GroupHistoryOutcome as Outcome, GroupHistoryReadTicket as Ticket, GroupHistoryStatus as Status,
+        chat_groups::{ActiveGroups, observe_history_navigation, install_synthetic_history_roster},
+        session::community_order,
+    };
+
+    #[test]
+    fn m54j_revisited_room_rejects_old_pages_without_marking_rooms_read() {
+        let owner = 101;
+        let epoch = community_order();
+        let (group, sibling, a, b) = (41, 88, 9, 10);
+        let channel = |id| model::ChatRoomChannel { id, time_last_ack: 20, ..Default::default() };
+        let joined = |id, time_joined, rooms| ChatGroup {
+            id, time_joined, my_rank: 20, default_role_id: 7, rooms,
+            role_actions: vec![model::ChatRoleActions {
+                role_id: 7, can_view_history: true, ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let original = joined(group, 10, vec![channel(a), channel(b)]);
+        let other = joined(sibling, 11, vec![channel(a)]);
+        let active = ActiveGroups::default();
+        active.bind_history_view(owner, epoch);
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: owner, account: "synthetic".into() });
+        state.apply(&Event::LaunchEpoch { owner, epoch });
+        state.apply(&Event::Link(crate::Link::Online));
+        let roster = |state: &mut State, groups: Vec<ChatGroup>| {
+            assert!(install_synthetic_history_roster(&active, &groups));
+            state.apply(&Event::ChatGroups(groups));
+        };
+        roster(&mut state, vec![original.clone(), other.clone()]);
+        let row = |group_id, chat_id, from, time, ordinal| GroupMessage {
+            group_id, chat_id, from, time, ordinal, text: format!("row {time}/{ordinal}"),
+            invite: None, group_invite: None, deleted: false, server_msg: None,
+            reactions: Vec::new(), mentioned_me: false, media: Vec::new(),
+        };
+        for message in [row(group, a, 202, 50, 2), row(group, b, 303, 45, 1),
+            row(sibling, a, 404, 70, 1)] {
+            state.apply(&Event::GroupMessage(message));
+        }
+        assert_eq!(state.total_unread(), 3);
+        let request = |state: &mut State, room, before| {
+            let order = community_order();
+            let read = active.history_request(group, room, order).unwrap();
+            let (group, room, membership, visit) = read.turn();
+            let ticket = Ticket { owner, epoch, group, room, before, order, membership, visit };
+            state.apply(&Event::GroupHistoryReadback { ticket, outcome: Outcome::Loading });
+            ticket
+        };
+        let page = |state: &mut State, ticket, more, messages| {
+            state.apply(&Event::GroupHistoryReadback { ticket, outcome: Outcome::Page { more, messages } });
+        };
+
+        let old_a = request(&mut state, a, None);
+        observe_history_navigation(owner, epoch, Some((group, b)), false);
+        // The old Loading entry still exists; navigation alone must revoke it.
+        page(&mut state, old_a, false, vec![row(group, a, 202, 30, 1)]);
+        assert_eq!(state.group_messages.get(&(group, a)).unwrap().len(), 1, "retired room page");
+        let current_b = request(&mut state, b, None);
+        page(&mut state, current_b, false, vec![row(group, a, 303, 32, 1)]);
+        assert_eq!(state.group_history_status(group, b, None), Some((current_b.order, Status::Loading)));
+        page(&mut state, current_b, false, vec![row(group, b, 303, 40, 1)]);
+        assert_eq!(state.total_unread(), 3, "history alone must not acknowledge");
+
+        let current_a = request(&mut state, a, None);
+        assert_ne!(old_a.visit, current_a.visit);
+        page(&mut state, current_a, true, vec![row(group, a, 202, 50, 1), row(group, a, 202, 25, 1)]);
+        let before = state.group_history_cursor(group, a).unwrap();
+        assert_eq!(before, (25, 1));
+        let older = request(&mut state, a, Some(before));
+        page(&mut state, older, false, vec![row(group, a, 202, 25, 1), row(group, a, 202, 23, 1)]);
+        page(&mut state, old_a, true, vec![row(group, a, 202, 22, 1)]);
+        let rows = state.group_messages.get(&(group, a)).unwrap();
+        assert_eq!(rows.iter().map(|r| (r.time, r.ordinal)).collect::<Vec<_>>(),
+            [(23, 1), (25, 1), (50, 1), (50, 2)]);
+        assert_eq!(state.group_history_cursor(group, a), Some((23, 1)));
+        assert_eq!(state.group_more_history.get(&(group, a)), Some(&false));
+        assert_eq!(state.total_unread(), 3);
+
+        // Only the explicit read acknowledges A, not a history response or another room.
+        assert_eq!(state.mark_group_read(group, a), Some(50));
+        assert_eq!(state.mark_group_read(group, a), None);
+        state.apply(&Event::GroupAck { group_id: group, chat_id: a, timestamp: 45 });
+        assert_eq!(state.chat_groups[&group].channel(a).unwrap().time_last_ack, 50);
+        assert_eq!(state.chat_groups[&group].channel(b).unwrap().unread, 1);
+        assert_eq!(state.chat_groups[&sibling].channel(a).unwrap().unread, 1);
+
+        let retired = request(&mut state, a, None);
+        roster(&mut state, vec![other.clone()]);
+        state.apply(&Event::ChatGroupRemoved(group));
+        roster(&mut state, vec![joined(group, 60, original.rooms), other]);
+        page(&mut state, retired, false, vec![row(group, a, 202, 49, 1)]);
+        assert!(state.group_messages.get(&(group, a)).is_none());
+        let reopened = request(&mut state, a, None);
+        assert_ne!(retired.membership, reopened.membership);
+        page(&mut state, reopened, false, vec![row(group, a, 202, 49, 1)]);
+        assert_eq!(state.group_history_cursor(group, a), Some((49, 1)));
+        assert_eq!(state.chat_groups[&group].channel(a).unwrap().time_last_ack, 20);
+        assert_eq!(state.chat_groups[&group].channel(a).unwrap().unread, 0);
+        assert_eq!(state.total_unread(), 1);
+    }
+}

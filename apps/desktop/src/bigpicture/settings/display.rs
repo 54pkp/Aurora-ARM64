@@ -3649,6 +3649,105 @@ mod w09_st04_scale_tests {
     }
 
     #[test]
+    fn m54j_manual_to_auto_cancel_under_logical_resize_keeps_saved_value_and_text() {
+        use crate::bigpicture::{picture_scale, steam_ui::settings_paint as paint};
+
+        let manual = ViewScalePreference::Manual(1.37);
+        let auto = manual.request_auto(true).unwrap();
+        let full_hd = vec2(1920.0, 1080.0);
+        let temporary = vec2(1280.0, 720.0);
+        let label = "Display";
+        let text_pct = 150;
+        let ctx = egui::Context::default();
+        ctx.options_mut(|opt| opt.max_passes = 1.try_into().unwrap());
+        paint::publish_native_text_scale(&ctx, text_pct);
+
+        let mut shown = None;
+        let mut saved = manual;
+        // Distinct logical sizes and native DPR, without setting real display state.
+        // An Auto candidate never writes the 137% baseline. After cancelling and
+        // re-entering, the new visit must not accept the old review callback.
+        for (step, size, dpr, layout, draft_visible) in [
+            (0, full_hd, 1.0, 1.37, false),
+            (1, full_hd, 1.0, 1.0, true),
+            (2, temporary, 1.25, 0.92, true),
+            (3, temporary, 1.25, 0.92 * 1.37, false),
+            (4, full_hd, 1.0, 1.0, true),
+            (5, temporary, 1.25, 0.92, false),
+            (6, full_hd, 1.0, 1.0, false),
+        ] {
+            let mut raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+                ..Default::default() };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+            let mut out = ctx.run_ui(raw, |ui| {
+                let ctx = ui.ctx();
+                let visit = if step < 4 { 7 } else { 8 };
+                let bounds = ctx.content_rect();
+                assert_eq!(bounds.size(), size);
+                assert_eq!(ctx.pixels_per_point(), dpr);
+                let scope = DisplayScaleAnchorScope {
+                    bounds, pixels_per_point: ctx.pixels_per_point(), ..w52_display_anchor_scope(visit)
+                };
+                assert!(rendered_settings_scale(ctx).is_none(), "previous layout is not live");
+
+                if matches!(step, 1 | 4) {
+                    let old = shown;
+                    let next = SettingsScalePreview {
+                        section: DISPLAY, frame: ctx.cumulative_frame_nr(), visit, owner: ScaleFocusOwner::Auto,
+                        edit: ScaleEdit::View { expected: saved, next: saved.request_auto(true).unwrap() },
+                        deadline: None,
+                    };
+                    let anchor = DisplayScaleAnchor::advance(None, None, Some(scope), (47.0, 51.0), next).unwrap();
+                    let preview_id = scale_preview_id(ctx);
+                    let anchor_id = display_scale_anchor_id(ctx);
+                    ctx.data_mut(|d| { d.insert_temp(preview_id, next); d.insert_temp(anchor_id, anchor); });
+                    if let Some(old) = old {
+                        assert!(take_cancelled_scale_preview(ctx, DISPLAY, visit, old, Some(scope), Some(saved)).is_none());
+                    }
+                    shown = Some(next);
+                } else if step == 3 {
+                    let (_, anchor) = take_cancelled_scale_preview(ctx, DISPLAY, visit, shown.unwrap(),
+                        Some(scope), Some(saved)).expect("Cancel may consume the current review");
+                    assert!(anchor.is_none(), "old scroll cannot be restored at temporary geometry");
+                } else if step == 5 {
+                    // Exercise the same one-use review consumer as Save,
+                    // without calling the host's persistence or output APIs.
+                    let (_, accepted) = take_scale_preview(ctx, DISPLAY, visit, shown.unwrap()).unwrap().view().unwrap();
+                    saved = accepted;
+                }
+
+                let preview = refresh_scale_preview(ctx, DISPLAY, visit, true)
+                    .filter(|p| p.matches_saved(text_pct, Some(saved)));
+                assert_eq!(preview.is_some(), draft_visible);
+                let visible = preview.and_then(SettingsScalePreview::view).map_or(saved, |(_, next)| next);
+                assert_eq!(saved, if step < 5 { manual } else { auto });
+                assert_eq!(visible.manual_restore_value().to_bits(), 1.37_f32.to_bits());
+                if visible.is_auto() {
+                    assert_eq!(visible.request_auto(false), Some(manual));
+                }
+                let page = picture_scale(bounds, ctx.pixels_per_point(), 1.0, None, visible.effective_multiplier(), true);
+                record_settings_page_scale(ctx, Some((page, Some(page * dpr))));
+                assert!((rendered_settings_scale(ctx).unwrap() - layout * dpr).abs() < 0.001);
+                assert_eq!(paint::native_text_scale_pct(ctx), text_pct);
+                assert_eq!(paint::settings_text_scale_pct(ctx), text_pct);
+                let painter = ui.painter().with_clip_rect(bounds);
+                let galley = paint::launcher_category_galley(&painter, label,
+                    egui::FontId::proportional(16.0), egui::Color32::WHITE, 340.0, page);
+                assert!(!galley.elided);
+                painter.galley(bounds.min + vec2(12.0, 20.0), galley, egui::Color32::WHITE);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            let mut inks = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == label =>
+                    Some(text.galley.job.sections[0].format.font_id.size),
+                _ => None,
+            });
+            assert!((inks.next().unwrap() - 16.0 * layout * 1.5).abs() < 0.01, "frame {step}");
+            assert!(inks.next().is_none());
+        }
+    }
+
+    #[test]
     fn sc_scale_01_save_and_cancel_consume_the_initiating_row_once() {
         let ctx = egui::Context::default();
         let manual = ViewScalePreference::Manual(1.25);

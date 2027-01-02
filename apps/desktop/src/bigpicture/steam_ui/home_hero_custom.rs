@@ -2801,6 +2801,108 @@ mod tests {
         });
         assert!(textures.image(replacement_id).is_none());
     }
+    #[test]
+    fn m54i_pending_preload_reverse_preserves_painted_pan_geometry_and_pixels() {
+        use super::super::{Art, Scene, SwitchLayer, art_mesh};
+        use crate::test_textures::FrameTextures;
+        use std::cell::RefCell;
+        static POOL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let ctx = Context::default();
+        let key = |app| (std::path::PathBuf::from("fixture"), 7, app);
+        let jobs = RefCell::new(VecDeque::<Box<dyn FnOnce() + Send>>::new());
+        let run_job = || jobs.borrow_mut().pop_front().unwrap()();
+        let sample = |app, mode, keep| frame_with_decoder_mode(
+            &ctx, key(app), mode, keep, &POOL,
+            |job| jobs.borrow_mut().push_back(job),
+            move |k, play, live| {
+                let bytes = if app == 41 { APNG } else { WEBP };
+                Some(Asset {
+                    uri: format!("fixture:{}", k.2),
+                    source_digest: Sha256::digest(bytes).into(),
+                    clip: decode(bytes, play, live)?,
+                    phase: Phase::default(),
+                    gpu: None,
+                })
+            },
+        ).map(|ready| ready.map(|(uri, handle)| Art {
+            app, uri, texture: egui::load::SizedTexture::from_handle(&handle),
+            _owner: Some(handle),
+        }));
+        let stage = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+        let mut textures = FrameTextures::default();
+        let mut scene = Scene::default();
+        // Use the actual renderer's texture delta and transformed mesh, not a
+        // duplicate pan formula or synthetic texture-ID-only assertion.
+        let pass = |textures: &mut FrameTextures, scene: &mut Scene, app, now, moving, request| {
+            let mut mesh = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput { time: Some(now), screen_rect: Some(stage), ..Default::default() },
+                |ui| {
+                    if request {
+                        let result = sample(app, scene.custom_paint(app, now, moving), scene.custom_keep());
+                        match result {
+                            Ok(ready) => scene.present(ready, false, now, moving),
+                            Err(()) => scene.present(None, true, now, moving),
+                        }
+                    }
+                    if let Some(art) = scene.visible_active(app, moving) {
+                        let zoom = if moving { scene.active_zoom(now) } else { 1.0 };
+                        let actual = art_mesh(art, stage, stage, zoom, 1.0, SwitchLayer::SETTLED).unwrap();
+                        ui.painter().add(egui::Shape::mesh(actual.clone()));
+                        mesh = Some(actual);
+                    }
+                },
+            );
+            textures.with_frame(&mut output, |frame, output| {
+                mesh.map(|m| {
+                    let image = frame.image(m.texture_id).expect("painted mesh texture is resident");
+                    assert!(!output.textures_delta.free.contains(&m.texture_id));
+                    let uploaded = output.textures_delta.set.get(&m.texture_id).is_some_and(|v| !v.is_empty());
+                    let geometry = m.vertices.iter().map(|v| (v.pos, v.uv)).collect::<Vec<_>>();
+                    (m.texture_id, geometry, image.pixels.clone(), uploaded)
+                })
+            })
+        };
+        scene.select(41, 0, 1.0);
+        assert!(pass(&mut textures, &mut scene, 41, 1.0, true, true).is_none());
+        run_job();
+        let first = pass(&mut textures, &mut scene, 41, 1.01, true, true).unwrap();
+        scene.sampled_motion = true;
+        let advanced = pass(&mut textures, &mut scene, 41, 1.16, true, true).unwrap();
+        assert_eq!(first.0, advanced.0);
+        assert_ne!(first.2, advanced.2);
+        assert_eq!(uploaded_frame(&ctx, &key(41)), Some(1));
+        // Start a static neighbor preload but do not let its worker finish.
+        assert!(sample(42, Paint::Preload { animate: false }, scene.custom_keep()).is_err());
+        scene.select(42, 1, 1.18);
+        let held = pass(&mut textures, &mut scene, 42, 1.18, true, true).unwrap();
+        assert_eq!(held.0, advanced.0);
+        assert_eq!(held.2, advanced.2);
+        let still_held = pass(&mut textures, &mut scene, 42, 12.0, true, true).unwrap();
+        assert_eq!((still_held.0, &still_held.1, &still_held.2), (held.0, &held.1, &held.2));
+        assert!(!still_held.3);
+        ctx.set_pixels_per_point(1.5);
+        scene.select(41, 0, 15.0);
+        let returned = pass(&mut textures, &mut scene, 41, 15.0, true, true).unwrap();
+        assert_eq!((returned.0, &returned.1, &returned.2), (held.0, &held.1, &held.2));
+        assert!(!returned.3);
+        // B's late decode may enter its own cache only. It cannot upload,
+        // replace A, or restart its pan while A is actually selected.
+        while !jobs.borrow().is_empty() { run_job(); }
+        assert_eq!(uploaded_frame(&ctx, &key(42)), None);
+        let same = pass(&mut textures, &mut scene, 41, 15.0, true, true).unwrap();
+        assert_eq!((same.0, &same.1, &same.2), (returned.0, &returned.1, &returned.2));
+        assert!(!same.3);
+        let resumed = pass(&mut textures, &mut scene, 41, 15.08, true, true).unwrap();
+        assert_eq!(resumed.0, returned.0);
+        assert_ne!(resumed.1, returned.1);
+        assert_ne!(resumed.2, returned.2);
+        assert_eq!(uploaded_frame(&ctx, &key(41)), Some(0));
+        // In static mode A still resides but is not B's wallpaper.
+        scene.select(42, 1, 15.1);
+        assert!(pass(&mut textures, &mut scene, 42, 15.1, false, false).is_none());
+    }
+
 }
 
 #[test]

@@ -279,3 +279,54 @@ mod m49b_composed_facets_tests {
         assert_eq!(members(&categories, Some(keep_other_conditions)), [10, 20, 40, 80]);
     }
 }
+
+#[cfg(test)]
+mod m54j_collection_tags_tests {
+    use super::*;
+
+    #[test]
+    fn widening_steamos_keeps_deck_tags_and_install_then_clear_recovers_the_catalog() {
+        let steam = |categories, deck, steamos_compat, installed_local, installed_remote| {
+            let app = model::OwnedApp { categories, deck, steamos_compat, ..Default::default() };
+            FacetFacts { installed_local, installed_remote, ..catalog_facts(&app) }
+        };
+        let absent = Some(false);
+        let rows = [
+            ("compatible", steam(vec![2, 9, 28], 3, 2, absent, absent)),
+            ("reported untested", steam(vec![2, 9, 28], 3, 0, absent, absent)),
+            ("unrecognized SteamOS", steam(vec![2, 9, 28], 3, 255, absent, absent)),
+            ("unsupported", steam(vec![2, 9, 28], 3, 1, absent, absent)),
+            ("unknown Deck", steam(vec![2, 9, 28], 255, 2, absent, absent)),
+            ("missing co-op", steam(vec![2, 28], 3, 2, absent, absent)),
+            ("missing single-player", steam(vec![9, 28], 3, 2, absent, absent)),
+            ("missing controller", steam(vec![2, 9], 3, 2, absent, absent)),
+            ("remote copy", steam(vec![2, 9, 28], 3, 2, absent, Some(true))),
+            ("unknown install", steam(vec![2, 9, 28], 3, 2, absent, None)),
+            ("shortcut without Steam evidence", FacetFacts::default()),
+        ];
+        let no_languages = BTreeSet::new();
+        let members = |categories: &_, install: &_, compatibility| {
+            rows.iter().filter(|(_, facts)| {
+                metadata_matches(3, categories, &no_languages, compatibility, facts)
+                    && install_matches(install, facts.installed_local, facts.installed_remote)
+            }).map(|(name, _)| *name).collect::<Vec<_>>()
+        };
+        let tags = BTreeSet::from([2, 9]);
+        let uninstalled = BTreeSet::from([FacetInstall::NotInstalled]);
+        let compatible = FacetCompatibility {
+            controller_full: true,
+            deck: FacetDeck::Verified,
+            steamos: FacetSteamOs::Compatible,
+        };
+        assert_eq!(members(&tags, &uninstalled, Some(compatible)), ["compatible"]);
+        let untested = FacetCompatibility { steamos: FacetSteamOs::CompatibleOrUntested, ..compatible };
+        assert_eq!(members(&tags, &uninstalled, Some(untested)),
+            ["compatible", "reported untested", "unrecognized SteamOS"]);
+        let all_steamos = FacetCompatibility { steamos: FacetSteamOs::All, ..compatible };
+        assert_eq!(members(&tags, &uninstalled, Some(all_steamos)),
+            ["compatible", "reported untested", "unrecognized SteamOS", "unsupported"]);
+        assert_eq!(members(&BTreeSet::new(), &BTreeSet::new(), None),
+            rows.iter().map(|(name, _)| *name).collect::<Vec<_>>());
+        assert_eq!(members(&tags, &uninstalled, Some(compatible)), ["compatible"]);
+    }
+}

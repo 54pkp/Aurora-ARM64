@@ -901,10 +901,9 @@ pub(super) fn call_device_change_pending(state: &State, scope: VoiceCallScope, i
 
 // A device list does not open a stream. Conversely, once this direct call
 // has an inventory, a saved explicit ID absent (or ambiguous) in that
-// direction cannot identify the old route. A system-default preference is
+// direction cannot identify the old route in a direct call or a room. A system-default preference is
 // not a device ID: accepted graph proof remains authoritative there.
-fn direct_preference_present(state: &State, call: VoiceCallScope, input: bool) -> bool {
-    if !matches!(call.target, CallTarget::Friend(_)) { return true; }
+fn explicit_preference_present(state: &State, input: bool) -> bool {
     let settings = &state.voice_settings;
     let Some(selected) = (if input { &settings.input } else { &settings.output }).as_deref()
         else { return true; };
@@ -963,7 +962,8 @@ fn microphone_readiness(state: &State, selected: VoiceCallScope) -> Option<Micro
     // An accepted input change revokes capture before the actor publishes its
     // pending Settings snapshot. The independent mute/capture update can lag.
     // Do not let that older capture revision arm the review during the switch.
-    if call_device_change_pending(state, selected, true) || !direct_preference_present(state, selected, true) {
+    if call_device_change_pending(state, selected, true) || (matches!(selected.target, CallTarget::Friend(_))
+        && !explicit_preference_present(state, true)) {
         return Some(MicrophoneReadiness::WaitingForCapture);
     }
     // State/Scope may arrive before the independent Settings event. This is
@@ -3520,7 +3520,7 @@ pub(super) fn activity_route_current(state: &State, scope: VoiceCallScope, input
     // The actor may retain the old route for rollback. A current in-flight
     // switch, even System default -> System default, is not proof that
     // this direction is active on the newly opened route.
-    if call_device_change_pending(state, scope, input) || !direct_preference_present(state, scope, input) {
+    if call_device_change_pending(state, scope, input) || !explicit_preference_present(state, input) {
         return false;
     }
     let selected = if input { &settings.input } else { &settings.output };

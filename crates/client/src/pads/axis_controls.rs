@@ -513,4 +513,116 @@ mod tests {
             assert_eq!(poll(&edited, generation + 10, [pos, 0, pos, 0]), saturated);
         }
     }
+
+    #[test]
+    fn m54j_saved_pair_curve_polarity_cancel_and_device_handoff_use_raw_once() {
+        use crate::input_config::{NativeAxisGroup,NativeStickMode};
+        use haptics::{StickCurveConfig,StickResponseCurve};
+        use NativeStickSide::{Left,Right};
+        let scope=serde_json::json!({"scope_version":2,"owner":76561197960265729u64,"login_epoch":7,
+            "account":1,"game":42,"choice":"Auto","layout_sha256":"a".repeat(64),
+            "copy_sha256":"b".repeat(64),"device":{"id":"fixture-A","backend":"SDL3","vendor":1,"product":2,
+            "generation":7,"epoch":"fixture"},"set":"combat","index":0});
+        let mut replaced=scope.clone();
+        replaced["device"]["id"]="fixture-B".into();replaced["device"]["generation"]=8.into();
+        let app=42;
+        let cal=PadCalibration{left_deadzone:0.18,right_deadzone:0.23,..Default::default()};
+        let mut ergo=haptics::ControllerErgonomicsProfile::default();
+        ergo.left_stick=StickCurveConfig{inner_deadzone:0.19,outer_deadzone:0.90,anti_deadzone:0.08,curve:StickResponseCurve::Relaxed};
+        ergo.right_stick=StickCurveConfig{inner_deadzone:0.24,outer_deadzone:0.83,anti_deadzone:0.07,curve:StickResponseCurve::Wide};
+        let q=|v:f32| (v.clamp(-1.,1.)*32767.).round() as i16;
+        let norm=|v:i16| (f32::from(v)/32767.).clamp(-1.,1.);
+        let base_pair=|raw:[i16;4]| {
+            let (lx,ly)=apply_stick_ergonomics(norm(raw[0]),norm(raw[1]),cal.left_deadzone,ergo.left_stick,Some(0.27));
+            let (rx,ry)=apply_stick_ergonomics(norm(raw[2]),norm(raw[3]),cal.right_deadzone,ergo.right_stick,Some(0.27));
+            VirtualPadState{lx:q(lx),ly:q(ly),rx:q(rx),ry:q(ry),buttons:8,lt:37,rt:61}
+        };
+        let expected=|raw:[i16;4],t:ScopedAxisTuning| {
+            let base=base_pair(raw);
+            let mut out=[0i16;4];
+            for side in [Left,Right] {
+                let i=side.index();let opt=t.stick(side);
+                let (dead,mut profile)=if i==0{(cal.left_deadzone,ergo.left_stick)}else{(cal.right_deadzone,ergo.right_stick)};
+                if let Some(curve)=opt.curve {profile.curve=curve;}
+                let pair=if opt.curve.is_none()&&opt.deadzone_pct.is_none(){
+                    if i==0{[base.lx,base.ly]}else{[base.rx,base.ry]}
+                }else{
+                    let (x,y)=apply_stick_ergonomics(norm(raw[2*i]),norm(raw[2*i+1]),dead,profile,
+                        opt.deadzone_pct.map(|pct|f32::from(pct)/100.).or(Some(0.27)));
+                    [q(x),q(y)]
+                };
+                let gain=i32::from(t.stick_gain(side));
+                let scale=|v:i16,invert:bool| (i32::from(v)*gain*(if invert{-1}else{1})/100).clamp(-32767,32767) as i16;
+                if let Some(target)=opt.mode.target(side){
+                    out[2*target]=scale(pair[0],opt.invert_x);out[2*target+1]=scale(pair[1],t.stick_invert_y(side));
+                }
+            }
+            out
+        };
+        let sample=|gate:&mut StickGate,route,raw:[i16;4]| {
+            let base=base_pair(raw);let mut out=base;
+            gate.project(route,raw,&cal,&ergo,Some(0.27),0,&base,&mut out);
+            assert_eq!((out.buttons,out.lt,out.rt),(8,37,61));
+            [out.lx,out.ly,out.rx,out.ry]
+        };
+        for lc in StickResponseCurve::ALL {
+        for rc in StickResponseCurve::ALL {
+            let empty=ScopedAxisTuning::default();
+            let mut t=empty;
+            t.left_stick.mode=NativeStickMode::OtherStick;t.right_stick.mode=NativeStickMode::OtherStick;
+            t.left_stick.deadzone_pct=Some(12);t.right_stick.deadzone_pct=Some(22);
+            t.left_stick.curve=Some(lc);t.right_stick.curve=Some(rc);
+            t.left_stick.invert_x=true;t.set_stick_invert_y(Left,true);t.set_stick_invert_y(Right,true);
+            t.set_stick_gain(Left,135);t.set_stick_gain(Right,75);
+            let mut rows=vec![];
+            assert!(t.valid()&&NativeAxisGroup::set(app,&mut rows,&scope,empty,t));
+            let wire=serde_json::to_vec(&rows).unwrap();
+            let mut rows:Vec<NativeAxisGroup>=serde_json::from_slice(&wire).unwrap();
+            let saved=NativeAxisGroup::desired(app,&rows,&scope).unwrap();
+            assert_eq!(saved,t);
+            let mut gate=StickGate::default();
+            let lease=Some(((1,2,3,7),saved));
+            let held=[13000,-16000,-18000,14500];
+            assert_eq!(sample(&mut gate,lease,held),[0;4]);
+            assert_eq!(sample(&mut gate,lease,[0;4]),[0;4]);
+            let drift=[4000,0,7300,0]; // both above scoped, both below base 27%.
+            let base=base_pair(drift);
+            assert_eq!([base.lx,base.ly,base.rx,base.ry],[0;4]);
+            let single=sample(&mut gate,lease,drift);
+            assert_eq!(single,expected(drift,saved));assert!(single[0]>0&&single[2]<0);
+            for raw in [held,[-13000,16000,18000,-14500],
+                [32767,-32768,-32768,32767],[5000,14500,0,-30000]] {
+                assert_eq!(sample(&mut gate,lease,raw),expected(raw,saved),"once-shaped raw and exact source polarity");
+            }
+            let mut draft=saved;draft.left_stick.invert_x=false;draft.right_stick.curve=None;
+            draft.right_stick.deadzone_pct=None;
+            // Cancel: no CAS, no runtime release reset or output change.
+            assert_ne!(draft,saved);assert_eq!(NativeAxisGroup::desired(app,&rows,&scope),Some(saved));
+            assert_eq!(sample(&mut gate,lease,held),expected(held,saved));
+            // New same-name endpoint has its own config; old proposal cannot migrate.
+            assert_eq!(NativeAxisGroup::desired(app,&rows,&replaced),Some(empty));
+            assert!(!NativeAxisGroup::set(app,&mut rows,&replaced,saved,draft));
+            assert_eq!(serde_json::to_vec(&rows).unwrap(),wire);
+            let mut next=empty;
+            next.left_stick.mode=NativeStickMode::OtherStick;next.right_stick.mode=NativeStickMode::OtherStick;
+            next.left_stick.deadzone_pct=Some(35);next.left_stick.curve=Some(StickResponseCurve::ExtraWide);
+            next.right_stick.curve=Some(StickResponseCurve::Aggressive); // inherit game deadzone
+            next.set_stick_gain(Left,80);next.set_stick_invert_y(Left,true);
+            assert!(NativeAxisGroup::set(app,&mut rows,&replaced,empty,next));
+            let new=NativeAxisGroup::desired(app,&rows,&replaced).unwrap();assert_eq!(new,next);
+            let new_route=Some(((1,2,3,8),new));
+            assert_eq!(sample(&mut gate,None,held),[0;4]);
+            assert_eq!(sample(&mut gate,new_route,held),[0;4]);
+            assert_eq!(sample(&mut gate,new_route,[5000,0,held[2],held[3]]),[0;4],
+                "new wider deadzone alone cannot rearm old non-centered raw");
+            assert_eq!(sample(&mut gate,new_route,held),[0;4],"an almost-center on the old source cannot arm the new route");
+            assert_eq!(sample(&mut gate,new_route,[0,0,held[2],held[3]]),[0;4]);
+            let mixed=sample(&mut gate,new_route,held);
+            assert_eq!(mixed[..2],[0,0]);assert_eq!(mixed[2..],expected(held,new)[2..]);
+            let one_center=[held[0],held[1],0,0];
+            assert_eq!(sample(&mut gate,new_route,one_center),expected(one_center,new));
+            assert_eq!(sample(&mut gate,new_route,held),expected(held,new));
+            assert_eq!(NativeAxisGroup::desired(app,&rows,&scope),Some(saved));
+        }}
+    }
 }

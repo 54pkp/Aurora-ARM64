@@ -1398,6 +1398,127 @@ mod tests {
         assert_eq!(shared.0.lock().unwrap().report.light.as_ref().unwrap().raw, 80);
     }
 
+
+    #[test]
+    fn m54j_manual_readback_is_a_barrier_to_rearming_adaptive_brightness() {
+        // The Display settings row and Quick Access adaptive toggle share
+        // this admission path. Use independent clocks and a synthetic panel;
+        // no timing sleeps or hardware writes are allowed in this regression.
+        for (manual_percent, extreme, resume_lux, auto_percent) in [
+            (80, 0.0, 0.0, 12),
+            (30, 100_000.0, 100_000.0, 100),
+        ] {
+            let (shared, t0, mut p) =
+                fixture_at(Instant::now() - Duration::from_millis(4600));
+            {
+                let mut s = shared.0.lock().unwrap();
+                p.key.max = ODIN3_MAX_BRIGHTNESS;
+                p.raw = p.key.raw_target(50);
+                s.publish_light(Some(light(&p)));
+                // The replacement route must supply a current probe.
+                s.ambient.invalidate();
+                sample(&mut s, t0, SOURCE, 0.0, &p);
+            }
+            let mut s = shared.0.lock().unwrap();
+            let begin = t0 + Duration::from_millis(2);
+            assert!(admit(&mut s, begin, Some(OUTPUT)));
+            let a = begin + Duration::from_millis(10);
+            renew(&mut s, t0, a);
+            sample(&mut s, a, SOURCE, 0.0, &p);
+            let b = a + Duration::from_secs(2);
+            renew(&mut s, a, b);
+            sample(&mut s, b, SOURCE, 0.0, &p);
+            let before = b + Duration::from_millis(2);
+            let old = ticket(&mut s, &shared, before, Some(OUTPUT)).expect("initial auto write");
+            queue(&mut s, &old, before);
+
+            let old_raw = p.raw;
+            let rendered = super::super::super::display_ergonomics::BacklightReadback {
+                key: &p.key, raw: old_raw, percent: light(&p).percent(),
+                revision: s.light_observation_revision,
+            };
+            assert!(s.admit_manual_light_readback(rendered, manual_percent));
+            assert!(!s.adaptive.has_session() && s.queued.adaptive_light.is_none());
+            let manual = s.next_fast();
+            assert_eq!(manual.light, Some((p.key.clone(), manual_percent)));
+            assert_eq!(manual.light_seen_raw, Some(old_raw));
+
+            // The ALS result was captured while the fast manual write still
+            // had no readback. It may inform the off-state cache, but must
+            // not establish the panel proof used by either opt-in control.
+            let during = b + Duration::from_secs(2);
+            renew(&mut s, before, during);
+            let id = s.ambient.request(during).unwrap();
+            s.publish_ambient(AmbientReceipt {
+                id, at: during, received: during + Duration::from_millis(1),
+                sample: Ok(ambient_light::Sample { source: SOURCE, lux: extreme }),
+                panel: Some(p.clone()),
+            });
+            let check = during + Duration::from_millis(2);
+            assert!(s.ambient.adaptive_sample(check).is_some(), "delayed probe reached the cache");
+            assert!(s.adaptive.probe.is_none(), "no panel proof while manual readback is pending");
+            assert!(!s.adaptive.view(&s, OWNER, Some(OUTPUT), check).enabled);
+            assert!(!admit(&mut s, check, Some(OUTPUT)));
+            assert_eq!(s.report.light.as_ref().unwrap().raw, old_raw);
+
+            // Readback completion comes from this precise manual operation.
+            // A later observation carrying the old raw still cannot re-arm.
+            p.raw = p.key.raw_target(manual_percent);
+            s.complete_fast(Report { light: Some(light(&p)), ..Report::default() });
+            assert_eq!(s.report.light.as_ref().unwrap().raw, p.raw);
+            assert!(!old.still_owned(&s, check));
+            let late = during + Duration::from_secs(2);
+            renew(&mut s, during, late);
+            sample(&mut s, late, SOURCE, extreme, &Panel { raw: old_raw, ..p.clone() });
+            let check = late + Duration::from_millis(2);
+            assert!(!s.adaptive.view(&s, OWNER, Some(OUTPUT), check).enabled);
+            assert!(!admit(&mut s, check, Some(OUTPUT)));
+            assert!(ticket(&mut s, &shared, check, Some(OUTPUT)).is_none());
+
+            // A non-finite sensor result cannot invent a bright or dim target.
+            let invalid = late + Duration::from_secs(2);
+            renew(&mut s, late, invalid);
+            let id = s.ambient.request(invalid).unwrap();
+            s.ambient.complete(id, invalid, invalid, Ok(ambient_light::Sample {
+                source: SOURCE, lux: f64::NAN,
+            }));
+            assert!(s.ambient.adaptive_sample(invalid).is_none());
+            assert!(!admit(&mut s, invalid, Some(OUTPUT)));
+            assert_eq!(s.report.light.as_ref().unwrap().raw, p.raw);
+
+            let ready = invalid + Duration::from_secs(30);
+            renew(&mut s, invalid, ready);
+            sample(&mut s, ready, SOURCE, resume_lux, &p);
+            let start = ready + Duration::from_millis(2);
+            let off = s.adaptive.view(&s, OWNER, Some(OUTPUT), start);
+            assert!(!off.on && off.enabled);
+            assert!(admit(&mut s, start, Some(OUTPUT)));
+            assert_ne!(s.adaptive.mode_token(), off.mode_token);
+            assert!(s.ambient.adaptive_sample(start).is_none(), "burn pre-opt-in data");
+
+            // Covered/flash outlier after opt-in followed by a different
+            // observation cannot complete the two agreeing-sample proof.
+            let first = start + Duration::from_millis(10);
+            renew(&mut s, start, first);
+            let outlier = if auto_percent == 12 { 100_000.0 } else { 0.0 };
+            sample(&mut s, first, SOURCE, outlier, &p);
+            assert!(ticket(&mut s, &shared, first + Duration::from_millis(2), Some(OUTPUT)).is_none());
+            let second = first + Duration::from_secs(2);
+            renew(&mut s, first, second);
+            sample(&mut s, second, SOURCE, resume_lux, &p);
+            assert!(ticket(&mut s, &shared, second + Duration::from_millis(2), Some(OUTPUT)).is_none());
+            let third = second + Duration::from_secs(2);
+            renew(&mut s, second, third);
+            sample(&mut s, third, SOURCE, resume_lux, &p);
+            let confirmed = ticket(&mut s, &shared, third + Duration::from_millis(2), Some(OUTPUT))
+                .expect("two fresh agreeing results restore automatic operation");
+            assert_eq!((confirmed.panel.raw, confirmed.percent), (p.raw, auto_percent));
+            assert_eq!(confirmed.desired, p.key.raw_target(auto_percent));
+            assert!((p.key.curve().min_visible()..=ODIN3_MAX_BRIGHTNESS).contains(&confirmed.desired));
+            assert_eq!(s.report.light.as_ref().unwrap().raw, p.raw, "ticket is not readback");
+        }
+    }
+
     #[test]
     fn m30m_lux_held_sample_cannot_renew_expiry_or_survive_off_and_manual() {
         use crate::bigpicture::system::display_ergonomics::BacklightReadback;

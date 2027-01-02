@@ -2678,4 +2678,141 @@ mod tests {
         }
     }
 
+
+    fn m54i_frame(ctx: &egui::Context, events: Vec<egui::Event>,
+        mut check: impl FnMut(&egui::Context)) {
+        let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            if ui.ctx().current_pass_index() == 0 { check(ui.ctx()); }
+        });
+        crate::test_textures::finish_frame(ctx, &mut out);
+    }
+
+    fn m54i_key(key: egui::Key, pressed: bool, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers }
+    }
+
+    fn m54i_recording_modifiers() -> egui::Modifiers {
+        egui::Modifiers { ctrl: true, shift: true, command: true, ..egui::Modifiers::NONE }
+    }
+
+    fn m54i_tap(key: egui::Key) -> Vec<egui::Event> {
+        use egui::{Event::ModifiersChanged, Modifiers};
+        let mods = m54i_recording_modifiers();
+        vec![ModifiersChanged(mods), m54i_key(key, true, mods),
+            m54i_key(key, false, mods), ModifiersChanged(Modifiers::NONE)]
+    }
+
+    #[test]
+    fn m54i_same_frame_recording_tap_preserves_live_owner_of_conflict() {
+        use egui::{Context, Key};
+        let ctx = Context::default();
+        let mut manual = Draft::new(synthetic_draft().scope, Which::Manual,
+            menu_chords::MenuChords::default(), 0);
+        m54i_frame(&ctx, vec![], |ctx| manual.frame = ctx.cumulative_frame_nr());
+        m54i_frame(&ctx, m54i_tap(Key::R), |ctx| {
+            assert!(capture_keyboard_neutral(ctx), "key and modifiers ended together");
+            assert_eq!(capture_edge(ctx, &mut manual).1, DraftEdge::None);
+            assert_eq!(manual.value.as_ref().and_then(menu_chords::Chord::recording_symbol), Some('r'));
+        });
+        let saved = manual.replacement().expect("clean tap produces a draft proposal only");
+        let mut recent = Draft::new(manual.scope, Which::Recent, saved.clone(), 0);
+        m54i_frame(&ctx, vec![], |ctx| recent.frame = ctx.cumulative_frame_nr());
+        m54i_frame(&ctx, m54i_tap(Key::R), |ctx| {
+            assert_eq!(capture_edge(ctx, &mut recent).1, DraftEdge::None);
+            assert_eq!(conflict_target(&recent), Some(ConflictTarget::Menu(Which::Manual)));
+            assert!(ConfirmationView::from_draft(&recent).confirmed(&recent, true, false, true).is_none());
+        });
+        m54i_frame(&ctx, m54i_tap(Key::K), |ctx| {
+            assert_eq!(capture_edge(ctx, &mut recent).1, DraftEdge::None);
+            assert_eq!(conflict_target(&recent), None);
+            let next = recent.replacement().expect("unowned tap is a distinct valid draft");
+            assert_eq!(next.get(Which::Manual), saved.get(Which::Manual));
+            assert_eq!(next.get(Which::Recent).and_then(menu_chords::Chord::recording_symbol), Some('k'));
+        });
+    }
+
+    #[test]
+    fn m54i_escape_and_full_chord_release_in_one_batch_leave_saved_pair_untouched() {
+        use egui::{Context, Event, Key, Modifiers};
+        for escape_first in [false, true] {
+            let ctx = Context::default();
+            let saved = menu_chords::MenuChords::default();
+            let mut active = Draft::new(synthetic_draft().scope, Which::Recent, saved.clone(), 0);
+            m54i_frame(&ctx, vec![], |ctx| active.frame = ctx.cumulative_frame_nr());
+            m54i_frame(&ctx, m54i_tap(Key::R), |ctx| {
+                assert_eq!(capture_edge(ctx, &mut active).1, DraftEdge::None);
+                menu_chords::store_draft(ctx, Some(active.clone()));
+            });
+            let mut mixed = m54i_tap(Key::K);
+            let escape = [m54i_key(Key::Escape, true, Modifiers::NONE),
+                m54i_key(Key::Escape, false, Modifiers::NONE)];
+            let at = if escape_first { 0 } else { mixed.len() };
+            mixed.splice(at..at, escape);
+            m54i_frame(&ctx, mixed, |ctx| {
+                assert_eq!(capture_edge(ctx, &mut active).1, DraftEdge::Cancel);
+                assert_eq!(active.initial, saved);
+                assert_eq!(active.value.as_ref().and_then(menu_chords::Chord::recording_symbol), Some('r'));
+                menu_chords::store_draft(ctx, None);
+                clear_capture_temp(ctx);
+                assert!(menu_chords::modal_fenced(ctx));
+                assert!(menu_chords::draft(ctx).is_none());
+                assert!(!ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Key { .. }))));
+            });
+            m54i_frame(&ctx, vec![m54i_key(Key::ArrowDown, true, Modifiers::NONE)], |ctx| {
+                assert!(!menu_chords::modal_fenced(ctx));
+                assert!(ctx.input(|i| i.key_pressed(Key::ArrowDown)),
+                    "the first next-frame navigation key must not be drained by the closed modal");
+            });
+            assert!(saved.get(Which::Recent).is_none());
+        }
+    }
+
+    #[test]
+    fn m54i_reopened_visit_retires_old_conflict_and_admits_first_tap_after_release() {
+        use egui::{Context, Event, Key, Modifiers};
+        let ctx = Context::default();
+        let original = synthetic_draft().scope;
+        let mut revisited = original;
+        revisited.visit += 1;
+        let saved = menu_chords::MenuChords::default();
+        let mods = m54i_recording_modifiers();
+        let mut old = Draft::new(original, Which::Manual, saved.clone(), 0);
+        m54i_frame(&ctx, vec![], |ctx| old.frame = ctx.cumulative_frame_nr());
+        m54i_frame(&ctx, vec![m54i_key(Key::F12, true, Modifiers::NONE)], |ctx| {
+            assert_eq!(capture_edge(ctx, &mut old).1, DraftEdge::None);
+            assert_eq!(conflict_target(&old), Some(ConflictTarget::Fixed(FixedAction::Screenshot)));
+            assert!(old.replacement().is_none());
+            menu_chords::store_draft(ctx, Some(old.clone()));
+        });
+        let mut next = Draft::new(revisited, Which::Manual, saved.clone(), 0);
+        m54i_frame(&ctx, vec![m54i_key(Key::F12, false, Modifiers::NONE),
+            Event::ModifiersChanged(mods), m54i_key(Key::K, true, mods)], |ctx| {
+            assert!(!owns_capture(&old, Some(revisited), Some(opener_id(Which::Manual))));
+            assert!(!menu_chords::retain_draft(ctx, Some(revisited)));
+            assert!(menu_chords::modal_fenced(ctx));
+            assert!(!ctx.input(|i| i.key_pressed(Key::K)), "stale visit owns the transition batch");
+        });
+        m54i_frame(&ctx, vec![], |ctx| {
+            assert!(!menu_chords::modal_fenced(ctx));
+            assert!(!capture_keyboard_neutral(ctx), "K is still physically held");
+            next.frame = ctx.cumulative_frame_nr();
+            menu_chords::set_waiting_release(ctx, Some(&next));
+            menu_chords::store_draft(ctx, Some(next.clone()));
+        });
+        m54i_frame(&ctx, vec![m54i_key(Key::K, false, Modifiers::NONE),
+            Event::ModifiersChanged(Modifiers::NONE)], |ctx| {
+            let edge = capture_edge(ctx, &mut next);
+            assert_eq!(edge, (CaptureKeys::Competing, DraftEdge::None, true, true));
+            settle_capture_release(ctx, &next, edge.3, false);
+            assert!(!menu_chords::waiting_release(ctx, &next));
+            assert!(next.value.is_none());
+        });
+        m54i_frame(&ctx, m54i_tap(Key::K), |ctx| {
+            assert_eq!(capture_edge(ctx, &mut next).1, DraftEdge::None);
+            assert_eq!(next.replacement().unwrap().get(Which::Manual)
+                .and_then(menu_chords::Chord::recording_symbol), Some('k'));
+            assert_eq!(next.initial, saved);
+        });
+    }
+
 }

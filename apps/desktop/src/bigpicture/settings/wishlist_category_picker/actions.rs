@@ -222,4 +222,78 @@ mod tests {
         memory.suspend();
         assert_eq!(memory.returning(&before), None);
     }
+
+    #[test]
+    fn m54i_threshold_reorder_keeps_checked_ids_until_confirmed_removal_and_reopen() {
+        use super::super::{Choice, EntryGate, Press, Scope, WishlistCategoryEdit,
+            confirmed_request, input_batch, project_values};
+
+        let mut memory = ReadbackMemory::default();
+        let first = Choice::Category(7);
+        let second = Choice::Category(9);
+        let projected = |first_checked, second_checked, ten| {
+            let rows = [(9, 3, second_checked), (7, 0, first_checked)]
+                .into_iter().chain((11..if ten { 19 } else { 18 }).map(|id| (id, 1, false)));
+            project_values(rows).unwrap()
+        };
+        let nine = projected(false, false, false);
+        assert_eq!(nine.len(), 9);
+        memory.record(10, nine.clone(), Some(first));
+        let edit_for = |choice: Choice| choice.edit();
+        assert_eq!(edit_for(first), Some(WishlistCategoryEdit::Flip(7)));
+
+        // Saving and an obsolete confirmation cannot stand in for a Ready read.
+        memory.suspend();
+        assert!(!confirmed_request(10, true, Some((11, true))));
+        assert!(!confirmed_request(11, false, Some((11, true))));
+        assert!(!memory.select_detail(10, &nine, second));
+        let regrouped = projected(true, false, true);
+        assert!(confirmed_request(11, true, Some((11, true))));
+        assert_eq!(regrouped[0].choice, Choice::DisableAll);
+        assert_eq!(regrouped[1].choice, first, "opted-in empty category remains in view");
+        assert_eq!(memory.returning(&regrouped), Some(first));
+        memory.record(11, regrouped.clone(), Some(first));
+
+        // A fresh selection stays bound to 9 after the next service reorder.
+        assert_eq!(edit_for(second), Some(WishlistCategoryEdit::Flip(9)));
+        memory.record(11, regrouped, Some(second));
+        memory.suspend();
+        let both = projected(true, true, true);
+        assert_eq!(both.iter().filter(|row| row.checked).map(|row| row.choice).collect::<Vec<_>>(),
+            vec![second, first]);
+        assert_eq!(memory.returning(&both), Some(second));
+        memory.record(12, both.clone(), Some(second));
+        assert!(memory.select_detail(12, &both, first));
+
+        // Confirm a current Ready projection that no longer includes 7:
+        // neither the next visible row nor the old selection may stand in.
+        memory.suspend();
+        let hidden = projected(false, true, true);
+        assert!(hidden.iter().all(|row| row.choice != first));
+        assert_eq!(memory.returning(&hidden), None);
+        assert!(!memory.select_detail(12, &both, first));
+        memory.record(13, hidden.clone(), None);
+        assert!(!memory.select_detail(13, &hidden, first));
+
+        // Back wins over A. A new account may reuse IDs and even request
+        // numbers; the old physical contact doesn't own the fresh opener.
+        let (back, input) = input_batch(&[(Press::A, false), (Press::B, false)], false);
+        assert!(back && !input.confirm);
+        let first_account = Scope { owner: 42, epoch: 5, login: 6, connection: Some(9),
+            generation: 3, page: 7, entered_at: 0, viewport: egui::ViewportId::ROOT };
+        let unseen = EntryGate::observe(None, first_account, 20, false);
+        let armed = EntryGate::observe(Some(unseen), first_account, 21, true);
+        assert!(armed.armed);
+        let other_account = Scope { owner: 43, epoch: 6, login: 7, ..first_account };
+        let held = EntryGate::observe(Some(armed), other_account, 22, true);
+        assert!(!held.armed);
+        let released = EntryGate::observe(Some(held), other_account, 23, true);
+        assert!(!released.armed);
+        assert!(EntryGate::observe(Some(released), other_account, 24, false).armed);
+        let mut reopened = ReadbackMemory::default();
+        assert_eq!(reopened.returning(&both), None);
+        assert!(!reopened.select_detail(12, &both, second));
+        reopened.record(12, both.clone(), Some(first));
+        assert!(reopened.select_detail(12, &both, second));
+    }
 }

@@ -1556,3 +1556,40 @@ fn details_rejects_recycled_slot_generation_and_previous_visit() {
     assert!(!current_visit.matches_host(&bp, &ctx));
     assert_eq!(bp.focus.current, Some(controller_calibration_row_id("ctrl-w13-device-back")));
 }
+
+
+#[test]
+fn m54i_read_only_tab_selection_retires_held_exit_and_replaced_device() {
+    let now=Instant::now();
+    let chosen=Arc::new(Device::from(&pad("m54i-controller",0)));
+    let replacement=Arc::new((*chosen).clone());
+    assert!(!Arc::ptr_eq(&chosen,&replacement)); // same caption/id, distinct selected visit
+    let mut tracker=details::Tracking::default();
+    let neutral=LiveInput {pad_test:client::pads::PadTestObservation{axes:[Some(true);6],..Default::default()},..Default::default()};
+    tracker.ingest(&neutral,None,now,false);
+    let old_revision=tracker.revision();
+    let mut view=View {bound:Some(chosen.clone()),details:Some(tracker.clone()),generation:Some(7),
+        live:Some(neutral),..Default::default()};
+    view.held=Some(("m54i-controller".into(),now));
+    assert!(!view.select_detail_section(&chosen,old_revision,details::Section::Right,now));
+    view.held=None;view.exit=true;
+    view.details.as_mut().unwrap().ingest(&LiveInput::default(),Some(0),now+HOLD,false);
+    let exiting_revision=view.details.as_ref().unwrap().revision();
+    assert!(!view.select_detail_section(&chosen,exiting_revision,details::Section::Right,now+HOLD));
+    view.disconnected=true;view.bound=None;
+    assert!(!view.select_detail_section(&chosen,old_revision,details::Section::Right,now+HOLD));
+    // A fresh selected device does not borrow the earlier pointer/section proof.
+    let again=now+HOLD;
+    let mut next=details::Tracking::default();
+    next.ingest(&LiveInput::default(),None,again,false);
+    let revision=next.revision();
+    let mut view=View {bound:Some(replacement.clone()),details:Some(next),generation:Some(8),
+        ..Default::default()};
+    assert!(!view.select_detail_section(&chosen,old_revision,details::Section::Right,again));
+    assert!(view.select_detail_section(&replacement,revision,details::Section::Right,again));
+    assert_eq!(view.details.as_ref().unwrap().section,details::Section::Right);
+    assert!(!view.select_detail_section(&replacement,revision,details::Section::Left,again));
+    let current=view.details.as_ref().unwrap().revision();
+    view.retired=true;
+    assert!(!view.select_detail_section(&replacement,current,details::Section::Left,again));
+}

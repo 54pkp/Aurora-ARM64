@@ -3541,3 +3541,8 @@ mod m48h_member_view_tests {
         assert_eq!(*seen.lock().unwrap(), vec![(7, vec![11]), (7, vec![12]), (8, vec![81]), (7, vec![21]), (7, vec![31])]);
     }
 }
+
+#[cfg(test)]
+pub(crate) fn install_synthetic_history_roster(active: &ActiveGroups, groups: &[ChatGroup]) -> bool {
+    replace_active(active, active.snapshot_revision(), groups)
+}

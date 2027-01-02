@@ -953,6 +953,19 @@ fn tray_fixed_height(s: f32, search: bool) -> f32 {
     90.0 * s + if search { search_header_height(s) + 6.0 * s } else { 0.0 }
 }
 
+// An exact native tap is tested against the painted control, not an egui
+// pointer expansion. Give the variant Back a full target where the tray has
+// room without clipping any result row on short views.
+fn tray_variant_header_height(s: f32, available_height: f32) -> f32 {
+    (28.0 * s).max(paint::MIN_HIT_TARGET_PX.min(available_height))
+}
+
+fn tray_header_action(tray: Rect, pad_x: f32, pad_y: f32, header_h: f32) -> Rect {
+    let width = (tray.width() - 2.0 * pad_x) * 0.48;
+    Rect::from_min_size(pos2(tray.right() - pad_x - width, tray.top() + pad_y),
+        vec2(width, header_h))
+}
+
 fn tray_cell_height(s: f32) -> f32 {
     (52.0 * s).max(paint::MIN_HIT_TARGET_PX)
 }
@@ -1736,11 +1749,8 @@ pub(super) fn draw_tray(
     let pad_x = (14.0 * s).min((right - left).max(0.0) * 0.1);
     let pad_y = 8.0 * s;
     let gap = 6.0 * s;
-    let header_h = 28.0 * s;
     let tabs_h = 34.0 * s;
     let cell_h = tray_cell_height(s);
-    let fixed_h = if variants.is_some() { 2.0 * pad_y + header_h + gap }
-        else { tray_fixed_height(s, layout.search) };
     let grid_w = right - left - pad_x * 2.0;
     let cols = layout.cols;
     let capacity = layout.max_rows * cols;
@@ -1940,7 +1950,16 @@ pub(super) fn draw_tray(
     }
     let start = index / capacity * capacity;
     let visible_count = items.len().saturating_sub(start).min(capacity);
-    let tray_h = fixed_h + tray_grid_height(items.len(), capacity, cols, cell_h, gap);
+    let painted_grid_h = tray_grid_height(items.len(), capacity, cols, cell_h, gap);
+    let variant_padding = 2.0 * pad_y + gap;
+    let header_h = if variants.is_some() {
+        tray_variant_header_height(s, layout.bounds.height() - variant_padding - painted_grid_h)
+    } else {
+        28.0 * s
+    };
+    let fixed_h = if variants.is_some() { variant_padding + header_h }
+        else { tray_fixed_height(s, layout.search) };
+    let tray_h = fixed_h + painted_grid_h;
     let tray = Rect::from_min_max(pos2(left, bottom - tray_h), pos2(right, bottom));
     let clip = layout.bounds.intersect(tray);
     let p = ui.painter().with_clip_rect(clip);
@@ -1959,8 +1978,7 @@ pub(super) fn draw_tray(
     };
 
     let activation_ok = neutral_pass && !shoulder && page.is_none() && bp.focus.last_dir.is_none();
-    let header_action = Rect::from_min_size(pos2(right - pad_x - grid_w * 0.48, tray.top() + pad_y),
-        vec2(grid_w * 0.48, header_h));
+    let header_action = tray_header_action(tray, pad_x, pad_y, header_h);
     let variant_back_rect = variants.is_some().then_some(header_action);
     let favorite = selected.as_ref().filter(|_| variants.is_none()).map(|item| {
         let id = favorite_id(scope, item);
@@ -3306,6 +3324,67 @@ mod tests {
         assert!(owner_inventory(&state).is_none());
         state.inventories.insert(key, empty);
         assert!(owner_inventory(&state).is_some());
+    }
+
+    #[test]
+    fn m54j_variant_back_has_an_accessible_native_hit_without_stealing_the_result_row() {
+        use egui::{Event, RawInput, TouchPhase};
+        let scope = Id::unique("m54j-variant-back");
+        let back = scope.with("variant-back");
+        let current = scope.with("same-geometry-other-variant");
+        for scale in [1.0, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            let bounds = Rect::from_min_size(pos2(10.0, 10.0), vec2(400.0, 240.0));
+            let pad_y = 8.0 * scale;
+            let padding = 2.0 * pad_y + 6.0 * scale;
+            let row = tray_cell_height(scale);
+            let height = tray_variant_header_height(scale, bounds.height() - padding - row);
+            let tray = Rect::from_min_max(pos2(bounds.left(), bounds.bottom() - padding - height - row), bounds.max);
+            let rect = tray_header_action(tray, 14.0 * scale, pad_y, height);
+            assert!(popup_fully_visible(rect, bounds));
+            // Both layouts anchor the result row and the header bottom.
+            // Tap the same physical point within the newly exposed top edge.
+            let edge = pos2(rect.center().x, rect.bottom() - (28.0 * scale + paint::MIN_HIT_TARGET_PX) / 2.0);
+            let outside = pos2(rect.center().x, rect.bottom() + 0.25);
+            let touch = |phase, pos| Event::Touch {
+                device_id: egui::TouchDeviceId(8), id: egui::TouchId(3), phase, pos, force: None,
+            };
+            let mut tap = VisibleTap::default();
+            let mut frame = |id, phase, pos| {
+                let events = vec![touch(phase, pos)];
+                let mut release = None;
+                let mut output = ctx.run_ui(RawInput {
+                    screen_rect: Some(bounds), events, ..Default::default()
+                }, |ui| {
+                    // Register exactly the full painted rectangle. No
+                    // projected pointer event can rescue a missed native hit.
+                    let hit = ui.interact(rect, id, egui::Sense::click());
+                    assert_eq!(hit.interact_rect, rect);
+                    let raw = tap.cell_gesture(ui, &[(id, rect)]).0;
+                    release = ui.input(|input| native_popup_release(raw, &input.raw.events));
+                });
+                crate::test_textures::finish_frame(&ctx, &mut output);
+                release
+            };
+            assert_eq!(frame(back, TouchPhase::Start, edge), None);
+            assert_eq!(frame(current, TouchPhase::End, edge), None);
+            assert_eq!(frame(back, TouchPhase::Start, outside), None);
+            assert_eq!(frame(back, TouchPhase::End, outside), None);
+            assert_eq!(frame(back, TouchPhase::Start, edge), None);
+            assert_eq!(frame(back, TouchPhase::End, edge), Some(back), "scale={scale}");
+            assert_eq!(frame(back, TouchPhase::End, edge), None);
+            assert!(height >= paint::MIN_HIT_TARGET_PX);
+            // A compact variant tray gives priority to the existing visible
+            // result row; it cannot reserve touch padding it doesn't have.
+            let tight = 28.0 * scale + 0.5;
+            let compact_height = tray_variant_header_height(scale, tight);
+            assert_eq!(compact_height, tight);
+            let compact = Rect::from_min_max(pos2(bounds.left(), bounds.bottom() - padding - tight - row), bounds.max);
+            let back_rect = tray_header_action(compact, 14.0 * scale, pad_y, compact_height);
+            let results = Rect::from_min_max(pos2(compact.left(), compact.bottom() - pad_y - row),
+                pos2(compact.right(), compact.bottom() - pad_y));
+            assert!(back_rect.bottom() < results.top() && popup_fully_visible(results, compact));
+        }
     }
 
     #[test]

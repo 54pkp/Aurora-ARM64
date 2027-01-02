@@ -404,4 +404,114 @@ mod tests {
             assert_eq!(read.current(next.owner, next.login, true).unwrap().revision_key(), key);
         }
     }
+
+    #[test]
+    fn m54j_equal_reordered_wire_advances_turn_without_reviving_older_category() {
+        use crate::friend_groups::ReadState;
+        let scope = scope(120, 8);
+        let mut book = Book::default();
+        let mut read = ReadState::default();
+        let relations = HashMap::from([
+            (id(2), Relationship::Friend), (id(3), Relationship::Friend),
+            (id(4), Relationship::Friend),
+        ]);
+        let deliver = |read: &mut ReadState, receipt: &FriendGroupsReceipt| {
+            read.receive(receipt, scope.owner, scope.login, true, &relations);
+        };
+        deliver(&mut read, &book.bind(Some(scope)).unwrap());
+        deliver(&mut read, &book.observe_roster(Some(scope), true, true,
+            &HashSet::new(), &relations).unwrap());
+
+        let initial = book.receive(Some(scope), &packet(scope, wire(
+            &[(7, "Twin"), (3, "Twin"), (11, "Empty")],
+            &[(7, id(3)), (3, id(2)), (3, id(3)), (7, id(4))], false, false,
+        ))).unwrap();
+        deliver(&mut read, &initial);
+        let before = read.current(scope.owner, scope.login, true).unwrap().revision_key();
+        let fresh = book.receive(Some(scope), &packet(scope, wire(
+            &[(11, "Empty"), (7, "Renamed")],
+            &[(7, id(4)), (7, id(3))], false, false,
+        ))).unwrap();
+        deliver(&mut read, &fresh);
+        let snapshot = read.current(scope.owner, scope.login, true).unwrap();
+        let revision = snapshot.revision_key();
+        assert_ne!(revision, before);
+        assert_eq!(snapshot.groups().iter().map(|g| (g.id(), g.name(), g.members()))
+            .collect::<Vec<_>>(), vec![(7, "Renamed", &[id(3), id(4)][..]), (11, "Empty", &[][..])]);
+        assert_eq!(snapshot.classified_members(), &[id(3), id(4)]);
+
+        // These are two distinct *actor-issued* complete observations, not a
+        // guessed revision parsed from the protocol. Hold one receipt in flight.
+        let stale = book.receive(Some(scope), &packet(scope, wire(
+            &[(3, "Twin"), (7, "Twin"), (11, "Empty")],
+            &[(3, id(2)), (7, id(3)), (7, id(4))], false, false,
+        ))).unwrap();
+        // Real wire order and duplicate equal rows/members change. The canonical
+        // complete table is identical to the latest *delivered* projection.
+        let reordered = book.receive(Some(scope), &packet(scope, wire(
+            &[(7, "Renamed"), (11, "Empty"), (7, "Renamed")],
+            &[(7, id(3)), (7, id(4)), (7, id(3))], false, false,
+        ))).unwrap();
+        deliver(&mut read, &reordered);
+        assert_eq!(read.current(scope.owner, scope.login, true).unwrap().revision_key(), revision);
+        // A projected no-op must consume its actor turn. Otherwise this late
+        // earlier receipt reintroduces deleted group 3 and the prior label.
+        for delayed in [&stale, &initial, &fresh, &stale] {
+            deliver(&mut read, delayed);
+            let snapshot = read.current(scope.owner, scope.login, true).unwrap();
+            assert_eq!(snapshot.revision_key(), revision);
+            assert_eq!(snapshot.groups().iter().map(|g| (g.id(), g.name(), g.members()))
+                .collect::<Vec<_>>(), vec![(7, "Renamed", &[id(3), id(4)][..]), (11, "Empty", &[][..])]);
+            assert_eq!(snapshot.classified_members(), &[id(3), id(4)]);
+        }
+        assert_eq!(relations.get(&id(2)), Some(&Relationship::Friend));
+    }
+
+    #[test]
+    fn m54j_same_contact_and_group_id_do_not_authorize_cross_owner_retry() {
+        use crate::friend_groups::ReadState;
+        let a = scope(130, 9);
+        let b = Scope::current(id(9), 131, 10, true).unwrap();
+        let contacts_a = HashMap::from([(id(2), Relationship::Friend), (id(3), Relationship::Friend)]);
+        let contacts_b = HashMap::from([(id(2), Relationship::Friend), (id(4), Relationship::Friend)]);
+        let mut book = Book::default();
+        let mut read = ReadState::default();
+        read.receive(&book.bind(Some(a)).unwrap(), a.owner, a.login, true, &contacts_a);
+        read.receive(&book.observe_roster(Some(a), true, true, &HashSet::new(),
+            &contacts_a).unwrap(), a.owner, a.login, true, &contacts_a);
+        let table_a = packet(a, wire(&[(7, "A"), (8, "A only")],
+            &[(7, id(2)), (8, id(3))], false, false));
+        let old = book.receive(Some(a), &table_a).unwrap();
+        read.receive(&old, a.owner, a.login, true, &contacts_a);
+        assert_eq!(read.current(a.owner, a.login, true).unwrap().classified_members(), &[id(2), id(3)]);
+        // A real logout/new account is a new actor bind and a new proof scope.
+        book.retire();
+        read.retire();
+        read.receive(&book.bind(Some(b)).unwrap(), b.owner, b.login, true, &contacts_b);
+        read.receive(&book.observe_roster(Some(b), true, true, &HashSet::new(),
+            &contacts_b).unwrap(), b.owner, b.login, true, &contacts_b);
+        assert!(book.receive(Some(a), &table_a).is_none(), "old transport");
+        // Even when transport is B, an explicitly authenticated A header is
+        // inadmissible. Shared contact 2 must not make A's group a B category.
+        assert!(book.receive(Some(b), &table_a).is_none(), "old explicit header identity");
+        read.receive(&old, b.owner, b.login, true, &contacts_b);
+        assert!(read.current(b.owner, b.login, true).is_none());
+        let fresh_b = book.receive(Some(b), &packet(b, wire(
+            &[(7, "B"), (11, "Empty")], &[(7, id(2)), (7, id(4))], false, false,
+        ))).unwrap();
+        read.receive(&fresh_b, b.owner, b.login, true, &contacts_b);
+        let snapshot = read.current(b.owner, b.login, true).unwrap();
+        let revision = snapshot.revision_key();
+        assert_eq!(revision.0, b.owner);
+        assert_eq!(snapshot.groups().iter().map(|g| (g.id(), g.name(), g.members()))
+            .collect::<Vec<_>>(), vec![(7, "B", &[id(2), id(4)][..]), (11, "Empty", &[][..])]);
+        assert_eq!(snapshot.classified_members(), &[id(2), id(4)]);
+        assert!(book.receive(Some(b), &table_a).is_none());
+        read.receive(&old, b.owner, b.login, true, &contacts_b);
+        assert_eq!(read.current(b.owner, b.login, true).unwrap().revision_key(), revision);
+        assert!(read.current(a.owner, a.login, true).is_none());
+        assert!(read.current(b.owner, b.login, false).is_none());
+        assert_eq!(contacts_a.len(), 2);
+        assert_eq!(contacts_b.len(), 2);
+    }
 }

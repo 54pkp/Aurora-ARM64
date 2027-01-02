@@ -1016,6 +1016,121 @@ mod geometry_tests {
     }
 
     #[test]
+    fn m54j_crop_zoom_cancel_next_portrait_release_uses_only_the_new_pixels() {
+        use egui::{Event, RawInput, Shape, ViewportId};
+
+        // Distinct photos, dimensions and asymmetric markers make stale
+        // texture, transposed coordinates and an omitted release all visible.
+        fn photo(w: u32, h: u32, tag: u8) -> image::RgbaImage {
+            image::RgbaImage::from_fn(w, h, |x, y| image::Rgba([
+                tag + x as u8, 7 + 13 * y as u8, 3 + 5 * x as u8 + 3 * y as u8, 255,
+            ]))
+        }
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(17.25, 9.5), vec2(1240., 850.));
+        let card = Rect::from_center_size(screen.center(), vec2(745., 450.) * 1.25);
+        let g = geometry(card, screen, 1.25, true);
+        let bounds = Rect::from_min_max(
+            g.clip.min, pos2(g.clip.right(), g.controls.top().min(g.cancel.top())),
+        ).intersect(g.clip);
+        let landscape = photo(15, 9, 13);
+        let old = texture(&ctx, 41, "source", landscape.clone());
+        let old_id = old.id();
+        let mut before = Selection::whole(landscape.dimensions()).unwrap();
+        let mut old_pointer = EditPointer::default();
+        let mut after = Selection::whole((9, 15)).unwrap();
+        let mut next_pointer = EditPointer::default();
+
+        let frame = |selection: &mut Selection, edit: &mut EditPointer,
+                     source: &egui::TextureHandle, dpr: f32, events: Vec<Event>| {
+            let canvas = fit_pixels(g.image, selection.size).unwrap();
+            let mut raw = RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            raw.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+            let mut owned = false;
+            let mut out = ctx.run_ui(raw, |ui| {
+                assert!(visible_image(ui.painter(), g.clip, source, canvas));
+                let surface = EditSurface::in_bounds(canvas, bounds, ui.ctx().pixels_per_point());
+                owned = ui.input(|i| {
+                    let zoomed = i.zoom_delta() != 1.0;
+                    edit.frame(selection, surface.filter(|_| !zoomed), &i.events,
+                        i.pointer.primary_down()) || zoomed
+                });
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            assert_eq!(out.shapes.iter().filter(|entry| entry.shape.texture_id() == source.id()
+                && entry.clip_rect == g.clip && matches!(&entry.shape,
+                    Shape::Rect(rect) if rect.rect == canvas && rect.brush.is_some())).count(), 1);
+            assert!(g.clip.contains_rect(selection.screen_rect(canvas)));
+            owned
+        };
+        let old_canvas = fit_pixels(g.image, before.size).unwrap();
+        let start = old_canvas.center() - vec2(47., 32.);
+        let move_to = old_canvas.center() + vec2(45., 28.);
+        assert!(frame(&mut before, &mut old_pointer, &old, 1.,
+            vec![pointer(true, start), Event::PointerMoved(move_to)]));
+        assert_ne!(before, Selection::whole((15, 9)).unwrap());
+        assert!(frame(&mut before, &mut old_pointer, &old, 1.,
+            vec![Event::Zoom(1.25)]));
+        assert_eq!(before, Selection::whole((15, 9)).unwrap());
+        assert!(old_pointer.blocked());
+
+        // Cancel dismisses the first editor with the contact still held.
+        // The next editor owns a fresh pointer; the old up must not crop it.
+        drop(old);
+        let portrait = photo(9, 15, 153);
+        let next = texture(&ctx, 42, "source", portrait.clone());
+        let canvas = fit_pixels(g.image, after.size).unwrap();
+        assert!(canvas.height() > canvas.width());
+        assert!(!frame(&mut after, &mut next_pointer, &next, 1.42,
+            vec![pointer(false, canvas.center())]));
+        assert_eq!(after, Selection::whole((9, 15)).unwrap());
+        assert!(crate::test_textures::context_resident_image(&ctx, old_id).is_none());
+        let source = crate::test_textures::context_resident_image(&ctx, next.id()).unwrap();
+        assert_eq!(source.size, [9, 15]);
+        assert_eq!(source.pixels[14 * 9 + 8], Color32::from_rgb(161, 189, 85));
+
+        let expected = CropRect { x: 2, y: 3, width: 7, height: 12 };
+        let at = |x, y| pos2(
+            Selection::screen_point(x, canvas.left(), canvas.right(), 9),
+            Selection::screen_point(y, canvas.top(), canvas.bottom(), 15),
+        );
+        // The last motion does not reach the edge. Only the actual Up sample
+        // is across it; no intervening Motion event can satisfy this crop.
+        assert!(frame(&mut after, &mut next_pointer, &next, 1.42,
+            vec![pointer(true, at(2, 3)), Event::PointerMoved(at(6, 10))]));
+        assert_eq!(after.rect, CropRect { width: 4, height: 7, ..expected });
+        assert!(frame(&mut after, &mut next_pointer, &next, 1.42,
+            vec![pointer(false, canvas.max + vec2(6., 8.))]));
+        assert_eq!(after.rect, expected);
+        assert!(!next_pointer.blocked());
+        let drawn = after.screen_rect(canvas);
+        assert_eq!(drawn.min, at(2, 3));
+        assert_eq!(drawn.max, canvas.max);
+
+        let CropRect { x, y, width, height } = after.rect;
+        let result = image::imageops::crop_imm(&portrait, x, y, width, height).to_image();
+        let preview = texture(&ctx, 42, "preview", result);
+        let review = geometry(card, screen, 1.25, false);
+        let fitted = fit_pixels(review.image, (width, height)).unwrap();
+        let mut output = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            assert!(visible_image(ui.painter(), review.clip, &preview, fitted));
+        });
+        crate::test_textures::finish_frame(&ctx, &mut output);
+        assert!(output.shapes.iter().any(|entry| entry.shape.texture_id() == preview.id()
+            && entry.clip_rect == review.clip && matches!(&entry.shape,
+                Shape::Rect(rect) if rect.rect == fitted && rect.brush.is_some())));
+        assert!(!output.shapes.iter().any(|entry| entry.shape.texture_id() == next.id()));
+        let cropped = crate::test_textures::context_resident_image(&ctx, preview.id()).unwrap();
+        assert_eq!(cropped.size, [7, 12]);
+        assert_eq!(cropped.pixels[0], Color32::from_rgb(155, 46, 22));
+        assert_eq!(cropped.pixels[11 * 7 + 6], Color32::from_rgb(161, 189, 85));
+        assert!(!review.cancel.intersects(fitted) && !review.yes.intersects(fitted));
+    }
+
+
+
+    #[test]
     fn w53_crop_zero_displacement_click_preserves_selection_and_reset_restores_whole() {
         let stage = Rect::from_min_size(pos2(20.0, 40.0), vec2(701.0, 230.0));
         for (size, sub) in [

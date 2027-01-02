@@ -151,7 +151,14 @@ impl Tracking {
         // The root observer replaces Tracking on disconnect/rebind. In a
         // silent sampling gap the same Tracking can survive, so also retire
         // the old section and its shoulder/click state when freshness lapses.
-        let auxiliary_down = live.misc || live.touchpad || live.paddles.iter().any(|&down| down);
+        // A proved, calibrated trigger is another held control, despite not
+        // occupying the digital raw_buttons mask. Use calibrated values so
+        // raw deadzone noise cannot disable the normal shoulder navigation.
+        let trigger_down = [(4, live.lt), (5, live.rt)].into_iter()
+            .any(|(axis, value)| live.pad_test.axes[axis] == Some(true)
+                && value.is_finite() && value > 0.0 && value <= 1.0);
+        let auxiliary_down = live.misc || live.touchpad || live.pad_test.paired_click
+            || live.paddles.iter().any(|&down| down) || trigger_down;
         let next = if !continuous {
             Section::General
         } else if !self.auxiliary_down && !auxiliary_down {
@@ -518,5 +525,68 @@ mod tests {
         continued.ingest(&LiveInput::default(), Some(0), later, false);
         assert!(!renewed.compare_at(&continued, later));
         assert_eq!(renewed, continued);
+    }
+
+    #[test]
+    fn m54i_trigger_and_paired_click_chords_do_not_change_selected_section() {
+        let now = Instant::now();
+        for motion in [false, true] {
+            for shoulder in [0x0100, 0x0200] {
+                for modifier in 0..3 {
+                    let neutral = LiveInput { pad_test: measured(), ..Default::default() };
+                    let mut held = neutral.clone();
+                    match modifier {
+                        0 => { held.raw_lt = 0.81; held.lt = 0.70; }
+                        1 => { held.raw_rt = 0.74; held.rt = 0.62; }
+                        _ => held.pad_test.paired_click = true,
+                    }
+                    let standalone = LiveInput { raw_buttons: shoulder, ..neutral.clone() };
+                    let chord = LiveInput { raw_buttons: shoulder, ..held.clone() };
+                    let mut tracker = Tracking::default();
+                    tracker.ingest(&neutral, None, now, motion);
+                    let rev = tracker.revision();
+                    tracker.ingest(&chord, Some(0), now + Duration::from_millis(1), motion);
+                    assert_eq!(tracker.section, Section::General, "held trigger/paired click must not select another tab");
+                    assert_eq!(tracker.revision(), rev);
+                    if modifier < 2 {
+                        let s = tracker.sample(now + Duration::from_millis(1)).unwrap().0;
+                        let trigger = if modifier == 0 { s.left.trigger } else { s.right.trigger };
+                        assert_eq!(trigger, if modifier == 0 { [Some(0.81), Some(0.70)] } else { [Some(0.74), Some(0.62)] });
+                    }
+                    tracker.ingest(&held, Some(shoulder), now + Duration::from_millis(2), motion);
+                    tracker.ingest(&standalone, Some(0), now + Duration::from_millis(3), motion);
+                    assert_eq!(tracker.section, Section::General, "release modifier on shoulder down is still the previous chord");
+                    tracker.ingest(&neutral, Some(shoulder), now + Duration::from_millis(4), motion);
+                    tracker.ingest(&standalone, Some(0), now + Duration::from_millis(5), motion);
+                    let expected = if shoulder == 0x0200 { Section::Left }
+                        else if motion { Section::Sensors } else { Section::Right };
+                    assert_eq!(tracker.section, expected);
+                    let old_revision = tracker.revision();
+                    let resumed = now + MAX_SAMPLE_AGE + Duration::from_millis(10);
+                    tracker.ingest(&chord, Some(0), resumed, motion);
+                    assert_eq!(tracker.section, Section::General);
+                    assert_ne!(tracker.revision(), old_revision);
+                    assert!(!tracker.select_at(old_revision, expected, resumed));
+                    tracker.ingest(&held, Some(shoulder), resumed + Duration::from_millis(1), motion);
+                    tracker.ingest(&standalone, Some(0), resumed + Duration::from_millis(2), motion);
+                    assert_eq!(tracker.section, Section::General, "held modifier after sample lapse still needs neutral");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m54i_unproved_trigger_and_calibrated_deadzone_do_not_disable_shoulder() {
+        let now = Instant::now();
+        for (axis, raw, calibrated) in [(Some(true), 0.07, 0.0), (None, 0.9, 0.8),
+            (Some(false), 0.9, 0.8), (Some(true), f32::NAN, f32::NAN)] {
+            let neutral = LiveInput { pad_test: measured(), ..Default::default() };
+            let mut shoulder = neutral.clone();
+            shoulder.pad_test.axes[4] = axis; shoulder.raw_lt = raw; shoulder.lt = calibrated;
+            shoulder.raw_buttons = 0x0200;
+            let mut t = Tracking::default(); t.ingest(&neutral, None, now, false);
+            t.ingest(&shoulder, Some(0), now, false);
+            assert_eq!(t.section, Section::Left);
+        }
     }
 }

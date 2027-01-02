@@ -418,4 +418,45 @@ mod tests {
         assert_eq!(receipt.result, AppBetaResult::Granted(vec!["fixture-current".into()]));
         assert_eq!(next_recv.try_recv(), Err(oneshot::error::TryRecvError::Closed));
     }
+    #[test]
+    fn m54j_mixed_authorization_is_not_a_partial_grant_even_when_old_app_finishes_late() {
+        let packet = |names: &[&[u8]]| {
+            let mut result = vec![0x08, 1];
+            for name in names {
+                result.extend(field(0x22, &field(0x0a, name)));
+            }
+            result
+        };
+        let a: &[u8] = b"fixture-alpha";
+        let z: &[u8] = b"fixture-zeta";
+        let mixed = packet(&[a, b"not/branch", z]);
+        let valid = packet(&[z, a, z]);
+        let ordered = packet(&[a, z]);
+        let expected = AppBetaResult::Granted(vec!["fixture-alpha".into(), "fixture-zeta".into()]);
+        assert_eq!(decode_metadata(RESPONSE_EMSG, &valid), expected);
+        assert_eq!(decode_metadata(RESPONSE_EMSG, &ordered), expected);
+        assert_eq!(decode_metadata(RESPONSE_EMSG, &mixed), AppBetaResult::InvalidResponse,
+            "a valid entry before an invalid sibling does not authorize a partial grant");
+        assert_eq!(decode_metadata(RESPONSE_EMSG, &packet(&[z, b"public"])), AppBetaResult::InvalidResponse);
+
+        // Two actual one-shot mailboxes, different app/request IDs; the
+        // current app's incomplete authorization is never repaired by the
+        // old app's legitimate late metadata, including same display names.
+        let pending = |app_id, request_id| {
+            let (reply, recv) = oneshot::channel();
+            (Pending { owner: 7, epoch: 11, app_id, request_id,
+                secret: Secret(Vec::new()), reply }, recv)
+        };
+        let (old, old_recv) = pending(40, 91);
+        let (current, mut current_recv) = pending(41, 92);
+        drop(old_recv);
+        current.complete(decode_metadata(RESPONSE_EMSG, &mixed));
+        let got = current_recv.try_recv().expect("current app terminal metadata");
+        assert_eq!((got.owner, got.epoch, got.app_id, got.request_id), (7, 11, 41, 92));
+        assert_eq!(got.result, AppBetaResult::InvalidResponse);
+        old.complete(decode_metadata(RESPONSE_EMSG, &valid));
+        assert_eq!(current_recv.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+    }
+
+
 }

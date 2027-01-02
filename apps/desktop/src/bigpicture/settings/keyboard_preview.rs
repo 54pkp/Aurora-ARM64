@@ -104,14 +104,15 @@ impl PreviewKeys {
             && prior.hits == current.hits
     }
 
-    fn reconcile_focus(&mut self, painted: &osk::ThemePreviewPaint, frame: u64, stable: bool) {
+    fn reconcile_focus(&mut self, painted: &osk::ThemePreviewPaint, frame: u64, fresh: bool) {
         let current = self.focus.and_then(|id| painted.hits.iter().find(|hit| hit.id == id));
         let keep = current.is_some_and(|current| self.surface.as_ref().is_none_or(|(seen, prior)| {
             if prior.layout == painted.layout { return true; }
             // A local layout switch can move the Globe without changing its
             // identity or action. Match it against the new paint for focus
-            // only; same_surface still rejects edges from the old layout.
-            stable && seen.checked_add(1) == Some(frame)
+            // only. Reflow does not change this identity; input below still
+            // requires an unchanged, exactly witnessed surface.
+            fresh && seen.checked_add(1) == Some(frame)
                 && prior.hits.iter().any(|old| {
                     let mut old = *old;
                     old.rect = current.rect;
@@ -539,7 +540,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, screen: Rect) {
             let exact = stable && keys.surface.as_ref().is_some_and(|(seen, previous)|
                 seen.checked_add(1) == Some(frame) && PreviewKeys::same_surface(previous, &painted));
             if !exact { keys.held = None; }
-            keys.reconcile_focus(&painted, frame, stable);
+            keys.reconcile_focus(&painted, frame, fresh && !back);
             let chosen = keys.choose_painted_key(&ctx, &painted, frame, exact, contact, back);
             // The next paint can safely use the cap set just witnessed. In
             // particular, don't leave the first/reflowed frame permanently idle.
@@ -1781,6 +1782,48 @@ mod tests {
                     assert_eq!(h.paint().layout, EnUsQwerty);
                     assert_eq!(h.keys().focus, Some(h.hit(Layout).id));
                     assert!(h.sample().is_empty(), "repeated fresh A must not type the first key");
+                    h.assert_local_return(&before);
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn m54i_preview_layout_switch_survives_reflow_without_replaying_confirm() {
+        use osk::ThemePreviewOp::Layout;
+        use OskInputLanguage::{EnUsQwerty, FrFrAzerty};
+
+        private_preview_fixture(|| {
+            for (locale, auto) in preview_locale_cases([
+                (i18n::Lang::English, true),
+                (i18n::Lang::SimplifiedChinese, false),
+            ]) {
+                PreviewHarness::with_open(locale, EnUsQwerty, 1.0, |h| {
+                    h.screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 530.0));
+                    h.auto_geometry = auto;
+                    h.density = Some(1.0);
+                    h.bp.settings.osk_prefs.enabled_languages = vec![EnUsQwerty, FrFrAzerty];
+                    let before = h.bp.settings.osk_prefs.clone();
+                    notifications::publish_osk_prefs(&h.ctx, &before);
+                    h.move_to(Layout);
+                    h.frame(vec![], Some(Press::A), None); // The next paint is the new layout.
+
+                    h.screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(620.0, 470.0));
+                    h.scale = 1.42;
+                    h.density = Some(1.42);
+                    h.modal_panel_witness = (!auto).then_some(1.42);
+                    h.bp.settings.accessibility_cfg.ui_text_scale_pct = 150;
+                    h.frame(vec![], Some(Press::A), None);
+                    assert_eq!(h.paint().layout, FrFrAzerty, "the reflow frame cannot confirm");
+                    assert!(h.sample().is_empty());
+                    assert_eq!(h.keys().focus, Some(h.hit(Layout).id),
+                        "reflow must not turn the still-visible Globe into the first letter");
+                    h.settle();
+
+                    h.frame(vec![], Some(Press::A), None);
+                    h.settle();
+                    assert_eq!(h.paint().layout, EnUsQwerty, "fresh A returns through the Globe");
+                    assert!(h.sample().is_empty(), "no unintended letter or live action");
                     h.assert_local_return(&before);
                 });
             }

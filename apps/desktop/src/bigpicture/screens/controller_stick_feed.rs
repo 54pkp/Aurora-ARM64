@@ -643,6 +643,116 @@ mod m42m_feed_tests {
         );
     }
     #[test]
+    fn m54i_live_gauge_never_paints_stale_axes_as_centered_input() {
+        use cal_paint::StickCalibrationSide::{Left, Right};
+        use egui::{Color32, Context, LayerId, Pos2, RawInput, Rect, Shape, pos2, vec2};
+        use std::f32::consts::FRAC_1_SQRT_2;
+
+        // Inspect actual egui shapes, with reference geometry independent of
+        // the painter's projection and palette constants.
+        let view = Rect::from_min_size(pos2(30.0, 20.0), vec2(428.0, 309.0));
+        let close = |a: f32, b: f32| assert!((a - b).abs() < 0.001, "{a} != {b}");
+        let ctx = Context::default();
+        let paint = |side, axes: Option<(f32, f32)>, deadzone, offset: Option<(f32, f32)>| {
+            let gauge = cal_paint::StickDeadzoneGaugeLayout::compute(view, side, 1.0);
+            let mut frame = ctx.run_ui(RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                cal_paint::paint_stick_deadzone_gauge(
+                    &ui.ctx().layer_painter(LayerId::background()).with_clip_rect(view),
+                    &gauge, side, deadzone, axes.unwrap_or((f32::NAN, f32::NAN)),
+                );
+            });
+            crate::test_textures::finish_frame(&ctx, &mut frame);
+            let circles = |fill| frame.shapes.iter().filter_map(move |clipped| match &clipped.shape {
+                Shape::Circle(c) if c.fill == fill => {
+                    assert_eq!(clipped.clip_rect, view);
+                    Some((c.center, c.radius))
+                }
+                _ => None,
+            }).collect::<Vec<_>>();
+            let center = view.min + vec2(if side == Left { 192.0 } else { 232.3 }, 111.7);
+            let assert_point = |a: Pos2, b: Pos2| {
+                close(a.x, b.x);
+                close(a.y, b.y);
+            };
+            let outer = circles(Color32::from_rgb(0x3a, 0x40, 0x4c));
+            assert_eq!(outer.len(), 1);
+            assert_point(outer[0].0, center);
+            close(outer[0].1, 91.5);
+            let inner = circles(Color32::from_rgb(0x57, 0x78, 0x89));
+            if deadzone == 0 {
+                assert!(inner.is_empty());
+            } else {
+                assert_eq!(deadzone, 10_000);
+                assert_eq!(inner.len(), 1);
+                assert_point(inner[0].0, center);
+                close(inner[0].1, 28.9);
+            }
+            let core = circles(Color32::from_rgb(0xe0, 0xe6, 0xea));
+            let halo = circles(Color32::from_rgb(0xb6, 0xc4, 0xcc));
+            if let Some((x, y)) = offset {
+                assert_eq!((core.len(), halo.len()), (2, 1));
+                let expected = center + vec2(86.5 * x, 86.5 * y);
+                for (p, _) in core.iter().chain(&halo) {
+                    assert_point(*p, expected);
+                }
+                close(core[0].1, 5.0);
+                close(core[1].1, 2.1);
+                close(halo[0].1, 3.5);
+            } else {
+                assert!(core.is_empty() && halo.is_empty(), "{side:?}: missing sample painted a marker");
+            }
+        };
+
+        let now = Instant::now();
+        let live = |id: &str| (id == "A").then_some(7);
+        let endpoint = |pad: &client::DetectedController| (pad.id == "A").then_some(21u32);
+        let mut feed = ReadOnlyStickFeed::new(now, Some(ReadOnlyStickTarget::synthetic("A", 7, 21)));
+        feed.ingest(&report("A", [1.0, 0.0, -1.0, 1.0]), now, live, endpoint);
+        let first = feed.read(now, live, endpoint).expect("selected device sample");
+        paint(Left, first.left, 10_000, Some((1.0, 0.0)));
+        paint(Right, first.right, 0, Some((-FRAC_1_SQRT_2, -FRAC_1_SQRT_2)));
+
+        // Suspend sample permission, then restore it without a new beat.
+        let resumed = now + CAL_SAMPLE_MAX_AGE + Duration::from_millis(1);
+        assert!(feed.read(resumed, live, endpoint).is_none());
+        feed.permitted_at = resumed;
+        let expired = feed.read(resumed, live, endpoint);
+        assert!(expired.is_none());
+        paint(Left, expired.and_then(|s| s.left), 10_000, None);
+        paint(Right, expired.and_then(|s| s.right), 0, None);
+
+        // A genuine rest on one axis pair is data; a fault on the other
+        // can't reuse the old dot or fabricate one at the center.
+        feed.ingest(&report("A", [0.0, 0.0, f32::INFINITY, 0.0]), resumed, live, endpoint);
+        let fresh = feed.read(resumed, live, endpoint).expect("fresh neutral sample");
+        assert_eq!(fresh.observation, first.observation + 1);
+        paint(Left, fresh.left, 10_000, Some((0.0, 0.0)));
+        paint(Right, fresh.right, 0, None);
+
+        let disconnected = resumed + Duration::from_millis(1);
+        let replacement_report = report("B", [f32::NAN, 0.0, 0.0, -1.0]);
+        feed.ingest(&replacement_report, disconnected, live, endpoint);
+        assert!(feed.retired);
+        let retired = feed.read(disconnected, live, endpoint);
+        assert!(retired.is_none());
+        paint(Left, retired.and_then(|s| s.left), 10_000, None);
+
+        let next_live = |id: &str| (id == "B").then_some(8);
+        let next_endpoint = |pad: &client::DetectedController| (pad.id == "B").then_some(22u32);
+        let mut next = ReadOnlyStickFeed::new(
+            disconnected, Some(ReadOnlyStickTarget::synthetic("B", 8, 22)),
+        );
+        let before_beat = next.read(disconnected, next_live, next_endpoint);
+        assert!(before_beat.is_none());
+        paint(Right, before_beat.and_then(|s| s.right), 10_000, None);
+        next.ingest(&replacement_report, disconnected, next_live, next_endpoint);
+        let observed = next.read(disconnected, next_live, next_endpoint).expect("new device beat");
+        assert_eq!((observed.instance, observed.observation), (8, 1));
+        paint(Left, observed.left, 0, None);
+        paint(Right, observed.right, 10_000, Some((0.0, 1.0)));
+    }
+
+    #[test]
     fn m49v_reselected_pad_reads_its_actual_saved_or_inherited_deadzone_and_raw_edges() {
         let at = Instant::now();
         let key_a = client::pads::device_calibration_key(1, 2, "Synthetic pad");

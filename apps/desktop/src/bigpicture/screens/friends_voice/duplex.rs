@@ -4,27 +4,6 @@ use super::*;
 use model::voice::{VoiceDuplexReadback, VoiceDuplexScope};
 use std::time::{Duration, Instant, SystemTime};
 
-// Friend routes already apply this check in activity_route_current. Group
-// duplex must also honor contradictory explicit-ID inventory: Devices and
-// Settings are separate actor events, and an old graph sample can still be fresh
-// when the list no longer contains its explicit endpoint. A default selection
-// is not an endpoint ID; its independent graph proof stays authoritative.
-fn group_explicit_route_current(state: &State, call: VoiceCallScope, input: bool) -> bool {
-    if !matches!(call.target, CallTarget::Room { .. }) {
-        return true;
-    }
-    let settings = &state.voice_settings;
-    let Some(id) = (if input { &settings.input } else { &settings.output }).as_deref()
-        else { return true; };
-    match (&state.voice_devices, settings.readback.inventory_revision) {
-        (None, None) => true,
-        (Some((inputs, outputs)), Some(_)) => !id.is_empty()
-            && (if input { inputs } else { outputs }).iter()
-                .filter(|entry| entry.id == id).take(2).count() == 1,
-        _ => false,
-    }
-}
-
 // Independent of the sample clocks: an outstanding edit belongs to the
 // exact, still-admitted input, not to a particular meter frame. An output
 // switch is not an input revocation. No operation is issued here.
@@ -35,7 +14,6 @@ fn current_capture(state: &State, scope: VoiceDuplexScope) -> bool {
         && rb.duplex.is_none_or(|r| r.scope == scope)
         && microphone_permission_current(state, scope.call)
         && activity_route_current(state, scope.call, true)
-        && group_explicit_route_current(state, scope.call, true)
 }
 
 fn observed_at(state: &State, now: Instant, wall: SystemTime) -> Option<VoiceDuplexReadback> {
@@ -129,7 +107,6 @@ fn reference_current(state: &State, read: VoiceDuplexReadback) -> bool {
     // A group does not get an implied presentation reference. Only the same
     // admitted call's output proof is a witness, independent of capture.
     call_playback_readout(state, read.scope.call) == Some(CallPlaybackReadout::Ready)
-        && group_explicit_route_current(state, read.scope.call, false)
 }
 
 fn detail(read: VoiceDuplexReadback, echo: bool, reference_current: bool) -> Option<&'static str> {
@@ -780,4 +757,120 @@ mod tests {
         assert!(reference_current(&state, room_read));
         assert_eq!(detail(room_read, true, reference_current(&state, room_read)), Some(t!("Active")));
     }
+    #[test]
+    fn m54j_direct_to_room_split_inventory_does_not_retain_activity() {
+        use model::voice::{Participant, VoiceEvent, VoicePttActivity};
+        use CallPlaybackReadout::{Off, Ready, Unverified};
+
+        let direct = sample();
+        let mut state = friend_fixture(direct);
+        state.link = client::Link::Online;
+        state.voice_settings.push_to_talk = true;
+        state.voice_settings.push_to_talk_key = "V".into();
+        state.voice_settings.input_volume = 1.0;
+        state.voice_settings.output_volume = 1.0;
+        let who = direct.scope.call.session.account;
+        let held_direct = Participant {
+            steam_id: who, talking: true,
+            local_ptt_activity: Some(VoicePttActivity {
+                call: direct.scope.call, capture_revision: direct.scope.capture, key: "V", key_epoch: 7,
+            }),
+            ..Default::default()
+        };
+
+        let call = VoiceCallScope {
+            generation: direct.scope.call.generation + 1,
+            target: CallTarget::Room { group: 11, room: 12 },
+            ..direct.scope.call
+        };
+        let read = VoiceDuplexReadback {
+            scope: VoiceDuplexScope { call, stream: direct.scope.stream + 1, ..direct.scope },
+            echo_applied: true,
+            ..direct
+        };
+        state.chat_groups.insert(11, model::ChatGroup {
+            id: 11, rooms: vec![model::ChatRoomChannel {
+                id: 12, voice_allowed: true, members_in_voice: vec![3], ..Default::default()
+            }], ..Default::default()
+        });
+        let peer = Participant { steam_id: 3, stream_revision: 42, talking: true, ..Default::default() };
+        let playing = |s: &State| participant_activity(s, call, s.voice.call.as_ref().unwrap(), &peer);
+        let devices = |s: &mut State, input, output| {
+            let same_caption = |id: &str| AudioDevice { id: id.into(), name: "Same headset".into() };
+            s.apply(&client::Event::Voice(VoiceEvent::Devices {
+                inputs: vec![same_caption(input)], outputs: vec![same_caption(output)],
+            }));
+        };
+        state.voice_call_scope = Some(call);
+        let active = state.voice.call.as_mut().unwrap();
+        active.target = call.target;
+        active.phase = CallPhase::Reconnecting;
+        active.muted = true;
+        assert_eq!(call_playback_readout(&state, call), None);
+        assert_eq!(playing(&state), ParticipantActivity::Reconnecting);
+        assert!(!ptt_speech_current(&state, call, &held_direct, |_, _, _| {
+            panic!("held key of retired call must not reach the key witness")
+        }));
+        assert!(observed_at(&state, read.sampled_at, read.sampled_wall).is_none());
+
+        // The rebuilt room has exact actor proofs; this is only a synthetic state publication.
+        let active = state.voice.call.as_mut().unwrap();
+        active.phase = CallPhase::InCall;
+        active.muted = false;
+        state.voice_settings.input = Some("old-mic".into());
+        state.voice_settings.output = Some("old-out".into());
+        let rb = &mut state.voice_settings.readback;
+        rb.inventory_revision = Some(3);
+        rb.capture = Some((call, read.scope.capture));
+        rb.duplex_stream = read.scope.stream;
+        rb.duplex = Some(read);
+        rb.input_device.verified_route = Some((call, "old-mic".into()));
+        rb.output_device.verified_route = Some((call, "old-out".into()));
+        let old = state.voice_settings.clone();
+        let publish = |s: &mut State| s.apply(&client::Event::Voice(VoiceEvent::Settings(old.clone())));
+        devices(&mut state, "old-mic", "old-out");
+        publish(&mut state);
+        assert!(activity_route_current(&state, call, true));
+        assert_eq!(call_playback_readout(&state, call), Some(Ready));
+        assert_eq!(playing(&state), ParticipantActivity::Talking);
+        assert!(reference_current(&state, read));
+
+        // The older Settings arrives after a new inventory of identically named devices.
+        devices(&mut state, "old-mic", "new-out");
+        publish(&mut state);
+        assert_eq!(call_playback_readout(&state, call), Some(Unverified));
+        assert_eq!(playing(&state), ParticipantActivity::InCall);
+        assert!(!reference_current(&state, read));
+        assert!(observed_at(&state, read.sampled_at, read.sampled_wall).is_some());
+        state.voice.call.as_mut().unwrap().deaf = true;
+        assert_eq!(call_playback_readout(&state, call), Some(Off), "explicit safe state remains visible");
+        state.voice.call.as_mut().unwrap().deaf = false;
+
+        devices(&mut state, "new-mic", "old-out");
+        publish(&mut state);
+        assert!(!activity_route_current(&state, call, true));
+        assert!(observed_at(&state, read.sampled_at, read.sampled_wall).is_none());
+        assert_eq!(call_playback_readout(&state, call), Some(Ready));
+        assert_eq!(playing(&state), ParticipantActivity::Talking, "input loss does not silence verified output");
+
+        devices(&mut state, "new-mic", "new-out");
+        let mut fresh = old.clone();
+        fresh.input = Some("new-mic".into());
+        fresh.output = Some("new-out".into());
+        fresh.readback.inventory_revision = Some(4);
+        fresh.readback.input_device.verified_route = Some((call, "new-mic".into()));
+        fresh.readback.output_device.verified_route = Some((call, "new-out".into()));
+        state.apply(&client::Event::Voice(VoiceEvent::Settings(fresh)));
+        assert!(activity_route_current(&state, call, true));
+        assert_eq!(call_playback_readout(&state, call), Some(Ready));
+        assert_eq!(playing(&state), ParticipantActivity::Talking);
+
+        state.voice.call.as_mut().unwrap().muted = true;
+        assert!(!activity_route_current(&state, call, true));
+        assert_eq!(call_playback_readout(&state, call), Some(Ready), "mute is not deafen");
+        state.voice.call = None;
+        assert_eq!(call_playback_readout(&state, call), None);
+        assert!(observed_at(&state, read.sampled_at, read.sampled_wall).is_none());
+    }
+
 }

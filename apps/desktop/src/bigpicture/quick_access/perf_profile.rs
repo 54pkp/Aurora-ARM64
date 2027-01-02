@@ -9468,6 +9468,108 @@ mod uiw07_native_performance_tests {
         assert_eq!(store.active_profile(None).fps_limit, Fps60);
     }
 
+
+    #[test]
+    fn m54j_equal_caps_do_not_share_contact_or_readback_while_basic_view_is_open() {
+        use FpsLimit::{Fps60, Fps90, Off};
+        use LaunchFrameLimitSource::NoKnownProcessRequest;
+        use NativePerfPhase::{Applied, Restored, Unavailable};
+
+        let ctx = egui::Context::default();
+        let (a, scope_a) = w35_frame_limit_scope();
+        let b = NativePerfContext {
+            app: a.app + 1,
+            playing_revision: a.playing_revision + 1,
+            ..a
+        };
+        let scope_b = crate::overlay::ManagedRenderScope {
+            app_id: b.app,
+            playing_revision: b.playing_revision,
+            output_generation: scope_a.output_generation + 1,
+            peer_pid: scope_a.peer_pid + 1,
+            ..scope_a
+        };
+        let mut store = ProfileStore::default();
+        assert!(store.update_active(None, |p| p.fps_limit = Fps90));
+        for app in [a.app, b.app] {
+            assert!(store.set_per_game_enabled(app, true));
+            assert!(store.update_active(Some(app), |p| p.fps_limit = Fps60));
+        }
+        let limits = finite_fps_limits();
+        let selection = |s: &ProfileStore, app| FpsSelection::new(
+            s.active_profile(Some(app)).fps_limit, s.remembered_fps(Some(app)), &limits,
+        ).unwrap();
+        let now = Instant::now();
+        let select = |s: &ProfileStore, owner: NativePerfContext| select_native_perf_scoped(
+            &ctx, Some(owner), Some(77), Some(s.launch_profile(Some(owner.app), None)),
+        );
+        let source = Some(NoKnownProcessRequest);
+        let publish = |scope, ticket, time| publish_native_frame_limit_with(
+            &ctx, scope, 77, Some(9), Some((ticket, now + Duration::from_millis(time))),
+            now + Duration::from_millis(time), || source,
+        );
+        let phase = |target, after| native_perf_state(&ctx)
+            .frame_limit_at(target, now + Duration::from_millis(after)).1;
+        let stamp = |frame, owner: NativePerfContext, store: &ProfileStore| FpsToggleStamp {
+            frame,
+            owner: egui::Id::unique((owner.owner, owner.app, owner.playing_revision)),
+            selection: selection(store, owner.app),
+        };
+        let mut contact = FpsToggleHistory::default();
+        begin_native_perf_drawer(&ctx, 9);
+        select(&store, a);
+        let a60 = NativePerfFeedback { ticket: w18_ticket(a, scope_a.output_generation, 1),
+            desired: Fps60, phase: Applied { sequence: 10 } };
+        publish(scope_a, a60, 0);
+        assert_eq!(phase(Fps60, 0), a60.phase);
+        assert_eq!(selection(&store, a.app), selection(&store, b.app));
+
+        assert!(!contact.observe(stamp(1, a, &store), true, false, false, false));
+        assert!(contact.observe(stamp(2, a, &store), true, true, false, true));
+        assert!(!contact.observe(stamp(3, b, &store), true, false, true, false),
+            "identically selected cap does not move a toggle contact to another game");
+
+        // Basic does not draw the advanced toggle/rail; selection publication
+        // still follows the real running app even while both rows are hidden.
+        select(&store, b);
+        assert_eq!(phase(Fps60, 1), Unavailable, "same cap is not renderer identity");
+        publish(scope_a, a60, 2);
+        assert_eq!(phase(Fps60, 2), Unavailable);
+        let b60 = NativePerfFeedback { ticket: w18_ticket(b, scope_b.output_generation, 2),
+            desired: Fps60, phase: Applied { sequence: 11 } };
+        publish(scope_b, b60, 3);
+        assert_eq!(phase(Fps60, 3), b60.phase);
+        assert!(!contact.observe(stamp(5, b, &store), true, false, false, false),
+            "first returning Advanced paint does not reuse the pre-Basic registration");
+        assert!(contact.observe(stamp(6, b, &store), true, true, false, true));
+        assert!(contact.observe(stamp(7, b, &store), true, false, true, false));
+        let painted = selection(&store, b.app);
+        let off = painted.edit(None, Some(true), &limits).unwrap();
+        assert!(store.update_active(Some(b.app), |p| p.fps_limit = off));
+        assert_eq!(painted.receipt_target(Some(selection(&store, b.app))), None);
+        assert_eq!(store.remembered_fps(Some(b.app)), Some(Fps60));
+        select(&store, b);
+        publish(scope_b, b60, 4);
+        assert_eq!(phase(Off, 4), Unavailable);
+        let release = NativePerfFeedback { ticket: w18_ticket(b, scope_b.output_generation, 3),
+            desired: Off, phase: Restored };
+        publish(scope_b, release, 5);
+        assert_eq!(phase(Off, 5), Restored);
+        let remembered = selection(&store, b.app).edit(None, Some(false), &limits).unwrap();
+        assert_eq!(remembered, Fps60);
+        assert!(store.update_active(Some(b.app), |p| p.fps_limit = remembered));
+        select(&store, b);
+        assert_eq!(phase(Fps60, 6), Unavailable, "disabling and restoring the same cap needs a new receipt");
+        publish(scope_b, b60, 7);
+        assert_eq!(phase(Fps60, 7), Unavailable);
+        let b60_new = NativePerfFeedback { ticket: w18_ticket(b, scope_b.output_generation, 4),
+            phase: Applied { sequence: 12 }, ..b60 };
+        publish(scope_b, b60_new, 8);
+        assert_eq!(phase(Fps60, 8), b60_new.phase);
+        assert_eq!(store.active_profile(None).fps_limit, Fps90);
+        assert_eq!(store.active_profile(Some(a.app)).fps_limit, Fps60);
+    }
+
     #[test]
     fn w35_static_cap_60_stays_at_spawn_for_24_120_and_off() {
         use LaunchFrameLimitSource::AuroraStaticRequest;

@@ -1990,6 +1990,76 @@
         }
     }
 
+
+    #[cfg(test)]
+    fn m54j_beta_review_reorder_is_benign_but_equal_total_manifest_redistribution_retires() {
+        let app = 701;
+        let branch = "fixture-preview";
+        let snapshot = model::OwnedApp {
+            app_id: app,
+            branches: vec![model::Branch { name: branch.into(), build_id: 23, updated: 101,
+                ..Default::default() }, model::Branch { name: "fixture-other".into(), build_id: 24,
+                ..Default::default() }],
+            depots: vec![
+                model::DepotInfo { id: 17, manifests: vec![(branch.into(), 31, 100)], ..Default::default() },
+                model::DepotInfo { id: 18, manifests: vec![(branch.into(), 32, 200)], ..Default::default() },
+            ], ..Default::default()
+        };
+        let mut reordered = snapshot.clone();
+        reordered.branches.reverse();
+        reordered.depots.reverse();
+        let mut refreshed = reordered.clone();
+        refreshed.depots[0].manifests[0].2 = 150;
+        refreshed.depots[1].manifests[0].2 = 150;
+        // Same branch/build/GIDs and even same visible aggregate estimate,
+        // but independently changed manifest byte evidence for both depots.
+        let preview = manage::BetaSwitchPreview {
+            app_id: app, from_branch: "public".into(), from_build: 19,
+            to_branch: branch.into(), to_build: 23, to_description: String::new(),
+            current_bytes: 250, target_path: std::path::PathBuf::from("synthetic-install"),
+            estimated_target_bytes: 300,
+        };
+        let mut other_app = reordered.clone();
+        other_app.app_id = 702;
+        let view = Id::unique(("m54j-visit", app));
+        let signature = |catalog| public_beta_pick_signature(catalog, app, branch, view, "public");
+        let original = signature(&snapshot).expect("complete unique manifests");
+        assert_eq!(signature(&reordered), Some(original), "list arrival order is not a branch change");
+        let changed = signature(&refreshed).expect("still an eligible branch");
+        assert_ne!(changed, original, "equal total bytes cannot conceal changed individual depot evidence");
+        assert_eq!(signature(&other_app), None);
+        let opener = beta_branch_id(app, branch).with("switch");
+        let rail = GamePropertiesTab::Betas.id();
+        let presented = Id::unique("m54j-beta-presentation");
+        let receipt = PublicBetaReview {signature: original, opener, opened_frame: 4,
+            presented_frame: 5, presentation: presented};
+        let fresh = PublicBetaReview {signature: changed, opener, opened_frame: 8,
+            presented_frame: 9, presentation: presented};
+        let cases = [
+            (6, Some(receipt), Some(original), true, false, opener),
+            (6, Some(receipt), Some(original), false, true, opener),
+            (6, Some(receipt), Some(changed), false, false, rail),
+            (6, Some(receipt), None, false, false, rail),
+            (10, Some(fresh), Some(changed), false, true, opener),
+        ];
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        for (frame, review, live, cancel, may_send, focus) in cases {
+            let mut observed = None;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let target = beta_focus_return(review, beta_review_opener(Some(opener), live, true), None, rail);
+                ui.ctx().memory_mut(|mem| mem.request_focus(target));
+                let rect = egui::Rect::from_min_size(egui::pos2(8.0,8.0), egui::vec2(140.0,44.0));
+                let hit = ui.interact(rect, target, egui::Sense::click());
+                let current = public_beta_still_current(&preview, review, live.map(|s| (&preview,s)), frame);
+                let fresh = review.is_some_and(|r| r.accepts_new_input(frame, presented));
+                observed = Some((target, hit.has_focus(), public_beta_can_send(current,true,cancel,fresh)));
+            });
+            textures.finish(&mut out);
+            assert_eq!(observed, Some((focus,true,may_send)));
+        }
+    }
+
     #[cfg(test)]
     fn m49r_beta_buffered_private_reply_is_discarded_on_same_scope_reentry() {
         use client::AppBetaResult as R;

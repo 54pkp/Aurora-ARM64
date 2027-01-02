@@ -326,7 +326,7 @@ impl Source {
                             // Local observations have their own generation and
                             // freshness clock, separate from the signed ticket.
                             self.installed_os = result.installed_os.map(|value| Observation { seen: started, value });
-                        } else if expired && installed_current && !predated {
+                        } else if expired && installed_current {
                             self.clear_native_cached_hint();
                         }
                         if target == Target::Client {
@@ -353,12 +353,15 @@ impl Source {
                     let steam_generation = self.steam_scan.take();
                     self.scan = None;
                     self.scan_request = None;
-                    if std::mem::take(&mut self.retired_scan) || predated {
+                    let retired = std::mem::take(&mut self.retired_scan);
+                    if !retired && target == Target::Os
+                        && installed_generation == Some(self.installed_generation)
+                    {
+                        self.clear_native_cached_hint();
+                    }
+                    if retired || predated {
                         self.due = Some(now);
                     } else {
-                        if target == Target::Os && installed_generation == Some(self.installed_generation) {
-                            self.clear_native_cached_hint();
-                        }
                         self.steam.finish(steam_generation, started, now, None);
                         self.finish_scan(Err(Lookup::Refused), now);
                         if target == Target::Os && installed_generation != Some(self.installed_generation)
@@ -369,15 +372,19 @@ impl Source {
                 }
                 Err(TryRecvError::Empty) => {
                     let started = *start;
-                    let active_scan_expired = !self.retired_scan
-                        && !self.scan_predates_request()
+                    let scan_expired = !self.retired_scan
                         && now.saturating_duration_since(started) >= TIMEOUT;
-                    if active_scan_expired
+                    // A newer managed ticket does not change ownership of
+                    // the current passive OS read. Retire only its cache hint;
+                    // keep the last installed version and its original age.
+                    if scan_expired
                         && target == Target::Os && self.installed_scan == Some(self.installed_generation)
                     {
                         self.clear_native_cached_hint();
                     }
-                    if active_scan_expired && self.absent != Some(Lookup::TimedOut) {
+                    if scan_expired && !self.scan_predates_request()
+                        && self.absent != Some(Lookup::TimedOut)
+                    {
                         // Leave the receiver attached until the one worker exits;
                         // repeated retries cannot fan out blocked workers.
                         // No current local read returned. The last actual
@@ -908,6 +915,118 @@ mod lifecycle_tests {
         port.suspend();
         assert!(port.installed_os(wake+Duration::from_millis(4)).is_none());
         assert!(port.steam_client_channel(wake+Duration::from_millis(4)).is_none());
+    }
+
+
+    #[test]
+    fn m54i_native_status_retry_retires_failed_local_hint_without_consuming_signed_ticket() {
+        use super::super::{os_update_readout, UpdateReadout};
+
+        for failure in ["waiting past deadline", "expired completion", "disconnected"] {
+            let now = Instant::now();
+            let target = Target::Os;
+            let os = target.index();
+            let mut port = NativePort::default();
+            let local = |version: &str, hint: &str| InstalledOs {
+                version: installed::version(&format!("VERSION_ID={version}\n")).unwrap(),
+                image: None,
+                cached_hint: Some(NativeCachedHint { version: hint.into() }),
+            };
+
+            begin_local_fixture(&mut port, now).send(Inspection {
+                signed: Err(Lookup::NoOsAdapter),
+                installed_os: Some(local("44.fixture", "45.previous")),
+                steam_channel: None,
+            }).ok().unwrap();
+            port.refresh(now);
+            assert_eq!(port.installed_os(now).unwrap().cached_hint.as_ref().unwrap().version,
+                "45.previous");
+            assert!(matches!(os_update_readout(None, Lookup::ProviderGone, now),
+                UpdateReadout::Unavailable(Lookup::ProviderGone)));
+
+            let start = now + PROBE_INTERVAL;
+            let tx = begin_local_fixture(&mut port, start);
+            let issued = start + Duration::from_millis(50);
+            let ticket = super::super::managed::fake_ticket(target, 9, issued);
+            port.sources[os].request = Some(ticket.clone());
+            port.refresh(issued);
+            assert!(port.installed_os(issued).unwrap().cached_hint.is_some(),
+                "starting a signed check does not revoke current passive facts");
+            assert!(matches!(os_update_readout(None, Lookup::Checking, issued),
+                UpdateReadout::Checking(Lookup::Checking)));
+
+            let when = if failure == "disconnected" { issued } else { start + TIMEOUT };
+            if failure == "waiting past deadline" {
+                port.refresh(when);
+                assert!(port.sources[os].scan.is_some(), "must not fan out stalled reads");
+                assert!(port.installed_os(when).unwrap().cached_hint.is_none(), "{failure}");
+                drop(tx);
+            } else if failure == "expired completion" {
+                tx.send(Inspection {
+                    signed: Err(Lookup::ProviderGone),
+                    installed_os: Some(local("stale.local", "stale.hint")),
+                    steam_channel: None,
+                }).ok().unwrap();
+            } else {
+                drop(tx);
+            }
+            port.refresh(when);
+            let observed = port.installed_os(when).unwrap();
+            assert_eq!(observed.version, "44.fixture", "{failure}");
+            assert_eq!(port.sources[os].installed_os.as_ref().unwrap().seen, now);
+            assert!(observed.cached_hint.is_none(), "{failure}");
+            assert_eq!(port.sources[os].request.as_ref(), Some(&ticket), "{failure}");
+            assert!(port.take_readback(target).is_none());
+            assert!(matches!(os_update_readout(None, Lookup::Ready, when),
+                UpdateReadout::Unavailable(Lookup::Invalid)), "unknown is not current");
+
+            let recover = when + Duration::from_millis(1);
+            begin_local_fixture(&mut port, recover).send(Inspection {
+                signed: Err(Lookup::ProviderGone),
+                installed_os: Some(local("44.fixture", "46.previous")),
+                steam_channel: None,
+            }).ok().unwrap();
+            port.sources[os].scan_request = Some(ticket.clone());
+            port.refresh(recover);
+            assert_eq!(port.installed_os(recover).unwrap().cached_hint.as_ref().unwrap().version,
+                "46.previous");
+            assert!(matches!(port.take_readback(target),
+                Some(Readback::Denied { ticket: denied }) if denied == ticket));
+            assert!(matches!(os_update_readout(None, Lookup::ProviderGone, recover),
+                UpdateReadout::Unavailable(Lookup::ProviderGone)));
+
+            // Even after the local passive version becomes visible again,
+            // only a fresh matching signed read can say that a new version
+            // is available (or that no update was reported).
+            for available in [Some("47.available"), None] {
+                let read_at = recover + Duration::from_millis(1);
+                let new_ticket = super::super::managed::fake_ticket(target, 10, read_at);
+                let current_tx = begin_local_fixture(&mut port, read_at);
+                port.sources[os].request = Some(new_ticket.clone());
+                port.sources[os].scan_request = Some(new_ticket.clone());
+                current_tx.send(Inspection {
+                    signed: Ok(Verified {
+                        peer: new_ticket.peer.clone(), revision: 2,
+                        expires: read_at + CACHE_MAX_AGE, current: Channel::Stable,
+                        allowed: vec![Channel::Stable], candidate: available.map(str::to_owned),
+                        deployment: "fixture".into(), source: "fixture".into(),
+                    }),
+                    installed_os: Some(local("44.fixture", "46.previous")),
+                    steam_channel: None,
+                }).ok().unwrap();
+                port.refresh(read_at);
+                let Some(Readback::Snapshot { ticket, status }) = port.take_readback(target)
+                    else { panic!("expected current receipt") };
+                assert_eq!(ticket, new_ticket);
+                match (available, os_update_readout(Some(&status), Lookup::Ready, read_at)) {
+                    (Some(want), UpdateReadout::Available(_, actual)) => assert_eq!(actual, want),
+                    (None, UpdateReadout::NoUpdateReported) => {}
+                    _ => panic!("expected an authenticated current readout"),
+                }
+                assert!(matches!(os_update_readout(Some(&status), Lookup::ProviderGone, read_at),
+                    UpdateReadout::Unavailable(Lookup::ProviderGone)));
+            }
+        }
     }
 
     #[test]

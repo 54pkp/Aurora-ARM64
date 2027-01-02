@@ -967,8 +967,10 @@ fn draw(
     // A shoulder round-trip or expired sample can change the reader epoch without
     // painting an intervening frame. Bind tab pointer-down, not the global Close.
     let tab_scope = d.touch_scope.with((view.generation, view.details.as_ref().map(|reader| reader.revision())));
-    let picked = detail.and_then(|(section, _, capable, enabled)|
-        d.detail_tabs(ui, section, !leaving && enabled, capable, tab_scope));
+    let detail_controls_available = detail.is_some_and(|(_, sample, _, enabled)|
+        enabled && sample.is_some() && !leaving && !view.disconnected);
+    let picked = detail.and_then(|(section, _, capable, _)|
+        d.detail_tabs(ui, section, detail_controls_available, capable, tab_scope));
     let mut calibrate_clicked = false;
     if let Some((section, sample, capable, _)) = detail.filter(|(section, _, _, _)| *section != Section::General) {
         d.read_only_detail(section, sample, capable, view, c);
@@ -1089,7 +1091,7 @@ fn draw(
     let probe_label = format!("Y · {}", t!("Test vibration"));
     let rumble_clicked = show_test_actions
         && d.action(ui, "pad-test-vibration", 1, &probe_label, can_probe && !leaving);
-    if detail.is_some() {
+    if detail_controls_available {
         d.center(640.0, FOOTER_Y, 369.0, "LB / RB", dim_col, 20.0);
     } else if wizard_observation && !lost_wizard {
         d.center(640.0, FOOTER_Y, 369.0, t!("Read-only"), dim_col, 20.0);
@@ -2455,4 +2457,132 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn m54i_read_only_chord_and_retired_visit_paint_only_current_keys_and_hints() {
+        use super::super::details::{Tracking, MAX_SAMPLE_AGE};
+        use std::time::{Duration, Instant};
+        let initial=Device { id:"synthetic-first".into(), name:"Pad Alpha".into(),backend:"SDL3",
+            vendor:1,product:2,has_gyro:false };
+        let replacement=Device {id:"synthetic-next".into(),name:"Pad Beta".into(),..initial.clone()};
+        let now=Instant::now();
+        let live=LiveInput { pad_test:client::pads::PadTestObservation{axes:[Some(true);6],paired_click:true},
+            raw_buttons:0x0300|0x2000, buttons:0x0300|0x2000, raw_lt:0.81,lt:0.70,raw_rt:0.74,rt:0.62,
+            paddles:[true,false,true,false],..Default::default() };
+        let neutral=LiveInput {pad_test:client::pads::PadTestObservation{axes:[Some(true);6], ..Default::default()},..Default::default()};
+        let mut old=Tracking::default();old.ingest(&neutral,None,now,false);
+        old.ingest(&live,Some(0),now+Duration::from_millis(1),false);
+        assert_eq!(old.section,Section::General);
+        let old_sample=old.sample(now+Duration::from_millis(1)).unwrap().0;
+        let active=View { bound:Some(std::sync::Arc::new(initial.clone())),generation:Some(7),
+            live:Some(live.clone()),details:Some(old.clone()),..Default::default() };
+        let lost=View { disconnected:true,bound:None,live:None,details:Some(old.clone()), ..View::default() };
+        let mut next=Tracking::default();next.ingest(&neutral,None,now+MAX_SAMPLE_AGE,false);
+        let fresh=View {generation:Some(8),bound:Some(std::sync::Arc::new(replacement.clone())),
+            live:Some(neutral.clone()),details:Some(next.clone()),..Default::default()};
+        let fresh_sample=next.sample(now+MAX_SAMPLE_AGE).unwrap().0;
+        for skin in [ActiveSkin::AuroraDefault,ActiveSkin::SteamGameMode] {
+            for zoom in [1.42_f32,1.5] {
+                let ctx=test_context();crate::bigpicture::steam_skin_switch::publish_active_skin(&ctx,skin);
+                let mut textures=FrameTextures::default();
+                let screen=Rect::from_min_size(Pos2::ZERO,vec2(1280./zoom,720./zoom));
+                let theme=Theme::default();
+                let accent=if crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(&ctx) {
+                    steam_skin_settings::COLOR_ACCENT
+                } else { theme.accent };
+                for (view,chosen,sample,leaving,tabs,live_buttons,legend) in [
+                    (&active,&initial,Some(old_sample),false,true,true,true),
+                    (&active,&initial,None,false,false,false,false),
+                    (&active,&initial,Some(old_sample),true,false,true,false),
+                    (&lost,&initial,None,false,false,false,false),
+                    (&fresh,&replacement,Some(fresh_sample),false,true,false,true),
+                ] {
+                    let mut caps=[Rect::NOTHING;6];
+                    let mut out=ctx.run_ui(RawInput {screen_rect:Some(screen),..Default::default()},|ui| {
+                        let (_,at,s)=visual_canvas(ui.max_rect(),ui.clip_rect()).unwrap();
+                        caps=[(499.,168.,84.),(781.,168.,84.),(793.,279.,46.),(487.,454.,53.),(607.,454.,53.),(799.,454.,60.)]
+                            .map(|(x,y,w)|Rect::from_center_size(at+vec2(x,y)*s,vec2(w,44.)*s));
+                        assert_eq!(draw_read_only(ui,&theme,zoom,chosen,view,PadCalibration::default(),
+                            leaving,false,Section::General,sample,false,tabs),(false,None));
+                    });
+                    textures.finish(&mut out);
+                    let has_text=|expected:&str| out.shapes.iter().any(|s|matches!(&s.shape,
+                        egui::Shape::Text(t) if t.galley.job.text==expected));
+                    assert_eq!(has_text("LB / RB"),legend,"inactive or lost source has no active shoulder hint");
+                    assert_eq!(has_text(&t!("Hold {button} to return",button="B")),!leaving);
+                    assert_eq!(has_text(t!("Returning…")),leaving);
+                    let back=crate::test_textures::last_pass_widget(&ctx,Id::unique("close-controller-test")).unwrap();
+                    assert!(screen.contains_rect(back.rect) && back.visible);
+                    assert_eq!(back.sense.senses_click(),!leaving);
+                    for idx in 0usize..3 {
+                        let tab=crate::test_textures::last_pass_widget(&ctx,Id::unique(("calibration-readback-section",idx))).unwrap();
+                        assert!(tab.visible && screen.contains_rect(tab.rect));
+                        assert_eq!(tab.sense.senses_click(),tabs&&!leaving);
+                    }
+                    for cap in caps {
+                        assert_eq!(out.shapes.iter().any(|shape|matches!(&shape.shape,
+                            egui::Shape::Rect(r) if r.rect==cap && r.fill==accent)),live_buttons,
+                            "live key highlight only belongs to the current report");
+                    }
+                    assert_eq!(has_text(&format_trigger_pair(0.81,0.70)),live_buttons);
+                    assert_eq!(has_text(&format_trigger_pair(0.74,0.62)),live_buttons);
+                    assert!(crate::test_textures::last_pass_widget(&ctx,Id::unique("pad-test-vibration")).is_none());
+                    assert!(crate::test_textures::last_pass_widget(&ctx,Id::unique("calibrate-gyro-drift")).is_none());
+                }
+            }
+        }
+    }
+    #[test]
+    fn m54i_scrolled_tab_release_cannot_activate_old_geometry_or_below_modal() {
+        use super::super::details::Tracking;
+        let now=std::time::Instant::now();
+        let pad=Device {id:"m54i-scroll".into(),name:"Synthetic".into(),backend:"SDL3",
+            vendor:1,product:2,has_gyro:false};
+        let live=LiveInput::default();let mut tracker=Tracking::default();
+        tracker.ingest(&live,None,now,false);
+        let sample=tracker.sample(now).unwrap().0;
+        let bound=std::sync::Arc::new(pad.clone());
+        let view=View{bound:Some(bound),generation:Some(3),live:Some(live),details:Some(tracker),..Default::default()};
+        let ctx=test_context();ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+        let mut textures=FrameTextures::default();
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1280./1.5,720./1.5));
+        let tab_id=Id::unique(("calibration-readback-section",2usize));
+        let mut time=0.0;
+        let mut frame=|events,clip:Rect,leaving| {
+            let mut result=(false,None);
+            let mut out=ctx.run_ui(RawInput{screen_rect:Some(screen),focused:true,time:Some(time),events,..Default::default()},|ui|{
+                ui.set_clip_rect(clip);
+                result=draw_read_only(ui,&Theme::default(),1.5,&pad,&view,PadCalibration::default(),
+                    leaving,false,Section::General,Some(sample),false,!leaving);
+            });
+            textures.finish(&mut out);
+            time+=0.1;
+            result
+        };
+        let none=(false,None);
+        assert_eq!(frame(vec![],screen,false),none);
+        let pos=ctx.read_response(tab_id).unwrap().rect.center();
+        let tap=|pos,pressed|vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{
+            pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}];
+        assert_eq!(frame(tap(pos,true),screen,false),none);
+        assert_eq!(frame(vec![egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Point,
+            delta:vec2(0.,-80.),phase:egui::TouchPhase::Move,source:egui::MouseWheelSource::Unknown,modifiers:egui::Modifiers::NONE}],screen,false),none);
+        assert_eq!(frame(tap(pos,false),screen,false),none,"wheel retires old pointer-down");
+        assert_eq!(frame(tap(pos,true),screen,false),none);
+        let clipped=Rect::from_min_max(screen.min,egui::pos2(screen.max.x*0.75,screen.max.y));
+        assert_eq!(frame(tap(pos,false),clipped,true),none,"layout changes during Back/return, old contact inert");
+        // The first reappearing frame restores the measured widget; verify
+        // the following completed hit-registration frame at the same rect.
+        assert_eq!(frame(vec![],screen,false),none);
+        let measured=crate::test_textures::last_pass_widget(&ctx,tab_id).unwrap();
+        assert!(measured.visible && measured.sense.senses_click());
+        assert_eq!(frame(vec![],screen,false),none);
+        let registered=crate::test_textures::last_pass_widget(&ctx,tab_id).unwrap();
+        assert_eq!(registered.rect,measured.rect);
+        assert!(registered.visible && registered.sense.senses_click());
+        let pos=registered.rect.center();
+        assert_eq!(frame(tap(pos,true),screen,false),none);
+        assert_eq!(frame(tap(pos,false),screen,false),(false,Some(Section::Right)),"fresh tap on current tab works");
+    }
+
 }
