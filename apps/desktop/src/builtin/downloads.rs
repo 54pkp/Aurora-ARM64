@@ -420,7 +420,9 @@ struct CapsuleNetworkRate {
 const NATIVE_RATE_FRESHNESS: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn formatted_network_rate(bytes_per_sec: u64, show_bits: bool) -> String {
-    if show_bits {
+    if let Some(label) = download_rate::slow_wire_rate(bytes_per_sec, show_bits, i18n::language()) {
+        label
+    } else if show_bits {
         format!("{} Mbps", ui::decimal_one(bytes_per_sec as f64 * 8.0 / 1_000_000.0))
     } else {
         format!("{}/s", ui::bytes(bytes_per_sec))
@@ -453,13 +455,7 @@ impl CapsuleTransfer {
         let remaining = NATIVE_RATE_FRESHNESS.checked_sub(age)?;
         // Retain the configured bit/byte convention, but don't show a
         // positive wire measurement rounded to 0.0 Mbps as a zero rate.
-        let text = if rate.show_bits && rate.bytes_per_sec <= 6_250 {
-            let bits = rate.bytes_per_sec * 8;
-            if bits >= 1000 { format!("{} Kbps", ui::decimal_one(bits as f64 / 1000.0)) }
-            else { format!("{bits} bps") }
-        } else {
-            formatted_network_rate(rate.bytes_per_sec, rate.show_bits)
-        };
+        let text = formatted_network_rate(rate.bytes_per_sec, rate.show_bits);
         Some((text, remaining))
     }
 
@@ -3274,6 +3270,7 @@ struct DesktopRateScope {
 #[derive(Default)]
 struct DesktopThroughput {
     scope: Option<DesktopRateScope>,
+    local_clock: Option<std::time::Instant>,
     // Each concurrent row must supply its own post-boundary event. An event
     // for the next task is not evidence of another row's cached rate.
     current: std::collections::BTreeMap<model::AppId, (std::time::Instant, (u64, u64))>,
@@ -3285,7 +3282,28 @@ struct DesktopThroughput {
 
 impl DesktopThroughput {
     fn reset(&mut self) {
-        *self = Self { revision: self.revision.wrapping_add(1), ..Self::default() };
+        *self = Self {
+            revision: self.revision.wrapping_add(1),
+            local_clock: self.local_clock,
+            ..Self::default()
+        };
+    }
+
+    // Only tick/page/event receipt boundaries observe this process clock.
+    // An arbitrary stale sample must never start another clock era.
+    fn observe_local_clock(&mut self, now: std::time::Instant) {
+        let previous = self.local_clock.replace(now);
+        if !previous.is_some_and(|old| now < old) {
+            return;
+        }
+        self.current.clear();
+        self.history.clear();
+        self.last_sample = None;
+        for producer in self.producers.values_mut() {
+            let had_window = producer.latest.is_some() || producer.invalidated;
+            *producer = ProducerRateWindow { invalidated: had_window, ..Default::default() };
+        }
+        self.revision = self.revision.wrapping_add(1);
     }
 
     fn set_scope(&mut self, scope: Option<DesktopRateScope>) {
@@ -3309,6 +3327,9 @@ impl DesktopThroughput {
     }
 
     fn record_status(&mut self, now: std::time::Instant, d: &model::DownloadStatus, rates: (u64, u64)) {
+        // A receipt timestamp from the retired era cannot establish a
+        // producer window ahead of the trusted local receipt boundary.
+        if self.local_clock.is_some_and(|at| now > at) { return; }
         let Some(scope) = &self.scope else { return; };
         let Some((_, _, paused)) = scope.rows.iter().find(|(id, _, _)| *id == d.app_id) else { return; };
         let producer = self.producers.entry(d.app_id).or_default();
@@ -3348,6 +3369,7 @@ impl DesktopThroughput {
     }
 
     fn record(&mut self, app: model::AppId, now: std::time::Instant, rates: (u64, u64)) {
+        if self.local_clock.is_some_and(|at| now > at) { return; }
         let Some(scope) = self.scope.as_ref() else { return; };
         if !scope.rows.iter().any(|(id, _, _)| *id == app)
             || self.current.get(&app).is_some_and(|(at, _)| now < *at)
@@ -3892,7 +3914,7 @@ impl Downloads {
     /// stops/joins that ticker before publishing the terminal result and
     /// dispatching the next worker. Do not accept AppID-only history.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    fn observe_capsule(&mut self, event: &client::Event, state: &client::State) {
+    fn observe_capsule(&mut self, event: &client::Event, state: &client::State, now: std::time::Instant) {
         use client::Event;
         if matches!(event, Event::LoggedIn { .. } | Event::LoggedOut { .. }
             | Event::LoginFailed(_) | Event::LoginCancelled | Event::ConnectionError { .. })
@@ -3907,7 +3929,6 @@ impl Downloads {
             return;
         };
         let worker = capsule_worker(state);
-        let now = std::time::Instant::now();
         self.capsule.graph.observe_local_clock(now);
         // Do not accept a retained per-App row or queue after even a
         // same-account re-login without a fresh actor publication.
@@ -4337,7 +4358,8 @@ impl Downloads {
         }
     }
 
-    fn observe_desktop_rates(&mut self, event: &client::Event, state: &client::State) {
+    fn observe_desktop_rates(&mut self, event: &client::Event, state: &client::State, now: std::time::Instant) {
+        self.throughput.observe_local_clock(now);
         use client::Event;
         match event {
             Event::LoggedIn { .. } | Event::LoggedOut { .. } | Event::LoginFailed(_)
@@ -4376,10 +4398,10 @@ impl Downloads {
                     return;
                 };
             // Already qualified by the same worker's producer fence above.
-            self.throughput.record(d.app_id, std::time::Instant::now(), rates);
+            self.throughput.record(d.app_id, now, rates);
             return;
         }
-        self.throughput.record_status(std::time::Instant::now(), d, rates);
+        self.throughput.record_status(now, d, rates);
     }
 }
 
@@ -4393,9 +4415,11 @@ impl Extension for Downloads {
     }
 
     fn tick(&mut self, ctx: &mut Ctx) {
+        let now = std::time::Instant::now();
+        self.throughput.observe_local_clock(now);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
-            self.capsule.graph.observe_local_clock(std::time::Instant::now());
+            self.capsule.graph.observe_local_clock(now);
             self.retry_after_reconnect(ctx);
             self.poll_native_reorder(ctx);
         }
@@ -4406,9 +4430,10 @@ impl Extension for Downloads {
     }
 
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
+        let now = std::time::Instant::now();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        self.observe_capsule(event, ctx.state);
-        self.observe_desktop_rates(event, ctx.state);
+        self.observe_capsule(event, ctx.state, now);
+        self.observe_desktop_rates(event, ctx.state, now);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             // Accepted/progress/terminal are actual actor publications.
@@ -4501,12 +4526,16 @@ impl Extension for Downloads {
     }
 
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
+        let now = std::time::Instant::now();
+        self.throughput.observe_local_clock(now);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.capsule.graph.observe_local_clock(now);
         let t = ctx.theme.clone();
         if exit_review_owns_input(ui.ctx()) {
             // Draw read-only underneath the quit dialog. The same worker is
             // still running: "Stay" must not replay a remove/reorder/resume.
             self.park_for_exit_review();
-            self.speed_card(ui, &t, ctx);
+            self.speed_card(ui, &t, ctx, now);
             return;
         }
         self.sync_limits(ctx);
@@ -4519,9 +4548,9 @@ impl Extension for Downloads {
             ui.add_space(26.0);
             w::centered(ui, 1100.0, 32.0, |ui| {
                 w::page_title(ui, &t, t!("Downloads"), None);
-                self.speed_card(ui, &t, ctx);
+                self.speed_card(ui, &t, ctx, now);
                 ui.add_space(20.0);
-                self.active(ui, &t, ctx);
+                self.active(ui, &t, ctx, now);
 
                 // Games already downloading or queued are listed above, not here.
                 self.sync_page_lists(ctx);
@@ -4924,13 +4953,12 @@ impl Downloads {
     }
 
     /// The running download, the queue, and what finished this session.
-    fn active(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+    fn active(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, now: std::time::Instant) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let visit = held_ui::enter(ui.ctx(), ctx.state, false);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if !visit.continued { self.invalidate_queue(); }
         let scope = self.desktop_rate_scope(ctx.state);
-        let now = std::time::Instant::now();
         let mut running: Vec<model::DownloadStatus> = running(ctx.state).cloned().collect();
         running.sort_by_key(|d| d.app_id);
         if !running.is_empty() || !ctx.state.download_queue.is_empty() {
@@ -5304,7 +5332,7 @@ impl Downloads {
         }
     }
 
-    fn speed_card(&self, ui: &mut Ui, t: &Theme, ctx: &Ctx) {
+    fn speed_card(&self, ui: &mut Ui, t: &Theme, ctx: &Ctx, now: std::time::Instant) {
         let installed = local::summarize_installed_with(ctx.local.games.iter(), |game| {
             super::is_soundtrack_app(&ctx.state, &ctx.local, game.app_id)
         });
@@ -5315,7 +5343,6 @@ impl Downloads {
             t!("{n} games · {m} soundtracks · {size}", n = installed.games, m = installed.soundtracks, size = ui::bytes(total))
         };
         let active: Vec<&model::DownloadStatus> = running(ctx.state).collect();
-        let now = std::time::Instant::now();
         let scope = self.desktop_rate_scope(ctx.state);
         let rates = scope.as_ref().and_then(|scope| self.throughput.rates(scope, now));
         let (speed, disk) = rates.map_or((None, None), |(n, d)| (Some(n), Some(d)));
@@ -7299,5 +7326,102 @@ mod download_policy_tests {
         assert_ne!(no_servers, cdn_auth);
         assert_ne!(mrc_denied, cdn_auth);
         assert!(!cdn_auth.contains("Retrying on another server"));
+    }
+}
+
+#[cfg(test)]
+mod m56j_desktop_rate_tests {
+    use super::*;
+    use model::{DownloadPhase as P, DownloadStatus as D};
+
+    #[test]
+    fn trusted_rollback_retires_rates_and_reprime_is_per_producer() {
+        let anchor = std::time::Instant::now();
+        let t = |ms| anchor + std::time::Duration::from_millis(ms);
+        let scope = DesktopRateScope {
+            owner: 7, epoch: 4, link: client::Link::Online, worker: None,
+            rows: vec![(41, P::Downloading, false), (42, P::Downloading, false)],
+        };
+        let mut x = DesktopThroughput::default();
+        x.set_scope(Some(scope.clone()));
+        let a = D { app_id: 41, phase: P::Downloading, ..Default::default() };
+        let b = D { app_id: 42, phase: P::Downloading, ..Default::default() };
+        x.observe_local_clock(t(8000));
+        x.record_status(t(8000), &a, (11, 5));
+        x.record_status(t(8000), &b, (1, 2));
+        assert_eq!(x.rates(&scope, t(8000)), Some((12, 7)));
+        x.record_status(t(7999), &a, (99, 99));
+        assert_eq!(x.rates(&scope, t(8000)), Some((12, 7)));
+        x.observe_local_clock(t(500));
+        assert_eq!(x.rates(&scope, t(500)), None);
+        assert_eq!(x.row_rates(&scope, 41, t(500)), None);
+        assert!(x.history.is_empty());
+        assert!(x.last_sample.is_none());
+        // A separately delivered old timestamp ahead of this new era
+        // is not itself a trusted clock observation or a fresh receipt.
+        x.record_status(t(8000), &a, (91, 92));
+        x.record(42, t(8000), (93, 94));
+        assert!(x.producers[&41].latest.is_none());
+        assert!(x.current.is_empty());
+        x.observe_local_clock(t(8000));
+        assert_eq!(x.rates(&scope, t(8000)), None,
+            "old aggregate reappears after trusted clock rollback");
+        for n in 0..9 {
+            let now = t(8000 + n * 500);
+            x.observe_local_clock(now);
+            x.record_status(now, &a, (1, 4));
+            x.record_status(now, &b, (2, 3));
+            assert_eq!(x.row_rates(&scope, 41, now), None);
+            assert_eq!(x.rates(&scope, now), None);
+        }
+        let now = t(12500);
+        x.observe_local_clock(now);
+        x.record_status(now, &a, (1, 4));
+        assert_eq!(x.row_rates(&scope, 41, now), Some((1, 4)));
+        assert_eq!(x.rates(&scope, now), None);
+        x.record_status(now, &b, (2, 3));
+        assert_eq!(x.rates(&scope, now), Some((3, 7)));
+        assert_eq!(x.history.back(), Some(&(3, 7)));
+    }
+
+    #[test]
+    fn desktop_and_capsule_share_positive_slow_wire_labels_only() {
+        for bytes in [1, 124, 125, 6250] {
+            assert_eq!(formatted_network_rate(bytes, true),
+                download_rate::observed_rate_label(bytes, true));
+            assert_eq!(formatted_network_rate(bytes, false), format!("{}/s", ui::bytes(bytes)));
+        }
+        assert_eq!(formatted_network_rate(0, true), format!("{} Mbps", ui::decimal_one(0.0)));
+        assert_eq!(formatted_network_rate(125_000, true), format!("{} Mbps", ui::decimal_one(1.0)));
+        assert_eq!(formatted_network_rate(6251, true),
+            format!("{} Mbps", ui::decimal_one(6251.0 * 8.0 / 1_000_000.0)));
+    }
+
+    #[test]
+    fn native_scalar_uses_common_label_without_relaxing_receipt_fence() {
+        use std::time::{Duration, Instant};
+        let anchor = Instant::now();
+        let recorded_at = anchor + Duration::from_secs(1);
+        let worker = CapsuleWorker { owner: 7, app: 41, job: 13 };
+        for bytes in [1, 125, 6250, 6251, 125_000] {
+            for show_bits in [false, true] {
+                let r = CapsuleNetworkRate {
+                    worker, login_epoch: 9, recorded_at, bytes_per_sec: bytes, show_bits,
+                };
+                let c = CapsuleTransfer { worker, phase: CapsulePhase::Network,
+                    amount: None, network_rate: Some(r), failure_expires_at: None };
+                assert_eq!(c.current_network_rate(7, 9, recorded_at),
+                    Some((formatted_network_rate(bytes, show_bits), NATIVE_RATE_FRESHNESS)));
+                assert!(c.current_network_rate(7, 9, anchor).is_none());
+                assert!(c.current_network_rate(7, 9, recorded_at + Duration::from_millis(2001)).is_none());
+                assert!(c.current_network_rate(7, 10, recorded_at).is_none());
+                assert!(c.current_network_rate(8, 9, recorded_at).is_none());
+                assert!(CapsuleTransfer { phase: CapsulePhase::Disk, ..c }
+                    .current_network_rate(7, 9, recorded_at).is_none());
+                assert!(CapsuleTransfer { network_rate: Some(CapsuleNetworkRate {
+                    worker: CapsuleWorker { job: 14, ..worker }, ..r }), ..c }
+                    .current_network_rate(7, 9, recorded_at).is_none());
+            }
+        }
     }
 }

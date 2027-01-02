@@ -1620,6 +1620,12 @@ impl AsyncSaveStatus {
     }
 
     fn note_error(&mut self, reason: &'static str, job: Option<u64>) {
+        // A capture/start fault has no terminal receipt. Other jobs still own
+        // their indexed and FIFO results, not this independent notification.
+        // Only another independent fault or an explicit reset can replace it.
+        if job.is_some() && self.last_error.is_some() && self.last_error_job.is_none() {
+            return;
+        }
         self.last_error = Some(reason);
         self.last_error_job = job;
     }
@@ -1633,6 +1639,14 @@ impl AsyncSaveStatus {
 
     fn delivery_ready(&self, job: u64) -> bool {
         self.cancel_exits.get(&job).is_none_or(|worker| worker.worker_exited())
+    }
+
+    fn take_ready_receipt(&mut self) -> Option<(RecordingSaveReceipt, bool, bool)> {
+        let idx = self.pending_delivery.iter().position(|r| self.delivery_ready(r.job_id))?;
+        let receipt = self.pending_delivery.remove(idx)?;
+        let retired_cancel = self.cancel_exits.remove(&receipt.job_id).is_some();
+        let settled = self.clear_settled_error(SaveNoticeAck::DrainedReceipts);
+        Some((receipt, retired_cancel, settled))
     }
 
     // Actual joined worker exit, not a cancelled request or phase hint.
@@ -6087,14 +6101,8 @@ impl RecordingManager {
 
     pub(crate) fn take_completed_save_receipt(&mut self) -> Option<RecordingSaveReceipt> {
         self.sync_async_state();
-        let (receipt, retired_cancel, settled) = {
-            let mut status = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
-            let idx = status.pending_delivery.iter()
-                .position(|receipt| status.delivery_ready(receipt.job_id))?;
-            let receipt = status.pending_delivery.remove(idx)?;
-            let retired = status.cancel_exits.remove(&receipt.job_id).is_some();
-            (receipt, retired, status.clear_settled_error(SaveNoticeAck::DrainedReceipts))
-        };
+        let (receipt, retired_cancel, settled) = self.async_save.lock()
+            .unwrap_or_else(|e| e.into_inner()).take_ready_receipt()?;
         if retired_cancel { self.sync_async_state(); }
         if settled { self.retire_quiet_off_readback(); }
         Some(receipt)

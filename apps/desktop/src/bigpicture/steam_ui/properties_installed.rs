@@ -326,6 +326,12 @@
             if let Some(m) = moving { return InstalledWorkState::Moving(bytes(m.done_bytes, m.total_bytes)); }
             if let Some(reason) = scoped_verify_reason { return InstalledWorkState::ScopedVerifyBlocked(reason); }
             if let Some(d) = download {
+                // A cancelled/failed active-looking row must not display its
+                // old meter or unlock the still-unretired app operation.
+                if d.error.is_some() && !matches!(d.phase,
+                    model::DownloadPhase::Queued | model::DownloadPhase::Done | model::DownloadPhase::Failed) {
+                    return InstalledWorkState::Busy;
+                }
                 if d.phase == model::DownloadPhase::Verifying {
                     let (done, total) = d.shown();
                     return InstalledWorkState::Verifying(bytes(done, total));
@@ -474,6 +480,22 @@
         ) -> Option<Id> {
             (scale.is_finite() && scale > 0.0 && pixels_per_point.is_finite() && pixels_per_point > 0.0)
                 .then(|| inventory.with((locale, scale.to_bits(), pixels_per_point.to_bits(), connection)))
+        }
+
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        fn installed_scoped_verify_readout<'a>(
+            activity: crate::builtin::downloads::IntegrityActivity,
+            status: &'a str, fraction: Option<f32>, lang: i18n::Lang,
+        ) -> (&'a str, Option<f32>) {
+            use crate::builtin::downloads::{IntegrityActivity as A, installed_verify_pending_label};
+            // Cancellation/acceptance wait has no ongoing percentage.
+            // The actor may still retain a final full byte sample, but that
+            // is not success or fresh work after the user requested Stop.
+            if let Some(pending) = installed_verify_pending_label(activity, lang) {
+                return (pending, None);
+            }
+            (status, fraction.filter(|value| activity == A::Running
+                && value.is_finite() && (0.0..=1.0).contains(value)))
         }
 
         fn installed_verify_action_reason<'a>(hold: bool, caption: &str, disabled: Option<&'a str>)
@@ -914,11 +936,13 @@
                 // An old Library report is never consulted on this route.
                 if let Some(row) = scoped.as_ref().filter(|row| row.has_job
                     && (scoped_blocking || transfer_state == manage::PropertiesTransferState::Idle)) {
+                    let (status, fraction) = installed_scoped_verify_readout(
+                        row.activity, &row.status, row.fraction, i18n::language());
                     let p = ui.painter().with_clip_rect(clip);
-                    let galley = installed_verify_status_galley(&p, &row.status, width, s);
+                    let galley = installed_verify_status_galley(&p, status, width, s);
                     *y = paint::line_galley(&p, pos2(left, *y + 4.0*s), Align2::LEFT_TOP,
-                        &row.status, galley, SpPalette::HIGH_EMPHASIS).bottom() + 8.0*s;
-                    if let Some(fraction) = row.fraction {
+                        status, galley, SpPalette::HIGH_EMPHASIS).bottom() + 8.0*s;
+                    if let Some(fraction) = fraction {
                         let track = Rect::from_min_size(pos2(left, *y), vec2(width, 6.0*s));
                         p.rect_filled(track, paint::radius(2.0*s), SpPalette::GREYNEUTRAL_6);
                         let fill = Rect::from_min_size(track.min, vec2(track.width()*fraction.clamp(0.0,1.0), track.height()));
@@ -1832,7 +1856,7 @@
         let work_state = installed_work_state(
             snap.uninstalling,
             f.app.state.moving.get(&id),
-            f.app.state.downloads.get(&id),
+            f.app.state.downloads.get(&id).filter(|d| d.app_id == id),
             f.app.state.download_queue.contains(&id),
             f.app.state.download_held(id),
             scoped_verify_reason,

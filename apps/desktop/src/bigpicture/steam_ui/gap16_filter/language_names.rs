@@ -354,4 +354,40 @@ mod tests {
         assert_eq!(zh.iter().find(|row| row.id == id("___")).unwrap().label, "未知语言");
         assert!(!zh.iter().find(|row| row.id == id("zh-hk")).unwrap().checked);
     }
+
+    #[test]
+    fn m56i_missing_facet_restores_alias_without_substring_or_caption_selection() {
+        let id = |raw: &str| Id::unique(("gap16-language", i18n::library_language_key(raw).as_ref()));
+        let full = ["zh-Hans", "schinese", "zh-Hant", "tchinese", "english", "en",
+            "japanese", "ja", "arabic", "ar", "日本語", "日本語版", "zh-Hant-extra"]
+            .map(str::to_owned).to_vec();
+        for locale in Lang::ALL {
+            for (saved, canonical, other) in [
+                ("zh-Hant", "tchinese", "schinese"), ("zh-Hans", "schinese", "tchinese"),
+                ("en", "english", "japanese"), ("ja", "japanese", "日本語"),
+                ("ar", "arabic", "japanese"), ("日本語", "日本語", "日本語版"),
+                ("日本語版", "日本語版", "日本語"), ("zh-Hant-extra", "zh-hant-extra", "tchinese"),
+            ] {
+                let rows = choices_from_inventory(full.clone(), Some(saved), locale);
+                assert_eq!(rows.iter().filter(|r| r.checked).map(|r| r.id).collect::<Vec<_>>(), [id(canonical)]);
+                let mut missing = full.iter().filter(|v| !i18n::library_languages_match(v, canonical))
+                    .cloned().collect::<Vec<_>>();
+                missing.reverse();
+                // This is the same selected-facet retention used by choices()
+                // before constructing the visible option list.
+                super::super::super::retain_selected_facet(&mut missing, Some(saved));
+                let retained = choices_from_inventory(missing, Some(saved), locale);
+                assert_eq!(retained.iter().filter(|r| r.checked).map(|r| r.id).collect::<Vec<_>>(), [id(canonical)]);
+                let selected = retained.iter().find(|r| r.id == id(canonical)).unwrap();
+                assert_eq!(selected.action, Some(LibraryAction::SetFacetLanguage(None)));
+                let peer = retained.iter().find(|r| r.id == id(other)).unwrap();
+                assert!(!peer.checked);
+                assert_ne!(peer.action, selected.action);
+                assert_ne!(peer.label, selected.label);
+                let restored = choices_from_inventory(full.iter().rev().cloned().collect(), Some(saved), locale);
+                assert!(rows.iter().map(|r| (r.id, &r.label, r.checked, &r.action))
+                    .eq(restored.iter().map(|r| (r.id, &r.label, r.checked, &r.action))));
+            }
+        }
+    }
 }

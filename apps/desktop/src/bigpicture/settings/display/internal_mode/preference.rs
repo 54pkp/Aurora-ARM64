@@ -480,4 +480,119 @@ mod tests {
         assert_eq!(read(&path).unwrap(), Some(fresh));
         assert_ne!(std::fs::read(&path).unwrap(), before);
     }
+
+
+    #[test]
+    fn m56i_internal_preference_retired_output_readback_cannot_replace_same_timing_policy() {
+        let mut manual = review();
+        manual.target = manual.original;
+        manual.choice = ModeChoice::Override(manual.original.into());
+        manual.original_choice = Some(ModeChoice::Auto);
+        let prior = ReviewUi {
+            choice: ModeChoice::Auto,
+            ..manual
+        };
+        let prior_receipt = confirmed(&prior, &final_state(&prior)).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(BASENAME);
+        persist_at(&prior_receipt, &path, || true).unwrap();
+        let prior_bytes = std::fs::read(&path).unwrap();
+
+        // A physically indistinguishable choice does not prove the previous
+        // policy when the switch times out and its witness disappears.
+        let rollback = Readback {
+            generation: manual.generation,
+            phase: Phase::Reverted,
+            detail: "Internal preview timed out".into(),
+            choice: Some(ModeChoice::Auto),
+            ..final_state(&manual)
+        };
+        let cancelled = ReviewUi {
+            decision: Some(false),
+            ..manual
+        };
+        assert_eq!(
+            terminal_review(&rollback, &manual, Some(manual.scope)),
+            Some(TerminalReview::Reverted(RevertReason::TimedOut))
+        );
+        assert_eq!(
+            terminal_review(
+                &Readback {
+                    detail: "Internal mode cancelled".into(),
+                    ..rollback.clone()
+                },
+                &cancelled,
+                Some(cancelled.scope)
+            ),
+            Some(TerminalReview::Reverted(RevertReason::Cancelled))
+        );
+        assert_eq!(
+            terminal_review(
+                &Readback {
+                    choice: None,
+                    ..rollback
+                },
+                &manual,
+                Some(manual.scope)
+            ),
+            Some(TerminalReview::Unverified)
+        );
+
+        let kept = final_state(&manual);
+        let record = confirmed(&manual, &kept).unwrap();
+        let external = Readback {
+            connector: "HDMI-A-1".into(),
+            ..kept.clone()
+        };
+        let no_choice = Readback {
+            choice: None,
+            ..kept.clone()
+        };
+        let replaced = Readback {
+            identity: Some([4; 32]),
+            ..kept.clone()
+        };
+        for unverified in [&external, &no_choice, &replaced] {
+            assert_eq!(
+                terminal_review(unverified, &manual, Some(manual.scope)),
+                Some(TerminalReview::Unverified)
+            );
+            assert_eq!(
+                persist_at(&record, &path, || receipt_matches(
+                    &manual,
+                    kept.generation,
+                    &record,
+                    unverified
+                ))
+                .unwrap_err()
+                .kind(),
+                io::ErrorKind::WouldBlock
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), prior_bytes);
+        }
+        assert!(confirmed(&cancelled, &kept).is_none());
+        assert_ne!(record, prior_receipt);
+        assert_eq!(read(&path).unwrap(), Some(prior_receipt));
+
+        // After a new review, only its own terminal readback can save,
+        // including when both choices have exactly the same timing.
+        let mut fresh = manual;
+        fresh.generation = kept.generation + 1;
+        fresh.ticket += 1;
+        let mut verified = final_state(&fresh);
+        verified.generation = fresh.generation + 1;
+        let next = confirmed(&fresh, &verified).unwrap();
+        assert!(!receipt_matches(&fresh, verified.generation, &next, &kept));
+        let late = Readback {
+            generation: verified.generation,
+            ..kept
+        };
+        assert!(!receipt_matches(&fresh, verified.generation, &next, &late));
+        persist_at(&next, &path, || {
+            receipt_matches(&fresh, verified.generation, &next, &verified)
+        })
+        .unwrap();
+        assert_eq!(read(&path).unwrap(), Some(next));
+        assert_ne!(std::fs::read(&path).unwrap(), prior_bytes);
+    }
 }

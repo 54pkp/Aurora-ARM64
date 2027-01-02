@@ -998,4 +998,260 @@ mod tests {
         assert_eq!(s.cancel_exits.keys().copied().collect::<Vec<_>>(),[41]);
         assert!(s.has_active_save(),"the old cancellation is still queued for delivery");
     }
+
+    #[test]
+    fn m55z_restarted_one_ms_tail_keeps_its_own_failure_and_retry_receipt() {
+        use super::super::{
+            AsyncSaveStatus, ClosedReplaySegment, PublicationPermit, RecordingScope,
+            ReplayLedger, ReplaySegmentSave, REPLAY_SEGMENT_REQUESTED, RECORDING_VOLUME_FULL,
+            TrimSourceStamp, record_scoped_save_receipt,
+        };
+        use std::{path::PathBuf, sync::{Arc, Mutex, mpsc}, time::{Duration, Instant, UNIX_EPOCH}};
+
+        // Same app and output, different launch. The old worker still owns its 30s read;
+        // a new press can have only one millisecond of proven source, not the old 30s.
+        for reported_ms in [1, 30_000] {
+            let first = RecordingScope { account: 1, app_id: 2, session: 3, output: "fixture".into() };
+            let next = RecordingScope { session: 4, ..first.clone() };
+            let start = Instant::now();
+            let now = start + Duration::from_secs(30);
+            let ring = || Arc::new(ReplayLedger::new("synthetic-ring".into(), "same".into()));
+            let closed = |seq, start_ms, end_ms| ClosedReplaySegment {
+                seq, start_ms, end_ms, path: format!("synthetic-{seq}").into(), closed_at: now,
+                stamp: TrimSourceStamp { len: 1, modified: UNIX_EPOCH, #[cfg(unix)] unix: (0, 0, 0, 0) },
+            };
+            let old_ring = ring();
+            for ms in (0_u64..=30_000).step_by(100) {
+                old_ring.note_source_frame(start + Duration::from_millis(ms), 1 + ms * 1_000_000).unwrap();
+            }
+            {
+                let mut s = old_ring.state.lock().unwrap();
+                s.closed.extend((0..15).map(|i| closed(i, i * 2_000, (i + 1) * 2_000)));
+                s.next_seq = 15;
+                s.last_end = Some(30_000);
+            }
+
+            let jobs = Mutex::new(AsyncSaveStatus::default());
+            let admit = |id, scope: &RecordingScope, source: &Arc<ReplayLedger>| {
+                let lease = source.admit_press(30, now, now)?;
+                let ticket = lease.ticket.as_ref().unwrap().clone();
+                let grant = PublicationPermit::new().for_managed_save();
+                let mut s = jobs.lock().unwrap();
+                s.check_replay_admission(scope, &ticket, &grant)?;
+                s.in_flight += 1;
+                s.scoped_pending.insert(id, scope.clone());
+                s.save_permits.insert(id, grant.clone());
+                s.replay_reads.insert(id, ticket);
+                Ok::<_, &'static str>((lease, grant))
+            };
+            let path = PathBuf::from("synthetic-replay.mp4");
+            let receipt = |id, scope: &RecordingScope, result, ms| record_scoped_save_receipt(
+                &jobs, id, Some(scope.app_id), Some(path.clone()), Some(scope.clone()), result, ms, None,
+            );
+            let (lease, old) = admit(11, &first, &old_ring).unwrap();
+            assert_eq!((lease.begin, lease.end), (0, 30_000));
+            let (release, wait) = mpsc::channel::<()>();
+            let control = old.4.as_ref().unwrap();
+            control.attach_worker(std::thread::spawn(move || { let _ = wait.recv(); drop(lease); }));
+            assert!(old.try_cancel_save_job());
+            old_ring.stop_source();
+            jobs.lock().unwrap().revoke_replays_for_scope(&first);
+
+            let new_ring = ring();
+            new_ring.note_source_frame(now - Duration::from_millis(1), 1).unwrap();
+            assert_eq!(admit(12, &next, &new_ring).err(), Some("Replay has no live frame timeline yet"));
+            new_ring.note_source_frame(now, 1_000_001).unwrap();
+            let (short, _) = admit(12, &next, &new_ring).unwrap();
+            assert_eq!((short.begin, short.end), (0, 1));
+            assert_eq!(admit(13, &next, &new_ring).err(), Some(REPLAY_SEGMENT_REQUESTED));
+            receipt(12, &first, Ok(Some(path.clone())), Some(30_000));
+            receipt(12, &first, Err("late old error"), None);
+            assert!(jobs.lock().unwrap().job_permit(&next, 12).unwrap().valid());
+            receipt(12, &next, Err(RECORDING_VOLUME_FULL), None);
+            drop(short);
+            assert_eq!(new_ring.state.lock().unwrap().readers, 0);
+
+            // A cancelled terminal releases its own admission but not its worker-exit fence.
+            receipt(11, &first, Ok(Some(path.clone())), Some(30_000));
+            let (retry, grant) = admit(13, &next, &new_ring).unwrap();
+            let ticket = retry.ticket.as_ref().unwrap();
+            ticket.deadline.set(now + Duration::from_secs(1)).unwrap();
+            {
+                let mut s = new_ring.state.lock().unwrap();
+                assert!(ticket.proved_segments(&s, now).unwrap().is_none());
+                s.closed.push_back(closed(0, 0, 1));
+                s.next_seq = 1;
+                s.last_end = Some(1);
+                let proof = ticket.proved_segments(&s, now).unwrap().unwrap();
+                assert_eq!((proof.len(), proof[0].end_ms), (1, 1));
+            }
+            receipt(11, &first, Err("late old error"), None);
+            let mut claim = ReplaySegmentSave::claim(&new_ring, 0).unwrap();
+            grant.publish(|| { claim.mark_linked(); Ok(()) }).unwrap(); // in-memory claim
+            receipt(13, &next, Ok(Some(path.clone())), Some(reported_ms));
+            drop(claim);
+            drop(retry);
+            {
+                let s = jobs.lock().unwrap();
+                assert!(!s.delivery_ready(11) && s.delivery_ready(12) && s.delivery_ready(13));
+                assert_eq!(s.pending_delivery.iter().map(|r| r.job_id).collect::<Vec<_>>(), [12, 11, 13]);
+                assert_eq!(s.completed[&11].result, Err(USER_CANCELLED));
+                assert_eq!(s.completed[&12].result, Err(RECORDING_VOLUME_FULL));
+                let last = &s.completed[&13];
+                assert_eq!(last.scope.as_ref(), Some(&next));
+                if reported_ms == 1 {
+                    assert_eq!((&last.result, last.duration_ms), (&Ok(path.clone()), Some(1)));
+                } else {
+                    assert_eq!(last.result, Err("Recording result duration disagrees with admitted interval"));
+                    assert_eq!(last.duration_ms, None);
+                    assert!(s.last_completed_clip.is_none());
+                }
+                assert_eq!(s.in_flight, 0);
+                assert!(s.scoped_pending.is_empty() && s.replay_reads.is_empty() && s.save_permits.is_empty());
+            }
+            release.send(()).unwrap();
+            let limit = Instant::now() + Duration::from_secs(5);
+            while !control.worker_exited() {
+                assert!(Instant::now() < limit, "cancelled fixture worker did not exit");
+                std::thread::yield_now();
+            }
+            assert!(jobs.lock().unwrap().delivery_ready(11));
+            assert_eq!(old_ring.state.lock().unwrap().readers, 0);
+            assert_eq!(new_ring.state.lock().unwrap().readers, 0);
+        }
+    }
+
+
+    fn m55z_standalone_fault_order(late_old: bool) {
+        use super::super::{AsyncSaveStatus, PublicationPermit, RECORDING_VOLUME_FULL, RecordingScope,
+            ReplayLedger, ReplayReadTicket, SaveNoticeAck, record_scoped_save_receipt};
+        use std::{sync::{Arc, Mutex}, path::PathBuf};
+        let scope = RecordingScope {account:1, app_id:2, session:3, output:"fixture".into()};
+        let status = Mutex::new(AsyncSaveStatus::default());
+        let src = Arc::new(ReplayLedger::new("probe-ring".into(), "fixture".into()));
+        let read = Arc::new(ReplayReadTicket { source:Arc::downgrade(&src), begin:0, end:30_000,
+            pending_audio_generation:None, deadline:OnceLock::new(), seal:Mutex::new(None)});
+        let permit = PublicationPermit::new().for_managed_save();
+        {
+            let mut s=status.lock().unwrap();
+            s.check_replay_admission(&scope,&read,&permit).unwrap();
+            s.in_flight+=1;
+            s.scoped_pending.insert(41,scope.clone());s.save_permits.insert(41,permit.clone());
+            s.replay_reads.insert(41,read);
+        }
+        // Production stop revokes the old replay. A diagnosed worker failure is still
+        // delivered under its original id. No synthetic success and no device/IO.
+        src.stop_source();
+        status.lock().unwrap().revoke_replays_for_scope(&scope);
+        const NEW_CAPTURE_FAULT: &str = "Recording process exited unexpectedly";
+        let current = || status.lock().unwrap().note_error(NEW_CAPTURE_FAULT, None);
+        let older = || record_scoped_save_receipt(&status,41,Some(scope.app_id),Some(PathBuf::from("synthetic.mp4")),
+                   Some(scope.clone()),Err(RECORDING_VOLUME_FULL),None,None);
+        if late_old {current();older()} else {older();current()}
+        let mut s=status.lock().unwrap();
+        assert_eq!(s.completed[&41].result,Err(RECORDING_VOLUME_FULL));
+        let idx = s.pending_delivery.iter().position(|r|s.delivery_ready(r.job_id)).unwrap();
+        let r=s.pending_delivery.remove(idx).unwrap();s.cancel_exits.remove(&r.job_id);
+        assert!(s.clear_settled_error(SaveNoticeAck::DrainedReceipts));
+        assert_eq!(s.last_error,Some(NEW_CAPTURE_FAULT), "draining old terminal must not acknowledge a newer independent capture failure");
+    }
+    #[test] fn m55z_standalone_notice_control() {m55z_standalone_fault_order(false)}
+    #[test] fn m55z_standalone_notice_delayed_old_receipt() {m55z_standalone_fault_order(true)}
+
+    #[test]
+    fn m56e_cross_session_failure_keeps_its_owner_through_fifo_and_explicit_recovery() {
+        use super::super::{record_scoped_save_receipt, AsyncSaveStatus, PublicationPermit,
+            RecordingScope, SaveNoticeAck, RECORDING_VOLUME_FULL};
+        use std::{path::PathBuf, sync::Mutex};
+
+        let old = RecordingScope { account: 1, app_id: 2, session: 3, output: "fixture".into() };
+        let current = RecordingScope { session: 4, ..old.clone() };
+        let path = PathBuf::from("same-synthetic-path.mp4");
+        const FAULT: &str = "Recording process exited unexpectedly";
+        for delayed in [false, true] {
+            let state = Mutex::new(AsyncSaveStatus::default());
+            let admit = |job, scope: &RecordingScope| {
+                let permit = PublicationPermit::new().for_managed_save();
+                let mut s = state.lock().unwrap();
+                s.in_flight += 1;
+                s.scoped_pending.insert(job, scope.clone());
+                s.save_permits.insert(job, permit.clone());
+                permit
+            };
+            let _old_permit = admit(41, &old);
+            let current_permit = admit(42, &current);
+            let error = || state.lock().unwrap().note_error(FAULT, None);
+            let old_receipt = || record_scoped_save_receipt(&state, 41, Some(old.app_id),
+                Some(path.clone()), Some(old.clone()), Err(RECORDING_VOLUME_FULL), None, None);
+            if delayed { error(); old_receipt(); } else { old_receipt(); error(); }
+            {
+                let s = state.lock().unwrap();
+                assert_eq!((s.last_error, s.last_error_job), (Some(FAULT), None));
+            }
+
+            // A forged cross-session response neither consumes the live admission
+            // nor changes the notice; the actual publication below is in-memory.
+            record_scoped_save_receipt(&state, 42, Some(old.app_id), Some(path.clone()),
+                Some(old.clone()), Err("wrong session"), None, None);
+            assert!(state.lock().unwrap().job_permit(&current, 42).is_some());
+            current_permit.publish(|| Ok(())).unwrap();
+            record_scoped_save_receipt(&state, 42, Some(current.app_id), Some(path.clone()),
+                Some(current.clone()), Ok(Some(path.clone())), Some(1_234), None);
+            let mut s = state.lock().unwrap();
+            assert!(!s.clear_settled_error(SaveNoticeAck::OffTransition));
+            let (first, retired, settled) = s.take_ready_receipt().unwrap();
+            assert!(!retired && !settled);
+            assert_eq!((first.job_id, first.scope.as_ref(), first.result),
+                (41, Some(&old), Err(RECORDING_VOLUME_FULL)));
+            assert_eq!(s.last_error, Some(FAULT));
+            let (next, retired, settled) = s.take_ready_receipt().unwrap();
+            assert!(!retired && settled);
+            assert_eq!((next.job_id, next.scope.as_ref(), next.result.as_ref(), next.duration_ms),
+                (42, Some(&current), Ok(&path), Some(1_234)));
+            assert!(s.take_ready_receipt().is_none());
+            assert_eq!((s.last_error, s.last_error_job), (Some(FAULT), None));
+            assert_eq!(s.completed[&41].result, Err(RECORDING_VOLUME_FULL));
+            assert_eq!(s.completed[&42], next);
+
+            // An actual later independent event can replace its predecessor.
+            s.note_error("new independent start failure", None);
+            assert_eq!(s.last_error, Some("new independent start failure"));
+            assert!(s.clear_settled_error(SaveNoticeAck::OffTransition));
+            assert_eq!((s.last_error, s.last_error_job), (None, None));
+            drop(s);
+
+            // After legitimate reset, a different job may again report, be
+            // delivered and acknowledged. Same error TEXT is not the owner.
+            let _retry = admit(43, &current);
+            record_scoped_save_receipt(&state, 43, Some(current.app_id), None,
+                Some(current.clone()), Err(FAULT), None, None);
+            let mut s = state.lock().unwrap();
+            assert_eq!((s.last_error, s.last_error_job), (Some(FAULT), Some(43)));
+            assert_eq!(s.take_ready_receipt().unwrap().0.result, Err(FAULT));
+            assert_eq!((s.last_error, s.last_error_job), (None, None));
+            assert_eq!(s.completed[&43].result, Err(FAULT));
+        }
+    }
+
+    #[test]
+    fn m56e_empty_old_output_doesnt_claim_standalone_notice_with_identical_text() {
+        use super::super::{record_scoped_save_receipt, AsyncSaveStatus, RecordingScope};
+        use std::sync::Mutex;
+        const EMPTY: &str = "Recording produced no video data";
+        let scope = RecordingScope { account: 7, app_id: 8, session: 9, output: "fixture".into() };
+        let mut s = AsyncSaveStatus::default();
+        s.in_flight = 1;
+        s.scoped_pending.insert(91, scope.clone());
+        s.note_error(EMPTY, None);
+        let jobs = Mutex::new(s);
+        record_scoped_save_receipt(&jobs, 91, Some(scope.app_id), None,
+            Some(scope.clone()), Ok(None), None, None);
+        let mut s = jobs.lock().unwrap();
+        assert_eq!((s.last_error, s.last_error_job), (Some(EMPTY), None));
+        assert_eq!(s.take_ready_receipt().unwrap().0.result, Err(EMPTY));
+        assert_eq!((s.last_error, s.last_error_job), (Some(EMPTY), None));
+        assert_eq!(s.completed[&91].scope.as_ref(), Some(&scope));
+        s.clear_error();
+        assert_eq!((s.last_error, s.last_error_job), (None, None));
+    }
 }

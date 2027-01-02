@@ -1072,3 +1072,96 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod m56c_display_text_style_tests {
+    use super::*;
+    use crate::bigpicture::{
+        picture_scale, steam_ui::settings_paint as paint,
+        system::display_ergonomics::{view_scale_preference, ViewScalePreference as V},
+    };
+
+    // Actual style/font layout on a 1.42-DPR egui surface, not a duplicated
+    // arithmetic policy. Returning/previewing must not mutate the base
+    // style, and T is applied once after the independent V picture scale.
+    #[test]
+    fn repeated_manual_auto_reopen_and_text_preview_keep_one_style_scale() {
+        let ctx = egui::Context::default();
+        let initial_style = ctx.global_style().text_styles.clone();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1353.0, 761.0));
+        let dpr = 1.42;
+        let manual = V::Manual(1.35);
+        let auto = manual.request_auto(true).unwrap();
+        let mut cfg = AccessibilityConfig::from_json(
+            r#"{"ui_text_scale_pct":145,"ui_view_scale":{"manual":1.35},"future_appearance":{"keep":7}}"#
+        ).unwrap();
+        let mut first: std::collections::BTreeMap<(bool,u8), (f32,f32)> = Default::default();
+        for _ in 0..4 {
+            for mode in [manual, auto, auto.request_auto(false).unwrap(), auto] {
+                cfg.ui_view_scale = Some(mode);
+                for pct in [100, 125, 145, 150] {
+                    cfg.set_ui_text_scale_pct(pct);
+                    cfg = AccessibilityConfig::from_json(&cfg.to_json_pretty().unwrap()).unwrap();
+                    assert_eq!(view_scale_preference(&cfg, 1.0), Some(mode));
+                    assert_eq!(cfg.ui_text_scale_pct, pct);
+                    assert_eq!(mode.manual_restore_value(), 1.35);
+                    let input = || {
+                        let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+                        input
+                    };
+                    // Leave settings and enter it again. The real frame
+                    // consumer owns texture deltas on every pass.
+                    let mut out = ctx.run_ui(input(), |_| {});
+                    textures.finish(&mut out);
+                    let mut out = ctx.run_ui(input(), |ui| {
+                        let ctx = ui.ctx();
+                        assert!((ctx.pixels_per_point() - dpr).abs() < 0.001);
+                        assert_eq!(ui.style().text_styles, initial_style);
+                        paint::publish_native_text_scale(ctx, cfg.ui_text_scale_pct);
+                        let page = picture_scale(screen, ctx.pixels_per_point(), 1.0, None,
+                            mode.effective_multiplier(), true);
+                        // The renderer receives an unmodified base egui style
+                        // face, geometry scale V and the native T policy once.
+                        let mut base = egui::TextStyle::Body.resolve(ui.style());
+                        base.size *= page;
+                        let text = paint::with_text_scale(base.clone(),
+                            paint::text_scale_factor(paint::settings_text_scale_pct(ctx)));
+                        assert!((text.size - base.size * cfg.ui_text_scale_factor()).abs() < 1e-5);
+                        let galley = ui.painter().layout_no_wrap("Synthetic style probe".into(),
+                            text.clone(), egui::Color32::WHITE);
+                        let actual = (text.size * ctx.pixels_per_point(), galley.size().x * ctx.pixels_per_point());
+                        assert!(actual.0 > 0.0 && actual.1 > 0.0);
+                        let key = (mode.is_auto(), pct);
+                        if let Some(prior) = first.get(&key) {
+                            assert_eq!(actual, *prior, "reopened same V/T cannot accumulate scaling");
+                        } else {
+                            first.insert(key, actual);
+                        }
+                        paint::publish_settings_text_preview(ctx, Some(150));
+                        let preview = paint::with_text_scale(base.clone(),
+                            paint::text_scale_factor(paint::settings_text_scale_pct(ctx)));
+                        assert!((preview.size - base.size * 1.5).abs() < 1e-5);
+                        assert_eq!(paint::native_text_scale_pct(ctx), pct);
+                        paint::publish_settings_text_preview(ctx, None);
+                        assert_eq!(paint::settings_text_scale_pct(ctx), pct);
+                        assert_eq!(ui.style().text_styles, initial_style);
+                    });
+                    textures.finish(&mut out);
+                }
+            }
+        }
+        assert_eq!(first.len(), 8);
+        for mode in [false, true] {
+            let small = first[&(mode,100)];
+            let large = first[&(mode,150)];
+            assert!((large.0 / small.0 - 1.5).abs() < 1e-5);
+            assert!(large.1 > small.1);
+        }
+        assert_eq!(cfg.ui_view_scale, Some(auto));
+        assert_eq!(cfg.ui_text_scale_pct, 150);
+        assert_eq!(cfg.opaque_fields.0["future_appearance"], serde_json::json!({"keep":7}));
+        assert_eq!(ctx.global_style().text_styles, initial_style);
+    }
+}

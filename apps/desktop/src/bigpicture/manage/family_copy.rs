@@ -5465,6 +5465,84 @@ mod tests {
     }
 
     #[test]
+    fn m56i_sole_borrowed_block_reopens_only_on_current_app_evidence() {
+        use crate::builtin::library::{FamilyLaunchBlock, family_launch_block};
+
+        let (a, b) = ((7, 91), (7, 94));
+        let (mut state, mut family) = w47_copy_fixture(&[8]);
+        family.members.push(model::FamilyMember {
+            steam_id: 10,
+            role: model::FamilyRole::Adult,
+            ..Default::default()
+        });
+        family.shared.push(model::SharedApp {
+            app_id: b.1,
+            owners: vec![8],
+            ..Default::default()
+        });
+        w47_copy_catalogue(&mut state, &family);
+        for (steam_id, name) in [(9, "Fixture A holder"), (10, "Fixture B holder")] {
+            state.personas.insert(
+                steam_id,
+                model::Persona { steam_id, name: name.into(), ..Default::default() },
+            );
+        }
+        let holder_a = model::FamilyPlayingMember { member: 9, owner: 8 };
+        let holder_b = model::FamilyPlayingMember { member: 10, owner: 8 };
+        w47_copy_running(&mut state, a.1, vec![holder_a]);
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.stack.push(Page::GameManage(a.1));
+        bp.set_family_copy_panel(&ctx, &state, a, true);
+        let sheet = bp.manage.family_block_sheet.as_ref().unwrap();
+        assert_eq!(sheet.presentation(&state).0, t!("Borrowed copy in use"));
+        assert!(!sheet.presentation(&state).2);
+        assert!(sheet.presentation(&state).1.iter().any(|line| line.contains("Fixture A holder")));
+        assert!(bp.cancel_family_review());
+        assert_eq!(bp.page(), Page::GameManage(a.1));
+        assert!(bp.manage.family_block_sheet.as_ref().unwrap().closing);
+        assert_eq!(family_launch_block(&state, a.1), Some(FamilyLaunchBlock::AllCopiesInUse));
+
+        bp.stack.push(Page::GameManage(b.1));
+        bp.set_family_copy_panel(&ctx, &state, b, true);
+        w47_copy_running(&mut state, a.1, vec![holder_a]);
+        assert_eq!(bp.family_copy_panel_key(), Some(b));
+        assert!(bp.manage.family_block_sheet.is_none());
+        assert_eq!(family_launch_block(&state, b.1), None, "A's busy report does not describe B");
+        assert!(bp.manage.family_copy.pending.is_none());
+
+        w47_copy_running(&mut state, b.1, vec![holder_b]);
+        bp.set_family_copy_panel(&ctx, &state, b, true);
+        let sheet = bp.manage.family_block_sheet.as_mut().unwrap();
+        let (title, lines, can_review) = sheet.presentation(&state);
+        assert_eq!(title, t!("Borrowed copy in use"));
+        assert!(!sheet.closing && !can_review && !sheet.open_chooser);
+        assert!(lines.iter().any(|line| line.contains("Fixture B holder")));
+        assert!(!lines.iter().any(|line| line.contains("Fixture A holder")));
+
+        // A valid release for A is not an availability observation for B.
+        w47_copy_running(&mut state, a.1, vec![]);
+        assert!(sheet.observe(&state).is_some());
+        assert_eq!(sheet.presentation(&state).0, t!("Borrowed copy in use"));
+        assert_eq!(family_launch_block(&state, b.1), Some(FamilyLaunchBlock::AllCopiesInUse));
+
+        // The borrower's actual release in B reduces only the displayed
+        // conflict; the sheet never emits a selection or a launch.
+        w47_copy_running(&mut state, b.1, vec![]);
+        assert!(sheet.observe(&state).is_some());
+        assert_eq!(sheet.witness.as_ref().unwrap().available(), 1);
+        let (title, lines, can_review) = sheet.presentation(&state);
+        assert_eq!(title, t!("Steam Family"));
+        assert!(!can_review && !sheet.open_chooser);
+        assert!(!lines.iter().any(|line| line.contains("Fixture B holder")));
+        assert!(bp.manage.family_copy.pending.is_none());
+        assert!(bp.cancel_family_review());
+        bp.set_family_copy_panel(&ctx, &state, b, true);
+        assert!(bp.manage.family_block_sheet.is_none(), "reopen reads only current B availability");
+    }
+
+
+    #[test]
     fn w53_m28y_app_switch_and_offline_cancel_stale_occupancy_and_block_sheet() {
         use crate::builtin::library::{family_launch_block, FamilyLaunchBlock};
         let app_a = (7, 91);

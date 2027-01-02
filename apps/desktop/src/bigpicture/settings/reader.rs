@@ -288,8 +288,10 @@ fn start_flight(bp:&BigPicture,ctx:&egui::Context,scope:Scope,owner:PreferenceOw
 }
 fn refresh(bp:&BigPicture,ctx:&egui::Context,scope:Scope){
     let Some(owner)=current_owner(ctx) else{return;};
-    start_flight(bp,ctx,scope,owner,None,false,||PreferenceOutcome{
-        confirmed:display_ergonomics::read_scale_preferences().ok(),failed_write:false,
+    let allow_first_use=bp.settings.accessibility_cfg==AccessibilityConfig::default();
+    let worker_ctx=ctx.clone();
+    start_flight(bp,ctx,scope,owner,None,false,move||PreferenceOutcome{
+        confirmed:display_ergonomics::read_live_scale_preferences(&worker_ctx,allow_first_use).ok(),failed_write:false,
     });
 }
 // A contiguous paint keeps the same receipt (and failed-write diagnostic).
@@ -385,8 +387,17 @@ fn save_with(
     *live=actual;
     Ok(next)
 }
+#[cfg(test)]
 fn persist_reader_edit_with(cached:&AccessibilityConfig,before:ReaderSettings,next:ReaderSettings,
     read:impl Fn()->std::io::Result<AccessibilityConfig>,
+    persist:impl FnOnce(&AccessibilityConfig,&AccessibilityConfig)->std::io::Result<AccessibilityConfig>,
+)->PreferenceOutcome{
+    persist_reader_edit_with_recheck(cached,before,next,&read,&read,persist)
+}
+
+fn persist_reader_edit_with_recheck(cached:&AccessibilityConfig,before:ReaderSettings,next:ReaderSettings,
+    read:impl FnOnce()->std::io::Result<AccessibilityConfig>,
+    recheck:impl FnOnce()->std::io::Result<AccessibilityConfig>,
     persist:impl FnOnce(&AccessibilityConfig,&AccessibilityConfig)->std::io::Result<AccessibilityConfig>,
 )->PreferenceOutcome{
     let outcome=(||{
@@ -402,7 +413,7 @@ fn persist_reader_edit_with(cached:&AccessibilityConfig,before:ReaderSettings,ne
         Ok(confirmed)=>PreferenceOutcome{confirmed:Some(confirmed),failed_write:false},
         // Reconcile through the same provider on this worker. No raw error
         // details or stale settings escape the receipt.
-        Err(_)=>PreferenceOutcome{confirmed:read().ok(),failed_write:true},
+        Err(_)=>PreferenceOutcome{confirmed:recheck().ok(),failed_write:true},
     }
 }
 fn apply(scope:Scope,before:ReaderSettings,next:ReaderSettings,bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context){
@@ -410,8 +421,11 @@ fn apply(scope:Scope,before:ReaderSettings,next:ReaderSettings,bp:&mut BigPictur
     let Some(owner)=PreferenceOwner::capture(f) else{return;};
     let cached=bp.settings.accessibility_cfg.clone();
     let scalar=Slider::ALL.into_iter().find(|which| which.get(before)!=which.get(next));
-    start_flight(bp,ctx,scope,owner,scalar,speech_cutover_for_edit(before,next),move||persist_reader_edit_with(&cached,before,next,
-        display_ergonomics::read_scale_preferences,
+    let worker_ctx=ctx.clone();
+    let allow_first_use=cached==AccessibilityConfig::default();
+    start_flight(bp,ctx,scope,owner,scalar,speech_cutover_for_edit(before,next),move||persist_reader_edit_with_recheck(&cached,before,next,
+        ||display_ergonomics::read_live_scale_preferences(&worker_ctx,allow_first_use),
+        ||display_ergonomics::read_live_scale_preferences(&worker_ctx,false),
         display_ergonomics::commit_accessibility_appearance));
 }
 /// The chord reads only this page's already confirmed, same-visit snapshot.
@@ -2026,5 +2040,42 @@ mod tests{
             "disp-reader-volume-secret","disp-reader-language-secret","arbitrary text"]{
             assert!(label_for_key(key,&cfg,false,125).is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod m56j_reader_scale_receipt_tests {
+    use super::*;
+
+    #[test]
+    fn failed_reader_edit_distinguishes_cold_absence_from_an_observed_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accessibility.json");
+        let cold = AccessibilityConfig::default();
+        let before = cold.reader_settings();
+        let mut next = before;
+        next.enabled = !before.enabled;
+        let read = |first| display_ergonomics::read_accessibility_preferences_at(&path, first, false);
+        let failed = persist_reader_edit_with_recheck(&cold, before, next,
+            || read(true), || read(false), |_, _| Err(std::io::ErrorKind::PermissionDenied.into()));
+        assert!(failed.failed_write && failed.confirmed.is_none());
+        assert!(!path.exists());
+
+        std::fs::write(&path, br#"{"ui_text_scale_pct":145,"ui_view_scale":{"manual":1.35}}"#).unwrap();
+        let cached = read(false).unwrap();
+        let failed = persist_reader_edit_with_recheck(&cached, before, next,
+            || read(false), || read(false), |expected, _| {
+                assert_eq!(expected, &cached);
+                // A separate, genuine update lands while this edit is rejected.
+                std::fs::write(&path, br#"{"ui_text_scale_pct":100,"future":7}"#)?;
+                Err(std::io::ErrorKind::WouldBlock.into())
+            });
+        assert!(failed.failed_write);
+        let observed = failed.confirmed.unwrap();
+        assert_eq!(observed.ui_text_scale_pct, 100);
+        assert_eq!(observed.ui_view_scale, None);
+        assert_eq!(observed.reader_settings(), before);
+        let json: serde_json::Value = serde_json::from_str(&observed.to_json_pretty().unwrap()).unwrap();
+        assert_eq!(json["future"], 7);
     }
 }

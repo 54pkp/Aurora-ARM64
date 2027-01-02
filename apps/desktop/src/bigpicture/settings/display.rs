@@ -8126,7 +8126,7 @@ pub(super) fn scale_preview_actions(bp: &BigPicture, ctx: &egui::Context) -> Vec
 }
 
 fn reload_scale_after_failed_save(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) {
-    if let Ok(observed) = display_ergonomics::read_scale_preferences() {
+    if let Ok(observed) = display_ergonomics::read_live_scale_preferences(ctx, false) {
         // Persisted V is authoritative on the next layout. Do not turn Auto's
         // neutral calculation input into an overwrite of the legacy manual scale.
         super::super::steam_ui::settings_paint::publish_native_text_scale(ctx, observed.ui_text_scale_pct);
@@ -8315,9 +8315,13 @@ fn appearance_readback(ctx: &egui::Context) -> Option<AppearanceReadback> {
 fn refresh_appearance(
     bp: &mut BigPicture, ctx: &egui::Context, visit: AppearanceVisit, intent: AppearanceRead,
 ) -> Option<AppearanceReadback> {
+    // First paint may expose the legitimate factory settings. A retry or
+    // failed-write recheck must obtain a document, not mint a default receipt.
+    let allow_first_use = matches!(intent, AppearanceRead::Paint)
+        && bp.settings.accessibility_cfg == accessibility::AccessibilityConfig::default();
     let (current, config) = sample_accessibility_appearance(
         appearance_readback(ctx), visit, ctx.cumulative_frame_nr(), intent,
-        display_ergonomics::read_scale_preferences,
+        || display_ergonomics::read_live_scale_preferences(ctx, allow_first_use),
     )?;
     if let Some(confirmed) = config {
         let changed = bp.settings.accessibility_cfg != confirmed;

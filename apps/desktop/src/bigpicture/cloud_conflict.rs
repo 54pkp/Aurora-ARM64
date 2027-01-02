@@ -9552,4 +9552,118 @@ mod tests {
         }
     }
 
+    #[test]
+    fn m56i_reordered_equal_metadata_later_cloud_and_recovery_keep_presentation_scope() {
+        use ConflictAction::*;
+        use ReviewControl::{Action, Continue};
+        use model::RestoreSpace::Measured;
+        for text_s in [1.0, 1.5] {
+            let mut report = sample_report(true);
+            let first = "synthetic/VeryLongLocalizedComparisonEntry/".repeat(5) + "slot.dat";
+            report.conflicts[0].name = first.clone();
+            report.files[0].name = first.clone();
+            report.files[0].raw = first.clone();
+            report.conflicts[0].local_time = report.conflicts[0].cloud_time;
+            report.conflicts[0].local_size = report.conflicts[0].cloud_size;
+            report.bind_restore_space(Measured { required: 8192, available: 16384 });
+            assert!(equal_metadata_conflict_note(&report.conflicts[0], Some(&report.files[0])).is_some());
+            assert!(report_ready(&report));
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = Rect::from_min_size(pos2(0., 0.), vec2(800., 640.));
+            let mut session = ReviewSession::open(7, 440, PathBuf::from("synthetic/install"),
+                report.clone(), None, DriveLocation::Internal, 10);
+            let source = Action(UseCloudWithBackup);
+            let cancel = Action(Cancel);
+            let labels = [(Continue, "Continue with the reviewed copy only after the independent decision"),
+                (cancel, "Cancel"), (Action(CheckAgain), "Refresh comparison measurements")];
+            let mut witnessed = false;
+            let mut out = ctx.run_ui(egui::RawInput {screen_rect:Some(screen), ..Default::default()}, |ui| {
+                let width = 320.0;
+                let (buttons, height) = measure_review_footer(ui, &labels, width, 1., text_s, true);
+                let offset = vec2(20., 400.);
+                let footer_clip = Rect::from_min_size(pos2(offset.x, offset.y), vec2(width, height));
+                assert!(buttons.iter().all(|b| b.label_complete && review_fully_visible(b.local.translate(offset), footer_clip)));
+                for (i,b) in buttons.iter().enumerate() {
+                    let rect=b.local.translate(offset);
+                    for earlier in &buttons[..i] {
+                        assert!(!rect.intersect(earlier.local.translate(offset)).is_positive());
+                    }
+                    let galley=b.steam_label.clone().unwrap();
+                    let ink=review_footer_ink(&galley);
+                    let at=rect.center()-ink.center().to_vec2();
+                    assert!(review_fully_visible(ink.translate(at.to_vec2()), rect));
+                    ui.painter().with_clip_rect(rect).galley(at,galley,Color32::WHITE);
+                }
+                let cloud_rect = Rect::from_min_size(pos2(20.,200.),vec2(145.,100.));
+                let local_rect = Rect::from_min_size(pos2(175.,200.),vec2(145.,100.));
+                let sources=[(UseCloudWithBackup,cloud_rect),(KeepLocalUpload,local_rect)];
+                let src_clip=cloud_rect.union(local_rect);
+                let targets=painted_review_targets(&session,sources,src_clip,&buttons,offset,footer_clip,true);
+                assert!(!targets.iter().any(|(c,_)| *c==Continue));
+                assert_eq!(session.click_control(source, 11),None);
+                assert_eq!(session.selected_source(),Some(UseCloudWithBackup));
+                let targets=painted_review_targets(&session,sources,src_clip,&buttons,offset,footer_clip,true);
+                let cont=targets.iter().find(|(c,_)| *c==Continue).unwrap().1;
+                session.set_focus(Continue);
+                // A complete geometry rectangle is not evidence of a complete label.
+                let mut unreadable=measure_review_footer(ui,&labels,width,1.,text_s,true).0;
+                unreadable[0].label_complete=false;
+                let no_continue=painted_review_targets(&session,sources,src_clip,&unreadable,offset,footer_clip,true);
+                assert!(!no_continue.iter().any(|(c,_)|*c==Continue));
+                assert!(session.reconcile_painted_focus(&no_continue));
+                assert_eq!(session.focused_control(),cancel);
+                let old_contact=session.pointer_control_id(Id::new("fixture-review"),Continue,cont);
+                let mut later=report.clone();
+                later.conflicts[0].cloud_time+=1;
+                later.files[0].time+=1;
+                later.conflicts.reverse();
+                later.files.reverse();
+                let later_row=later.conflicts.iter().find(|c|c.name==first).unwrap();
+                let later_file=later.files.iter().find(|f|f.name==first).unwrap();
+                assert_eq!(reviewed_cloud_time(later_row,later_file),later_row.local_time+1);
+                assert!(equal_metadata_conflict_note(later_row,Some(later_file)).is_none());
+                assert!(!session.admits_dispatch(UseCloudWithBackup,7,true,Some(&later)));
+                session.reading.first_visible=Some(first.clone());
+                session.replace_presented_report(later.clone(),12);
+                assert_eq!(session.reading.reveal.as_deref(),Some(first.as_str()));
+                assert!(session.selected_source().is_none());
+                assert_eq!(session.focused_control(),cancel);
+                assert_ne!(old_contact,session.pointer_control_id(Id::new("fixture-review"),Continue,cont));
+                assert_eq!(session.click_control(source,12),None);
+                assert!(session.selected_source().is_none());
+                assert_eq!(session.click_control(source,13),None);
+                assert_eq!(session.selected_source(),Some(UseCloudWithBackup));
+                let mut short=later.clone();
+                short.bind_restore_space(Measured{required:8192,available:8191});
+                session.refresh_presented_capacity(&short,14);
+                assert!(session.selected_source().is_none());
+                assert!(!session.can_apply(UseCloudWithBackup));
+                assert!(session.can_apply(CheckAgain));
+                let (recover,recover_h,restricted)=fit_review_footer(ui,&labels,width,1.,text_s,true,80.,80.);
+                assert!(restricted && recover_h<=80.);
+                assert!(recover.iter().all(|b| b.control.safe_without_comparison()));
+                let recover_clip=Rect::from_min_size(pos2(offset.x,offset.y),vec2(width,recover_h));
+                let recovery_targets=painted_review_targets(&session,sources,src_clip,&recover,offset,recover_clip,false);
+                assert!(recovery_targets.iter().all(|(c,_)| c.safe_without_comparison()));
+                assert_eq!(session.route_review_press(&[(Press::A,false),(Press::B,false)],15,true,
+                    ReviewPresentation::Painted(&recovery_targets),||{}),Some(Cancel));
+                assert!(session.selected_source().is_none());
+                let mut reopened=ReviewSession::open(7,440,PathBuf::from("synthetic/install"),
+                    later,None,DriveLocation::Internal,16);
+                assert_eq!(reopened.focused_control(),cancel);
+                assert_ne!(session.reading_id(),reopened.reading_id());
+                assert_eq!(reopened.click_control(source,16),None);
+                assert!(reopened.selected_source().is_none());
+                // Fresh staging is still available without issuing any backend action.
+                assert_eq!(reopened.click_control(Action(KeepLocalUpload),17),None);
+                assert_eq!(reopened.selected_source(),Some(KeepLocalUpload));
+                assert_eq!(reopened.handle_press(Press::B,18),Some(Cancel));
+                assert!(reopened.selected_source().is_none());
+                witnessed=true;
+            });
+            textures.finish(&mut out);
+            assert!(witnessed);
+        }
+    }
 }
