@@ -380,6 +380,136 @@ mod tests {
     use super::*;
 
     #[test]
+    fn m55z_game_override_round_trip_keeps_other_game_and_old_input_separate() {
+        use crate::bigpicture::{GameRecordingPolicy as Policy, settings::{
+            property_input::recording_preference_readout,
+            recording_property_input::{
+                recording_property_presentation, recording_property_policy_detail,
+                recording_property_presentation_scope, recording_property_presentation_is_current,
+                RecordingPropertyPickerWitness, RecordingPropertyPickerParent,
+                RecordingPropertyAvailability, recording_property_input_pass,
+                RecordingPropertyInput, RecordingPropertyRows, recording_property_feedback,
+                recording_property_receipt, recording_property_closed_manual_tail,
+                recording_property_card_status, recording_save_status,
+                recording_replay_instruction_with_shortcut,
+            },
+        }};
+        use recording::{RecordingCapabilityReadback as R, RecordingReadbackPhase as Phase};
+        use egui::{Event, Id, Key, Modifiers, MouseWheelUnit, PointerButton, RawInput, pos2, vec2};
+        let global = RecordingMode::Background;
+        let preference = |policy| recording_preference_readout(global, Ok(policy));
+        let make_scope = |app, visit| Id::unique((7u64, 3u64, app, visit));
+        let a = make_scope(42u32, 11u64);
+        let b = make_scope(43u32, 12u64);
+        let returned = make_scope(42u32, 13u64);
+        let localized = |scope| recording_property_presentation_scope(scope, "en", "english");
+        let shown = localized(a).with(Policy::Inherit as u8);
+        let old = RecordingPropertyPickerWitness::new(a, shown);
+        assert!(old.is_current(Some(a), Some(shown)));
+        let parent = RecordingPropertyPickerParent::new(a, 1, 900.0, 400.0, 160.0).unwrap();
+        assert_eq!(parent.reobserve(Some(a), 2).unwrap().offset, 160.0);
+        for opener in [b, returned] {
+            assert!(!old.owns_opener(Some(opener)), "old picker cannot restore another game or visit");
+            assert!(!old.is_current(Some(opener), Some(shown)));
+            assert!(parent.reobserve(Some(opener), 2).is_none());
+            assert!(!recording_property_presentation_is_current(Some(localized(a)), Some(opener), "en", "english"));
+        }
+        let policy_detail = |policy| {
+            let observed = Some(Ok(policy));
+            recording_property_policy_detail(recording_property_presentation(Some(global), true, observed), global, observed).unwrap().1
+        };
+        assert_eq!(policy_detail(Policy::Inherit), format!("{} · {}", t!("Default"), t!("Background")));
+        assert_eq!(policy_detail(Policy::RequestManual), format!("{} · {}", t!("Custom"), t!("Manual")));
+        let mut control = idle_control();
+        control.app_id = Some(42);
+        control.mode = preference(Policy::RequestManual).effective;
+        control.state = Some(RecordingState::Idle);
+        control.manual_ticket = Some(71);
+        let idle = Some(R { phase: Phase::Idle, sealed_replay_ms: None });
+        let manual_tail = recording_property_closed_manual_tail(true, &control, idle, false);
+        let rows = |current, manual, active, ticket| RecordingPropertyInput {
+            current, manual, active, manual_ticket: ticket, ..Default::default()
+        }.rows();
+        assert!(manual_tail);
+        assert_eq!(rows(true, true, false, control.manual_ticket), RecordingPropertyRows::ManualTicket(71));
+        let summary = project_session_summary(&control, idle, None, || t!("Off").into());
+        assert_eq!(summary.status, t!("Manual recording stopped. Save or discard this recording."));
+        assert_eq!(recording_property_card_status(&summary.status, None, manual_tail), summary.status);
+
+        // Browsing B cannot inherit A's active or stopped runtime, even
+        // though the global default and the localized row names are identical.
+        let failure = RecentRecordingState::Failed { reason: RecordingSaveFailure::DestinationFull };
+        control.recent = Some(failure);
+        let own_b = control.app_id == Some(43);
+        let b_recent = recording_property_feedback(own_b, control.state.as_ref(), control.recent);
+        assert!(b_recent.is_none(), "the other game cannot display A's storage failure");
+        assert_eq!(rows(own_b, false, false, control.manual_ticket), RecordingPropertyRows::None);
+        assert_eq!(preference(Policy::Inherit).effective, RecordingMode::Background);
+        assert!(recording_replay_instruction_with_shortcut(Some(43), RecordingMode::Background,
+            control.state.as_ref(), idle, b_recent, None).is_none());
+
+        // Back to A, then a fresh independently authorized background
+        // interval (fixture only). A failed export is not a successful save
+        // or another game's failure, and blocks the current replay shortcut.
+        control.mode = preference(Policy::Inherit).effective;
+        control.manual_ticket = None;
+        control.state = Some(RecordingState::Recording { started_unix_secs: 20, app_id: Some(42) });
+        let healthy = Some(R { phase: Phase::Healthy { started_unix_secs: 20 }, sealed_replay_ms: Some(30_000) });
+        let receipt = recording_property_receipt(control.state.as_ref(), healthy, control.recent, None, false);
+        assert_eq!(receipt, Some(failure));
+        let summary = project_session_summary(&control, healthy, None, || t!("Off").into());
+        assert_eq!(summary.status, t!("Recording"));
+        assert_eq!(summary.save_result.as_deref(), Some(RecordingSaveFailure::DestinationFull.message()));
+        assert_eq!(recording_save_status(receipt.unwrap(), None), RecordingSaveFailure::DestinationFull.message());
+        assert!(recording_replay_instruction_with_shortcut(Some(42), control.mode,
+            control.state.as_ref(), healthy, receipt, None).is_none());
+        control.recent = None;
+        assert_eq!(project_session_summary(&control, healthy, None, || t!("Off").into()).status, t!("Replay buffer active"));
+        assert_eq!(recording_replay_instruction_with_shortcut(Some(42), control.mode,
+            control.state.as_ref(), healthy, None, None).unwrap().0, t!("Save last 30 seconds"));
+
+        // Real egui event stream: a held touch/Enter and wheel input from an
+        // old opener must not give the next visit its picker authority.
+        // This checks the actual local availability/presentation/pass gates;
+        // the parent controller's wheel consumption itself is a separate test.
+        let ctx = egui::Context::default();
+        ctx.options_mut(|opt| opt.max_passes = 2.try_into().unwrap());
+        let at = pos2(60.0, 60.0);
+        let press = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary,
+            pressed, modifiers: Modifiers::NONE };
+        let key = |pressed| Event::Key { key: Key::Enter, physical_key: Some(Key::Enter), pressed,
+            repeat: false, modifiers: Modifiers::NONE };
+        let wheel = Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -40.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Modifiers::NONE };
+        let mut gate = None;
+        let frames = [
+            (a, vec![], false),
+            (a, vec![Event::PointerMoved(at), press(true), key(true)], false),
+            (b, vec![wheel.clone()], true),
+            (b, vec![press(false), key(false)], false),
+            (returned, vec![wheel], true),
+            (returned, vec![], false),
+        ];
+        for (index, (scope, events, rerun)) in frames.into_iter().enumerate() {
+            let mut output = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
+                let ctx = ui.ctx();
+                let active = ui.input(|i| i.pointer.primary_down() || i.pointer.primary_pressed()
+                    || i.pointer.primary_released() || i.events.iter().any(|e| matches!(e, Event::Touch { .. })));
+                let (next, ready) = RecordingPropertyAvailability::observe(gate, scope, ctx.cumulative_frame_nr(), true, active);
+                gate = Some(next);
+                if rerun && ctx.current_pass_index() == 0 { ctx.request_discard("fixture return reflow"); }
+                let accepted = ready && recording_property_input_pass(ctx);
+                if index >= 2 {
+                    assert!(!old.is_current(Some(scope), Some(shown)));
+                }
+                if index == 2 || index == 3 || index == 4 { assert!(!accepted); }
+                if index == 5 { assert!(accepted); }
+            });
+            crate::test_textures::finish_frame(&ctx, &mut output);
+        }
+    }
+
+
+    #[test]
     fn w54i_recording_override_transition_retires_the_previous_replay_at_large_type() {
         use crate::bigpicture::GameRecordingPolicy as Policy;
         use crate::bigpicture::settings::{

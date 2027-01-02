@@ -708,4 +708,84 @@ mod tests {
             assert_eq!(serde_json::to_value(prefs).unwrap(), before);
         }
     }
+
+    #[test]
+    fn m55z_sparse_favorites_reopen_keeps_sort_and_compatibility_facts_separate() {
+        use crate::bigpicture::screens::library_search::{
+            LibraryFacetEntry, LibraryFilterState, LibraryInstallObservation as Install,
+            LibrarySizeFact, LibrarySortKey, SteamOsFilter, validated_past_timestamp,
+        };
+        use LibrarySortMode::{Recent, Size, Title};
+
+        let owner = model::account_to_steam_id(1);
+        let other = model::account_to_steam_id(2);
+        let mut prefs = Prefs::default();
+        let view = |tab| steam_view_key(tab, None, owner).unwrap();
+        let all = view(LibraryTab::AllGames);
+        let favorites = view(LibraryTab::Favorites);
+        let old_collection = CollectionKey::AccountStatic { owner, id: "before".into() };
+        let old = steam_view_key(LibraryTab::Collections, Some(&old_collection), owner).unwrap();
+        for (key, sort) in [(&all, Recent), (&favorites, Size), (&old, Title)] {
+            assert_eq!(persisted_choice(&mut prefs, owner, Some(key.clone()), Choice::Steam(sort)), Some(true));
+        }
+
+        // (ID, title, recent, installation, bytes, SteamOS rating, favorite).
+        // Reverse the otherwise-identical AppIDs in the input: arrival is not a tie breaker.
+        let mut rows = vec![
+            (21, "Same", Some(90), Install::Verified, Some(128), Some(2), true),
+            (12, "Same", Some(90), Install::Verified, Some(128), Some(2), true),
+            (13, "A unknown size", Some(110), Install::Verified, Some(0), Some(2), true),
+            (4, "Other view", Some(50), Install::Verified, Some(256), Some(2), false),
+            (7, "Pending", None, Install::Pending, Some(999), None, true),
+            (8, "Absent", Some(0), Install::Absent, None, Some(1), true),
+            (9, "Unavailable", Some(1001), Install::Unavailable, Some(999), Some(0), true),
+        ];
+        rows.extend((100..228).map(|id| (id, "Hidden", None, Install::Absent, None, Some(1), false)));
+        let project = |tab, filter: &LibraryFilterState| {
+            let mut keys: Vec<_> = rows.iter().filter_map(|&(id, title, played, local, bytes, rating, favorite)| {
+                let fact = LibraryFacetEntry {
+                    deck_compat: Some(3), // Deck Verified is not SteamOS compatibility.
+                    steamos_compat: rating,
+                    ..Default::default()
+                };
+                if (tab == LibraryTab::Favorites && !favorite) || !filter.matches_with_local_observation(&fact, local) {
+                    return None;
+                }
+                Some(LibrarySortKey {
+                    app_id: id,
+                    title,
+                    last_played: validated_past_timestamp(played, Some(1000)).unwrap_or_default(),
+                    size: LibrarySizeFact::from_install_observation(local, bytes),
+                    ..Default::default()
+                })
+            }).collect();
+            keys.sort_by(|a, b| filter.sort_mode.cmp_entries_with_sort_name_ties(a, b, None));
+            keys
+        };
+        let ids = |keys: &[LibrarySortKey<'_>]| keys.iter().map(|k| k.app_id).collect::<Vec<_>>();
+
+        assert_eq!(scoped_steam_mode(&prefs, owner, Some(&old)), Title);
+        let mut filter = LibraryFilterState {
+            steamos: SteamOsFilter::Compatible,
+            sort_mode: scoped_steam_mode(&prefs, owner, Some(&all)),
+            ..Default::default()
+        };
+        assert_eq!(ids(&project(LibraryTab::AllGames, &filter)), [13, 12, 21, 4]);
+        let reopened = view(LibraryTab::Favorites);
+        filter.sort_mode = scoped_steam_mode(&prefs, owner, Some(&reopened));
+        assert_eq!(reopened, favorites);
+        assert_eq!(filter.sort_mode, Size);
+        assert_eq!(ids(&project(LibraryTab::Favorites, &filter)), [12, 21, 13]);
+
+        filter.clear_filters();
+        let clear = project(LibraryTab::Favorites, &filter);
+        assert_eq!(ids(&clear), [12, 21, 13, 8, 7, 9]);
+        assert_eq!(clear[2].size, LibrarySizeFact::InstalledUnknown);
+        assert_eq!(clear[4].size, LibrarySizeFact::InstallPending);
+        assert_eq!(clear[5].size, LibrarySizeFact::InstallUnavailable);
+        assert_eq!(clear[5].last_played, 0); // Future time isn't a recent play.
+        assert_eq!(filter.sort_mode, Size);
+        assert_eq!(scoped_steam_mode(&prefs, owner, Some(&all)), Recent);
+        assert_eq!(scoped_steam_mode(&prefs, other, Some(&reopened)), Title);
+    }
 }

@@ -1490,4 +1490,106 @@ mod tests{
             assert!(g.jump(Some(0),true,3).unwrap()>0);
         }
     }
+
+    #[test]
+    fn m55z_hidden_set_narrow_reflow_retires_even_the_same_members_contact() {
+        use client::collections::member_identity::{Member, ShortcutSource};
+        use egui::{Event, Rect, TouchDeviceId, TouchId, TouchPhase, pos2, vec2};
+
+        let steam = Member::Steam(42);
+        let ordinary = Member::Shortcut {
+            owner: 7, app_id: 42, source: ShortcutSource::UserImport, entity: "a".repeat(64),
+        };
+        let emulator = Member::Shortcut {
+            owner: 7, app_id: 42, source: ShortcutSource::Plugin, entity: "b".repeat(64),
+        };
+        let make = |key: &Member, source, rank| Candidate {
+            key: key.clone(), source, rank,
+            focus: Id::unique(("m55z-member", key)),
+            return_route: matches!(source, Source::Shortcut(_))
+                .then(|| Id::unique(("m55z-route", key))),
+            sort_name: "Synthetic title".into(),
+        };
+        let steam_row = make(&steam, Source::Steam(0), Rank::Recent(50));
+        let ordinary_row = make(&ordinary, Source::Shortcut(0), Rank::Unknown);
+        let emulator_row = make(&emulator, Source::Shortcut(1), Rank::Recent(80));
+        // Admission (hidden/facets) is owned by the parent catalogue. These
+        // are its synthetic snapshots, consumed by the real packed planner.
+        let all = Plan::build(vec![ordinary_row.clone(), steam_row.clone(), emulator_row.clone()]);
+        let hidden = Plan::build(vec![Candidate { source: Source::Shortcut(0), ..emulator_row.clone() }]);
+        let steam_only = Plan::build(vec![steam_row.clone()]);
+        let restored = Plan::build(vec![steam_row.clone(), emulator_row.clone(), ordinary_row.clone()]);
+        assert_eq!(all.rows.iter().map(|r| &r.key).collect::<Vec<_>>(), [&emulator, &steam, &ordinary]);
+        assert_eq!(hidden.rows.iter().map(|r| &r.key).collect::<Vec<_>>(), [&emulator]);
+        assert_eq!(steam_only.rows.iter().map(|r| &r.key).collect::<Vec<_>>(), [&steam]);
+        assert_eq!(restored.order, all.order);
+        assert_eq!(restored.rows.len(), 3);
+        assert_eq!(hidden.rows[0].return_route, all.rows[0].return_route);
+        assert_ne!(ordinary_row.return_route, emulator_row.return_route);
+
+        let pack = |plan: &Plan<Member>, cols| Packed::new(plan.rows.len(), plan.ranked, cols, 110.0, 24.0);
+        let wide_grid = pack(&all, 2);
+        let narrow_grid = pack(&restored, 1);
+        assert_eq!((wide_grid.rows(), wide_grid.heading()), (2, Some(110.0)));
+        assert_eq!((narrow_grid.rows(), narrow_grid.heading()), (3, Some(220.0)));
+        assert_eq!(pack(&hidden, 1).heading(), None);
+        assert_eq!(pack(&steam_only, 1).heading(), None);
+        let active = emulator_row.focus;
+        assert_eq!(hidden.retained_focus(&all.order, 0, active), Some(active));
+        assert_eq!(steam_only.retained_focus(&restored.order, 0, active), Some(steam_row.focus));
+        assert_eq!(narrow_grid.jump(Some(0), true, 1).map(|i| restored.rows[i].focus), Some(steam_row.focus));
+        assert_eq!(narrow_grid.jump(Some(1), true, 1).map(|i| restored.rows[i].focus), Some(ordinary_row.focus));
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 400.0));
+        let narrow = Rect::from_min_max(screen.min, pos2(111.0, 400.0));
+        let rect = |grid: Packed, i, left| Rect::from_min_size(
+            pos2(left + grid.col(i) as f32 * 112.0, 10.0 + grid.top(i)), vec2(94.0, 96.0));
+        let old_hit = rect(wide_grid, 0, 10.0);
+        let new_hit = rect(pack(&hidden, 1), 0, 15.0);
+        let touch_point = old_hit.center();
+        assert!(new_hit.contains(touch_point), "the held finger is still inside the same member");
+        assert_ne!(old_hit, new_hit);
+        let target = MenuTarget::Shortcut(emulator_row.return_route.unwrap());
+        let old = MenuCard::presented(active, target, old_hit, screen, Some(old_hit)).unwrap();
+        assert!(MenuCard::presented(active, target, new_hit, narrow, Some(old_hit)).is_none(),
+            "the moved tile must earn new presented geometry");
+        let clipped = Rect::from_min_max(narrow.min, pos2(new_hit.right() - 1.0, narrow.bottom()));
+        assert!(MenuCard::presented(active, target, new_hit, clipped, Some(new_hit)).is_none(),
+            "even an unchanged proof is insufficient when the viewport clips the tile");
+        let new = MenuCard::presented(active, target, new_hit, narrow, Some(new_hit)).unwrap();
+        let geometry_same_but_clip_changed =
+            MenuCard::presented(active, target, old_hit, narrow, Some(old_hit)).unwrap();
+        let ctx = egui::Context::default();
+        for (scenario, next) in [("same-member-moved", new), ("only-viewport-changed", geometry_same_but_clip_changed)] {
+            let mut prior = None;
+            let mut old_paint = None;
+            for (i, phase) in [TouchPhase::Start, TouchPhase::End, TouchPhase::Start, TouchPhase::End]
+                .into_iter().enumerate()
+            {
+                let event = Event::Touch { device_id: TouchDeviceId(3),
+                    id: TouchId(1 + (i / 2) as u64), phase, pos: touch_point, force: None };
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(if i == 0 { screen } else { narrow }), events: vec![event],
+                    focused: true, ..Default::default()
+                }, |ui| {
+                    let stamp = (ui.ctx().cumulative_frame_nr(), ui.ctx().cumulative_pass_nr());
+                    let card = if i == 0 { old } else { next };
+                    let (down, released) = ui.input(|input| menu_touch_edges(card, prior.take(), &input.raw.events));
+                    assert_eq!(released, i == 3, "{scenario} frame {i}");
+                    prior = down.map(|down| (card, down));
+                    assert_eq!(prior.is_some(), i == 0 || i == 2, "{scenario} frame {i}");
+                    if i == 0 { old_paint = Some(MenuPaint { stamp, card, secondary: false }); }
+                    if i == 1 {
+                        assert_eq!(old_paint.unwrap().admit(stamp, Some(active), Some(target), true), None);
+                    }
+                    if i == 3 {
+                        let current = MenuPaint { stamp, card, secondary: released };
+                        assert_eq!(current.admit(stamp, Some(active), Some(target), false), Some(target));
+                        assert_eq!(current.admit(stamp, Some(steam_row.focus), Some(MenuTarget::Steam(42)), false), None);
+                    }
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+            }
+        }
+    }
 }

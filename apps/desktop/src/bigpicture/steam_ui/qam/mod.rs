@@ -238,6 +238,127 @@ mod w194_gap12_tests {
         }
     }
 
+
+    #[test]
+    fn m55q_dnd_intent_gate_uses_current_whole_row_in_game_and_idle_at_scale() {
+        let ppp=1.42;
+        let screen = Rect::from_min_size(egui::Pos2::ZERO,vec2(1920./ppp,1080./ppp));
+        for game in [false,true] {
+            for zoom in [1.0,1.5] {
+                for text_pct in [100,150] {
+                    let scale=panel_paint::qam_calibrated_scale(screen,1.495*zoom,ppp,text_pct,false);
+                    let layout=panel_paint::compute_steam_qam_layout_for_output(
+                        screen,40.,39.,scale,1.,game,ppp);
+                    if game { assert!((layout.panel_rect.width()*ppp-660.).abs()<0.01); }
+                    assert!(layout.panel_rect.contains_rect(layout.content_pane));
+                    let span=layout.content_span_x;
+                    let row=Rect::from_min_size(pos2(span.min,layout.viewport.top()+20.*scale),
+                        vec2(span.span(),48.*scale));
+                    assert!(layout.viewport.contains_rect(row));
+                    // These synthetic typed confirms represent what the live
+                    // Focus path may emit on a reveal, not injected hardware.
+                    let ctx=egui::Context::default();
+                    ctx.set_pixels_per_point(ppp);
+                    let mut observed=Vec::new();
+                    let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                        for old in [false,true] {
+                            for (clip,active,expected) in [
+                                (layout.viewport,true,Some(!old)),
+                                (Rect::NOTHING,true,None),
+                                (layout.viewport,false,None),
+                                (Rect::from_min_max(pos2(row.left()+5.,row.top()),row.max),true,None),
+                                (Rect::from_min_max(row.min,pos2(row.right(),row.bottom()-5.)),true,None),
+                            ] {
+                                let a=Some(QuickSettingsAction::ToggleDoNotDisturb);
+                                observed.push((dnd_commit_value(ui,row,clip,active,a,old),expected));
+                            }
+                        }
+                    });
+                    crate::test_textures::finish_frame(&ctx,&mut out);
+                    assert_eq!(observed.len(),10);
+                    for (actual,wanted) in observed { assert_eq!(actual,wanted,"game={game} zoom={zoom} text={text_pct}"); }
+                }
+            }
+        }
+    }
+
+
+    #[test]
+    fn m55q_discarded_paint_cannot_commit_even_a_whole_row_intent() {
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(800.,600.));
+        let row=Rect::from_min_size(pos2(480.,100.),vec2(250.,72.));
+        let mut seen=Vec::new();
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            let first=ui.ctx().current_pass_index()==0;
+            if first { ui.ctx().request_discard("synthetic same-frame QAM reflow"); }
+            let action=first.then_some(QuickSettingsAction::ToggleDoNotDisturb);
+            seen.push((first,dnd_commit_value(ui,row,screen,true,action,false)));
+        });
+        crate::test_textures::finish_frame(&ctx,&mut out);
+        assert_eq!(seen.first(),Some(&(true,None)));
+        assert!(seen.iter().skip(1).all(|(_,value)|value.is_none()));
+        let mut admitted=None;
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            admitted=dnd_commit_value(ui,row,screen,true,Some(QuickSettingsAction::ToggleDoNotDisturb),false);
+        });
+        crate::test_textures::finish_frame(&ctx,&mut out);
+        assert_eq!(admitted,Some(true));
+    }
+
+    #[test]
+    fn m55q_dnd_real_drawer_reveal_does_not_toggle_until_fresh_visible_confirm() {
+        use crate::bigpicture::focus::{Focus,Place};
+        use crate::builtin::settings::{AppFlags,SharedFlags};
+        use ui::Theme;
+        let ppp=1.42;
+        let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(1920./ppp,1080./ppp));
+        for game in [false,true] {
+            for text_pct in [100,150] {
+                let s=panel_paint::qam_calibrated_scale(screen,1.495,ppp,text_pct,false);
+                let layout=panel_paint::compute_steam_qam_layout_for_output(screen,40.,39.,s,1.,game,ppp);
+                let span=layout.content_span_x;
+                let row_top=layout.viewport.top()+20.*s;
+                let row=Rect::from_min_size(pos2(span.min,row_top),vec2(span.span(),SpMetrics::FIELD_ROW_HEIGHT*s));
+                let shared: SharedFlags=std::sync::Arc::new(std::sync::Mutex::new(AppFlags {
+                    do_not_disturb:false, close_to_tray:true, toast_notifications:true, ..Default::default()
+                }));
+                let ctx=egui::Context::default();
+                ctx.set_pixels_per_point(ppp);
+                let theme=Theme::daylight();
+                let id=egui::Id::unique(("bp-qa","quick-dnd"));
+                let mut focus=Focus::default();
+                let mut frame=|clip,active,press| {
+                    focus.current=Some(id);
+                    let mut observed=None;
+                    let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                        focus.begin(ui,None,press);
+                        let mut rows=DrawerRows{
+                            ui,theme:&theme,focus:&mut focus,clip,span,y:row_top,s,active,
+                            place:Place::Page,open_style:true,
+                        };
+                        let changed=render_do_not_disturb(&mut rows,&shared);
+                        observed=Some((changed,rows.focus.exists(id),rows.focus.moved));
+                    });
+                    crate::test_textures::finish_frame(&ctx,&mut out);
+                    observed.unwrap()
+                };
+                let partial=Rect::from_min_max(row.min,pos2(row.right(),row.bottom()-5.));
+                for clip in [Rect::NOTHING,partial] {
+                    let (changed,registered,moved)=frame(clip,true,true);
+                    assert!(!changed && registered && moved);
+                    assert!(!shared.lock().unwrap().do_not_disturb);
+                    assert!(!frame(layout.viewport,true,false).0);
+                }
+                assert!(!frame(layout.viewport,false,true).0);
+                assert!(!frame(layout.viewport,true,false).0);
+                assert!(frame(layout.viewport,true,true).0);
+                let state=shared.lock().unwrap();
+                assert!(state.do_not_disturb && state.close_to_tray && state.toast_notifications);
+            }
+        }
+    }
+
     #[test]
     fn qam_panel_paint_tokens_match_sp_palette_and_sp_metrics() {
         use crate::bigpicture::steam_skin::{SpMetrics, SpPalette};
@@ -490,6 +611,21 @@ mod w194_gap12_tests {
 }
 
 
+
+/// The Focus row intentionally reports a controller confirm for a clipped
+/// focused item so the drawer can reveal it. This is not a preference write.
+fn dnd_row_current(ui: &egui::Ui, rect: egui::Rect, clip: egui::Rect, active: bool) -> bool {
+    quick_settings::quick_row_current(ui, rect, clip, active)
+}
+
+fn dnd_commit_value(
+    ui: &egui::Ui, rect: egui::Rect, clip: egui::Rect, active: bool,
+    action: Option<QuickSettingsAction>, old: bool,
+) -> Option<bool> {
+    (matches!(action, Some(QuickSettingsAction::ToggleDoNotDisturb))
+        && dnd_row_current(ui, rect, clip, active)).then_some(!old)
+}
+
 /// The renderer emits a typed intent. Apply it to the existing shared app
 /// preference so notifications and the Settings page have one source of truth.
 pub(in crate::bigpicture) fn render_do_not_disturb(rows: &mut DrawerRows<'_>, shared: &SharedFlags) -> bool {
@@ -497,10 +633,17 @@ pub(in crate::bigpicture) fn render_do_not_disturb(rows: &mut DrawerRows<'_>, sh
         do_not_disturb: shared.lock().unwrap_or_else(|e| e.into_inner()).do_not_disturb,
     };
     let rect = rows.next_rect(SpMetrics::FIELD_ROW_HEIGHT);
-    let action = quick_settings::draw(rows.ui, rows.focus, rect, rows.clip, rows.s, rows.active, &model);
-    let Some(QuickSettingsAction::ToggleDoNotDisturb) = action else {
+    // Still register the logical row for D-pad reveal. A partially clipped,
+    // covered or sizing-only pass cannot own a pointer hit or commit a change.
+    let hit_clip = if dnd_row_current(rows.ui, rect, rows.clip, rows.active) {
+        rows.clip
+    } else {
+        egui::Rect::NOTHING
+    };
+    let action = quick_settings::draw(rows.ui, rows.focus, rect, hit_clip, rows.s, rows.active, &model);
+    let Some(value) = dnd_commit_value(rows.ui, rect, rows.clip, rows.active, action, model.do_not_disturb) else {
         return false;
     };
-    shared.lock().unwrap_or_else(|e| e.into_inner()).do_not_disturb = !model.do_not_disturb;
+    shared.lock().unwrap_or_else(|e| e.into_inner()).do_not_disturb = value;
     true
 }

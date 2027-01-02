@@ -601,3 +601,141 @@ fn w53_toggle_lang_multipass_fences_double_flip_and_same_frame_rt() {
         }
     }
 }
+
+#[test]
+fn m55o_owned_cancel_batch_retires_word_submit_and_preserves_request_original() {
+    use client::ingame::{TextInputRequest, TextInputSession};
+    use OverlayAction::{Char, Escape, Hide, Submit};
+    for terminal in [Escape, Hide] {
+        let request = || TextInputRequest {
+            app_id: 7, floating: true, password: false, multiline: false,
+            description: "synthetic draft".into(), max_chars: Some(20),
+            original_text: "original".into(),
+        };
+        let mut session = TextInputSession::begin(request());
+        let mut pinyin = super::super::pinyin::Pinyin::default();
+        for ch in "nihao".chars() { pinyin.push(ch); }
+        let word = pinyin.commit(0).expect("real candidate");
+        let mut actions: Vec<_> = word.chars().map(Char).chain([Submit]).collect();
+        let unchanged = actions.clone();
+        assert!(!queue_owned_draft_cancel(false, terminal, &mut actions));
+        assert_eq!(actions, unchanged, "unbound editor is not owned-cancel");
+        assert!(!queue_owned_draft_cancel(true, Submit, &mut actions));
+        assert_eq!(actions, unchanged, "Submit alone is not Cancel");
+        assert!(queue_owned_draft_cancel(true, terminal, &mut actions));
+        assert_eq!(actions, [terminal], "no old word or Submit leaves the batch");
+
+        // A draft may have earlier accepted edits. Cancellation of the actual
+        // TextInputSession still returns the original and no submitted bytes.
+        session.draft_mut().push_str(word);
+        let cancelled = session.cancel();
+        assert!(!cancelled.submitted);
+        assert_eq!(cancelled.text, "original");
+        assert_eq!(cancelled.utf8_len_with_nul(), 0);
+        let mut next = TextInputSession::begin(request());
+        next.draft_mut().push('X');
+        let fresh = next.submit();
+        assert!(fresh.submitted);
+        assert_eq!(fresh.text, "originalX");
+    }
+}
+
+#[test]
+fn m55o_owned_osk_language_switch_release_with_b_and_fresh_reopen() {
+    use OskInputLanguage::{EnUsQwerty as En, ZhCnPinyin as Zh};
+    use client::ingame::{TextInputRequest, TextInputSession};
+    use super::tests::{w18_osk_pointer_edge, w41_cap_rect};
+    let idle = OskInput::default();
+    let confirm = OskInput { confirm: true, ..Default::default() };
+    let globe = Id::unique(("bp-osk-k", 4usize, 1usize));
+    let letter = Id::unique(("bp-osk-k", 2usize, 5usize));
+    for (scale, pct) in [(1.0, 100), (1.5, 150)] {
+        let ctx = m5_steam_context();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut state = OskState::owned_game_layer_draft();
+        state.instant_menus = true;
+        state.nav_sounds = false;
+        state.allow_pinyin(true);
+        let saved = OskPreferences {
+            enabled_languages: vec![Zh, En], current_layout: Some(Zh), scale_pct: pct,
+            ..Default::default()
+        };
+        state.apply_preferences(saved.clone());
+        publish_overlay_preferences_for_test(&ctx, saved);
+        let request = || TextInputRequest {
+            app_id: 7, floating: true, password: false, multiline: false,
+            description: "synthetic draft".into(), max_chars: Some(20),
+            original_text: "original".into(),
+        };
+        let mut session = TextInputSession::begin(request());
+        let original_target = Id::unique(("m55o-owned", 1));
+        state.sync_target(original_target, session.draft());
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut tick = |state: &mut OskState, now, input: OskInput, events| {
+            let mut pending = Some(input);
+            let mut actions = Vec::new();
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), events, focused: true,
+                ..Default::default()
+            }, |ui| {
+                if let Some(input) = pending.take() {
+                    state.set_confirm_down(input.confirm);
+                    actions = draw_overlay(state, ui, &Theme::default(), scale, screen, now, "Insert text", input);
+                }
+            });
+            textures.finish(&mut output);
+            actions
+        };
+        assert!(tick(&mut state, 1.0, idle, vec![]).is_empty());
+        preedit(&mut state, "nihao");
+        assert!(state.composing());
+        assert!(tick(&mut state, 1.2, idle, vec![]).is_empty());
+        assert!(w41_cap_rect(&state, globe).is_positive());
+        state.focus.current = Some(globe);
+        assert!(tick(&mut state, 1.4, confirm, vec![]).is_empty());
+        assert_eq!(state.current_language(), En);
+        assert!(!state.composing(), "old Pinyin must retire on real layout switch");
+        assert!(state.globe_switch.is_none(), "composing switch is local only");
+        assert!(tick(&mut state, 1.5, idle, vec![]).is_empty());
+        assert!(tick(&mut state, 1.6, idle, vec![]).is_empty());
+        let pos = w41_cap_rect(&state, letter).center();
+        assert!(tick(&mut state, 1.7, idle, w18_osk_pointer_edge(pos, true)).is_empty());
+        let cancel = tick(&mut state, 1.8, OskInput { back: true, rt: true, ..Default::default() },
+            w18_osk_pointer_edge(pos, false));
+        assert_eq!(cancel, [OverlayAction::Hide], "same-frame Up and RT cannot beat B");
+        let max = session.max_chars();
+        let outcome = apply_overlay_action(&mut state, session.draft_mut(), cancel[0], max, false);
+        assert!(outcome.hide && !outcome.changed && !outcome.submitted);
+        assert_eq!(session.draft(), "original");
+        assert!(!state.composing() && state.focus.current.is_none());
+        let result = session.cancel();
+        assert!(!result.submitted && result.text == "original");
+        assert_eq!(result.utf8_len_with_nul(), 0);
+
+        let mut next = TextInputSession::begin(request());
+        state.sync_target(Id::unique(("m55o-owned", 2)), next.draft());
+        assert!(tick(&mut state, 2.0, idle, w18_osk_pointer_edge(pos, false)).is_empty());
+        assert!(tick(&mut state, 2.2, idle, vec![]).is_empty());
+        assert!(!state.composing());
+        assert!(!state.last_caps.is_empty());
+        assert_eq!(next.draft(), "original");
+        // Fresh live English layout activation has an independent action.
+        // A cancelled spelling cannot become a word merely by reopening.
+        if state.current_language() == Zh {
+            state.focus.current = Some(globe);
+            assert!(tick(&mut state, 2.3, confirm, vec![]).is_empty());
+            assert!(tick(&mut state, 2.4, idle, vec![]).is_empty());
+            assert!(tick(&mut state, 2.5, idle, vec![]).is_empty());
+        }
+        assert_eq!(state.current_language(), En);
+        assert!(w41_cap_rect(&state, letter).is_positive());
+        state.focus.current = Some(letter);
+        let mut actions = tick(&mut state, 2.6, confirm, vec![]);
+        actions.extend(tick(&mut state, 2.7, idle, vec![]));
+        assert_eq!(actions, [OverlayAction::Char('g')]);
+        let max = next.max_chars();
+        let edit = apply_overlay_action(&mut state, next.draft_mut(), actions[0], max, false);
+        assert!(edit.changed && !edit.submitted && !edit.hide);
+        assert_eq!(next.draft(), "originalg");
+    }
+}

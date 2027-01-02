@@ -1427,4 +1427,90 @@ mod tests {
         }
         assert_eq!(review.save_candidate_for(&second, original, caps, true, false, 35), Some(inverse));
     }
+
+    #[test]
+    fn m55z_response_extremes_follow_saved_output_and_cancel_keeps_both_sets() {
+        let app = 77;
+        let aim = serde_json::json!({
+            "scope_version": 2, "owner": 76561197960265735_u64, "account": 7,
+            "login_epoch": 3, "game": app, "choice": BindingChoice::Auto,
+            "layout_sha256": "a".repeat(64), "copy_sha256": "b".repeat(64),
+            "device": {"backend":"SDL3","id":"fixture","generation":7,"epoch":"fixture",
+                       "vendor":1,"product":2,"gyro_source":"synthetic-imu"},
+            "gyro_set_version": 1, "set": "Aim", "index": 0,
+        });
+        let mut drive = aim.clone();
+        drive["set"] = "Drive".into();
+        drive["index"] = 1.into();
+        let caps = GyroEditorCapabilities {
+            output: GyroOutputCapability::NativePad, activation: Default::default(),
+        };
+        let init = ScopedAxisTuning {
+            gyro_mode: ScopedGyroMode::AsMouse,
+            gyro_gate: Some(ScopedGyroGate {
+                activation: GyroActivation::ButtonHold, button_mask: activation_buttons()[0].1,
+            }),
+            gyro_mouse_response: ScopedGyroResponse { sensitivity_pct: Some(10), deadzone_deg_s: Some(0) },
+            gyro_stick_response: ScopedGyroResponse { sensitivity_pct: Some(500), deadzone_deg_s: Some(45) },
+            ..Default::default()
+        };
+        let mut cfg = GameControllerConfig::default();
+        for scope in [&aim, &drive] {
+            assert!(NativeAxisGroup::set(app, &mut cfg.native_axes, scope, Default::default(), init));
+        }
+
+        let rows = |tuning| choices_for(tuning, caps, true, GyroBehaviorMode::Off);
+        let current = |tuning: ScopedAxisTuning, label: String| {
+            let matching: Vec<_> = rows(tuning).into_iter()
+                .filter(|(title, _)| title == &format!("{label} · {}", t!("Current"))).collect();
+            assert_eq!(matching, vec![(format!("{label} · {}", t!("Current")), Some(tuning))]);
+        };
+        current(init, format!("{}: 10%", t!("Gyro sensitivity")));
+        current(init, format!("{}: 0°/s", t!("Gyro deadzone")));
+        let numeric = |old, caption: String| {
+            rows(old).into_iter().find(|(label, _)| label == &caption).unwrap().1.unwrap()
+        };
+        let mouse_fine = numeric(init, format!("{}: 11%", t!("Gyro sensitivity")));
+        assert_eq!(mouse_fine.gyro_mouse_response.sensitivity_pct, Some(11));
+        assert_eq!(mouse_fine.gyro_stick_response,init.gyro_stick_response);
+        let explicit_inherit = numeric(init, format!("{}: {}", t!("Gyro deadzone"),t!("Inherit")));
+        assert_eq!(explicit_inherit.gyro_mouse_response.deadzone_deg_s, None);
+        assert_ne!(explicit_inherit, init);
+
+        let mut review = ActivationReview::default();
+        let pending = ScopedAxisTuning {
+            gyro_gate: Some(ScopedGyroGate {
+                activation: GyroActivation::ButtonNotHeld, button_mask: activation_buttons()[1].1,
+            }),
+            ..init
+        };
+        assert!(review.stage_candidate(&aim, init, pending, caps, true, false, 10));
+        let stick = numeric(init, GyroBehaviorMode::AsRightStick.label().to_owned());
+        // A confirmed mode change on the other set must use that set's readback.
+        assert_eq!(stick, ScopedAxisTuning { gyro_mode: ScopedGyroMode::AsRightStick, ..init });
+        assert!(NativeAxisGroup::set(app,&mut cfg.native_axes,&drive,init,stick));
+        assert_eq!(review.save_candidate_for(&drive,init,caps,true,false,11),None);
+        assert_eq!(review.save_candidate_for(&aim,stick,caps,true,false,11),None);
+        review.retarget();
+        assert_eq!(review.save_candidate_for(&aim,init,caps,true,false,12),None);
+        let bytes = serde_json::to_vec(&cfg.native_axes).unwrap();
+        let persisted: Vec<NativeAxisGroup> = serde_json::from_slice(&bytes).unwrap();
+        let drive_after = NativeAxisGroup::desired(app,&persisted,&drive).unwrap();
+        let aim_after = NativeAxisGroup::desired(app,&persisted,&aim).unwrap();
+        assert_eq!(drive_after,stick);
+        assert_eq!(aim_after,init);
+        assert_eq!(aim_after.gyro_gate,drive_after.gyro_gate);
+        current(drive_after,format!("{}: 500%",t!("Gyro sensitivity")));
+        current(drive_after,format!("{}: 45°/s",t!("Gyro deadzone")));
+        current(aim_after,format!("{}: 10%",t!("Gyro sensitivity")));
+        let stick_fine = numeric(drive_after,format!("{}: 499%",t!("Gyro sensitivity")));
+        assert_eq!(stick_fine.gyro_stick_response.sensitivity_pct,Some(499));
+        assert_eq!(stick_fine.gyro_mouse_response,init.gyro_mouse_response);
+        assert!(!can_write_choice(aim_after,stick_fine,caps,true,false),
+            "selecting a mode must not smuggle an edit into the other response");
+        assert!(!can_write_choice(drive_after,stick_fine,caps,true,true),
+            "a replacement pending source cannot authorize an old edit");
+        let returned = ActivationReview::default().project(&drive,drive_after,Vec::new(),rows(drive_after),true);
+        assert!(!returned.intents.contains(&Some(ActivationPick::Save)));
+    }
 }

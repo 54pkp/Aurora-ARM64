@@ -47,11 +47,155 @@ fn http(web: Option<&Web>) -> reqwest::Client {
     web.map(|w| w.http.clone()).unwrap_or_default()
 }
 
+/// A particular selection on a particular authenticated view, not a cache key
+/// that an unrelated comment result can accidentally satisfy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommentPageRead {
+    pub subject: SteamId,
+    pub start: u32,
+    owner: SteamId,
+    epoch: u64,
+    visit: u64,
+    order: u64,
+}
+
+impl CommentPageRead {
+    pub fn next(previous: Option<Self>, (owner, epoch): (SteamId, u64), subject: SteamId, start: u32) -> Self {
+        let order = crate::session::community_order();
+        let visit = previous.filter(|r| r.matches(Some((owner, epoch)), subject))
+            .map_or(order, |r| r.visit);
+        Self { owner, epoch, subject, visit, order, start }
+    }
+
+    pub fn matches(self, scope: Option<(SteamId, u64)>, subject: SteamId) -> bool {
+        scope == Some((self.owner, self.epoch)) && self.subject == subject
+            && self.owner != 0 && self.epoch != 0 && subject != 0 && self.order != 0
+    }
+
+    pub(crate) fn admitted(self, owner: SteamId, epoch: u64, floor: u64) -> bool {
+        self.matches(Some((owner, epoch)), self.subject) && self.order > floor
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CommentPageEntry {
+    read: CommentPageRead,
+    result: Option<Result<model::Comments, String>>,
+    changed: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CommentPages {
+    entries: crate::read_cache::ReadCache<u64, CommentPageEntry, 64>,
+    retired: u64,
+}
+
+impl CommentPages {
+    pub(crate) fn retire(&mut self) {
+        self.retired = crate::session::community_order();
+        self.entries.clear();
+    }
+
+    pub(crate) fn start(&mut self, scope: Option<(SteamId, u64)>, read: CommentPageRead) {
+        if !read.matches(scope, read.subject) || read.order <= self.retired
+            || self.entries.get(&read.visit).is_some_and(|entry| entry.read.order >= read.order)
+        { return; }
+        self.entries.insert(read.visit, CommentPageEntry { read, result: None, changed: false });
+    }
+
+    pub(crate) fn finish(&mut self, scope: Option<(SteamId, u64)>, read: CommentPageRead,
+        result: &Result<model::Comments, String>,
+    ) {
+        if !read.matches(scope, read.subject) { return; }
+        let Some(entry) = self.entries.get_mut(&read.visit) else { return };
+        if entry.read == read && entry.result.is_none() && !entry.changed {
+            entry.result = Some(result.clone());
+        }
+    }
+
+    pub(crate) fn changed(&mut self, scope: Option<(SteamId, u64)>, owner: SteamId, epoch: u64,
+        subject: SteamId, write_order: u64,
+    ) {
+        if scope != Some((owner, epoch)) || write_order <= self.retired { return; }
+        for entry in self.entries.values_mut() {
+            if entry.read.matches(scope, subject) && entry.read.order < write_order {
+                entry.changed = true;
+            }
+        }
+    }
+
+    pub(crate) fn result(&self, scope: Option<(SteamId, u64)>, read: CommentPageRead)
+        -> Option<&Result<model::Comments, String>>
+    {
+        if !read.matches(scope, read.subject) { return None; }
+        self.entries.get(&read.visit).filter(|entry| entry.read == read && !entry.changed)?.result.as_ref()
+    }
+
+    pub(crate) fn needs_refresh(&self, scope: Option<(SteamId, u64)>, read: CommentPageRead) -> bool {
+        read.matches(scope, read.subject)
+            && self.entries.get(&read.visit).is_some_and(|entry| entry.read == read && entry.changed)
+    }
+}
+
+// Legacy callers still get Event::Comments. Bound their subject-only
+// publication to one transport and never allow out-of-order results.
+#[derive(Default)]
+pub(crate) struct LegacyCommentOrder(crate::read_cache::ReadCache<SteamId, (u64, u64), 64>);
+
+impl LegacyCommentOrder {
+    pub(crate) fn start(&mut self, subject: SteamId, order: u64) -> bool {
+        let (requested, published) = self.0.get_or_default(subject);
+        if order <= (*requested).max(*published) { return false; }
+        *requested = order;
+        true
+    }
+
+    pub(crate) fn publish(&mut self, subject: SteamId, order: u64, explicit: bool) -> bool {
+        let Some((requested, published)) = self.0.get_mut(&subject) else { return false };
+        if order <= *published || order < *requested || (explicit && order != *requested) {
+            return false;
+        }
+        *published = order;
+        true
+    }
+
+    pub(crate) fn admit_mutation(&mut self, subject: SteamId, order: u64) {
+        if !self.0.contains_key(&subject) {
+            self.0.insert(subject, (order, 0));
+        }
+    }
+}
+
+/// Use the actual request count, even on an empty or partially parsed page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommentPagination {
+    pub page: u32,
+    pub pages: u32,
+    pub newer: Option<u32>,
+    pub older: Option<u32>,
+    pub correction: Option<u32>,
+}
+
+pub fn comment_pagination(start: u32, total: u32) -> CommentPagination {
+    let per = model::COMMENTS_PER_PAGE;
+    let pages = total.div_ceil(per).max(1);
+    let last = (pages - 1) * per;
+    CommentPagination {
+        page: start / per + 1,
+        pages,
+        newer: (start > 0 && start <= last).then(|| start.saturating_sub(per)),
+        older: start.checked_add(per).filter(|&next| next <= last),
+        correction: (start > last).then_some(last),
+    }
+}
+
+pub fn next_comment_start(state: &crate::State, read: CommentPageRead) -> Option<u32> {
+    if state.comment_page_needs_refresh(read) { return Some(read.start); }
+    comment_pagination(read.start, state.comment_page(read)?.as_ref().ok()?.total).correction
+}
+
 /// A page of comments, newest first. `Err` carries Steam's reason, e.g.
 /// "This profile is private." or comments being turned off.
-/// [`model::COMMENTS_PER_PAGE`] for form fields that take `&str`.
-const COMMENTS_PER_PAGE_STR: &str = "6";
-
 pub async fn comments(web: Option<&Web>, steam_id: SteamId, start: u32) -> Result<model::Comments, String> {
     target(steam_id)?;
     let v: Value = CommunityRead::Comments.active(web, steam_id)
@@ -198,11 +342,12 @@ pub async fn clear_aliases(web: &Web, steam_id: SteamId) -> Result<(), String> {
 /// Leave a comment. Needs the signed-in web session.
 pub async fn post_comment(web: &Web, steam_id: SteamId, text: &str) -> Result<model::Comments, String> {
     write_identity(web, steam_id)?;
+    let count = model::COMMENTS_PER_PAGE.to_string();
     let v: Value = web
         .http
         .post(format!("{COMMUNITY}/comment/Profile/post/{steam_id}/-1/"))
         .header("Referer", format!("{COMMUNITY}/profiles/{steam_id}/"))
-        .form(&[("comment", text), ("count", COMMENTS_PER_PAGE_STR), ("sessionid", web.session_id.as_str()), ("feature2", "-1")])
+        .form(&[("comment", text), ("count", count.as_str()), ("sessionid", web.session_id.as_str()), ("feature2", "-1")])
         .send()
         .await
         .map_err(|e| e.to_string())?

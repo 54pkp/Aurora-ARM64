@@ -5164,4 +5164,55 @@ mod tests {
         textures.finish(&mut out);
     }
 
+    #[test]
+    fn m55z_hdr_custom_saturation_and_shoulder_do_not_survive_preset_reset_or_close() {
+        let closed = HdrDraft::initial(visit(), 19);
+        let opened = closed.next(HdrAction::Toggle).unwrap();
+        let a = opened.next(HdrAction::Parameter(2, 6)).unwrap();
+        let a = a.next(HdrAction::Parameter(3, 20)).unwrap();
+        let b = a.next(HdrAction::Preset(1)).unwrap();
+        let custom_b = b.next(HdrAction::Parameter(2, 0)).unwrap();
+        let reset = custom_b.next(HdrAction::Reset).unwrap();
+        let cancelled = custom_b.next(HdrAction::Toggle).unwrap();
+        let reopened = cancelled.next(HdrAction::Toggle).unwrap();
+        assert!(reset.open && !cancelled.open && reopened.open);
+        assert_eq!(reset.steps, HDR_STD);
+        assert_eq!(reopened.steps, HDR_STD);
+        assert_ne!(reset.revision, reopened.revision);
+
+        let rows = |draft: HdrDraft| {
+            let mut rows = Vec::new();
+            hdr_rows(&mut rows, draft, true);
+            rows
+        };
+        assert!(matches!(&rows(cancelled)[..], [Row::Toggle { on: false, .. }]));
+        for (draft, preset, sat, shoulder) in [
+            (a, t!("Custom"), ("150%", 1.0), ("100%", 1.0)),
+            (b, t!("Soft highlights"), ("100%", 4.0 / 6.0), ("35%", 7.0 / 20.0)),
+            (custom_b, t!("Custom"), ("0%", 0.0), ("35%", 7.0 / 20.0)),
+            (reset, t!("Standard"), ("100%", 4.0 / 6.0), ("0%", 0.0)),
+            (reopened, t!("Standard"), ("100%", 4.0 / 6.0), ("0%", 0.0)),
+        ] {
+            let rows = rows(draft);
+            assert!(rows.iter().any(|row| matches!(row, Row::Choice { key, value, .. }
+                if key == "disp-hdr-preview-preset" && value == preset)));
+            for (key_id, expected, steps) in [
+                ("disp-hdr-preview-sat", sat, 7),
+                ("disp-hdr-preview-shoulder", shoulder, 21),
+            ] {
+                let row = rows.iter().find(|row| matches!(row, Row::Choice { key, .. } if key == key_id));
+                let Some(Row::Choice { value, slider_fraction, wide_slider: Some(slider),
+                    at_start, at_end, .. }) = row else { panic!("missing rail {key_id}"); };
+                assert_eq!((value.as_str(), *slider_fraction), (expected.0, Some(expected.1)));
+                assert_eq!((*at_start, *at_end), (expected.1 == 0.0, expected.1 == 1.0));
+                assert_eq!(slider.steps, steps);
+                assert_eq!(slider.kind, WideSliderKind::HdrPreview {
+                    generation: draft.generation, revision: draft.revision, wake: draft.wake,
+                });
+            }
+            assert!(!rows.iter().any(|row| matches!(row, Row::Button { key, .. }
+                if key == "disp-hdr-mapping-save" || key == "disp-hdr-mapping-restore-stock")));
+        }
+    }
+
 }

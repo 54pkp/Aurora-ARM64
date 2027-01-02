@@ -944,6 +944,248 @@ mod home_recents_paint_tests {
         }
         assert!(has_subtitle_tracking && has_tab_tracking && has_blue_dot && has_green_pill);
     }
+
+    #[test]
+    fn w53_m55z_home_end_reversal_keeps_painted_cover_and_caption_separate() {
+        use egui::load::{
+            LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU8, Ordering},
+        };
+
+        const LAST: usize = 4;
+        const PREVIOUS: usize = 3;
+        const TARGET: &str = "https://fixture.invalid/m55z/last.jpg";
+        const NEIGHBOUR: &str = "https://fixture.invalid/m55z/neighbour.jpg";
+        const TITLE: &str = "The last game has a long but independent caption";
+        const STATUS: &str = "Played recently";
+        struct Covers {
+            stage: AtomicU8,
+            low: SizedTexture,
+            high: SizedTexture,
+            other: SizedTexture,
+        }
+        impl TextureLoader for Covers {
+            fn id(&self) -> &str {
+                "m55z-recents-end-reversal-fixture"
+            }
+            fn load(
+                &self,
+                _: &egui::Context,
+                uri: &str,
+                _: egui::TextureOptions,
+                _: SizeHint,
+            ) -> TextureLoadResult {
+                let (source, ..) = w::parse_sized(uri).ok_or(LoadError::NotSupported)?;
+                let texture = match (source, self.stage.load(Ordering::Relaxed)) {
+                    (NEIGHBOUR, _) => self.other,
+                    (TARGET, 0) => self.low,
+                    (TARGET, 1) => return Ok(TexturePoll::Pending { size: None }),
+                    (TARGET, _) => self.high,
+                    _ => return Err(LoadError::NotSupported),
+                };
+                Ok(TexturePoll::Ready { texture })
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize {
+                0
+            }
+        }
+        fn visit<'a>(outline: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
+            if let egui::Shape::Vec(children) = outline {
+                for shape in children {
+                    visit(shape, out);
+                }
+            } else {
+                out.push(outline);
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut frames = crate::test_textures::FrameTextures::default();
+        let texture = |label, size: [usize; 2], color| {
+            ctx.load_texture(
+                label,
+                egui::ColorImage::filled(size, color),
+                egui::TextureOptions::LINEAR,
+            )
+        };
+        let low = texture("m55z-low", [8, 12], Color32::LIGHT_BLUE);
+        let high = texture("m55z-high", [96, 144], Color32::LIGHT_GREEN);
+        let other = texture("m55z-other", [32, 48], Color32::LIGHT_RED);
+        let covers = Arc::new(Covers {
+            stage: AtomicU8::new(0),
+            low: (&low).into(),
+            high: (&high).into(),
+            other: (&other).into(),
+        });
+        ctx.add_texture_loader(covers.clone());
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(540.0, 380.0));
+        let layout = compute_home_carousel_layout(screen, 0.0, 5, 0.0, 1.0);
+        let end = layout.content_width - layout.strip_rect.width();
+        // Exact end, rapid reverse, then revisit end. Start with a genuinely
+        // drawn low-resolution source, not a cached but still unseen image.
+        let inputs = [
+            (0.00, end, LAST, 0),
+            (0.01, end - 24.0, PREVIOUS, 1),
+            (0.02, end, LAST, 1),
+            (0.03, end - 16.0, LAST, 2),
+            (0.08, end, LAST, 2),
+            (0.21, end, LAST, 2),
+        ];
+        for (sample, (time, scroll, focused, stage)) in inputs.into_iter().enumerate() {
+            covers.stage.store(stage, Ordering::Relaxed);
+            let layout = compute_home_carousel_layout(screen, 0.0, 5, scroll, 1.0);
+            let mut selected = Rect::NOTHING;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(screen));
+                    child.set_clip_rect(screen);
+                    // Same two-pass contract as Home: draw the focused card last,
+                    // then overlay ink and the separate, below-card caption.
+                    let unfocused = if focused == LAST { PREVIOUS } else { LAST };
+                    for index in [unfocused, focused] {
+                        let rect = layout.cards[index].rect;
+                        let active = index == focused;
+                        let hit = Hit {
+                            focused: active,
+                            activated: false,
+                            glow: if active { 1.0 } else { 0.0 },
+                            response: None,
+                        };
+                        let meta = primitives::CapsuleCoverMeta {
+                            account: 7,
+                            app_id: 700 + index as u32,
+                            kind: primitives::CapsuleCoverKind::Portrait,
+                            request_size: rect.size(),
+                            upstream_pending: gap15::CardArtProbe::Checked(egui::Id::unique((
+                                "m55z-art", index,
+                            ))),
+                        };
+                        let uri = if index == LAST { TARGET } else { NEIGHBOUR };
+                        let shown = primitives::sp_capsule_card_with_meta(
+                            &child,
+                            rect,
+                            &[uri],
+                            meta,
+                            &hit,
+                            SpCapsuleStyle::default(),
+                            1.0,
+                            0.0,
+                            primitives::CapsuleArtTreatment::Standard,
+                            |p, rect| {
+                                paint_home_capsule_placeholder(p, rect, "M55Z MUST NOT SHOW", 1.0)
+                            },
+                        );
+                        if active {
+                            selected = shown;
+                            home_scene_paint::paint_focused_portrait_contrast_lift(
+                                child.painter(),
+                                shown,
+                            );
+                        }
+                    }
+                    paint_home_captured_caption_shared(
+                        child.painter(),
+                        selected.left(),
+                        selected.bottom(),
+                        selected.width(),
+                        1.0,
+                        TITLE,
+                        Some(STATUS),
+                        1.0,
+                    );
+                },
+            );
+            frames.with_frame(&mut out, |textures, frame| {
+                let mut art = Vec::new();
+                let mut title_index = None;
+                let mut status_index = None;
+                let mut lift_index = None;
+                for (index, clipped) in frame.shapes.iter().enumerate() {
+                    let mut leaves = Vec::new();
+                    visit(&clipped.shape, &mut leaves);
+                    for shape in leaves {
+                        if let egui::Shape::Text(text) = shape {
+                            let s = &text.galley.job.text;
+                            assert_ne!(s, "M55Z MUST NOT SHOW", "sample {sample}");
+                            if s == TITLE || s == STATUS {
+                                assert!(text.pos.y >= selected.bottom());
+                                if s == TITLE {
+                                    assert!(title_index.replace(index).is_none());
+                                } else {
+                                    assert!(status_index.replace(index).is_none());
+                                }
+                            }
+                        }
+                        let texture = match shape {
+                            egui::Shape::Rect(rect) => rect
+                                .brush
+                                .as_ref()
+                                .map(|b| (b.fill_texture_id, rect.fill.a())),
+                            egui::Shape::Mesh(mesh) => Some((
+                                mesh.texture_id,
+                                mesh.vertices.iter().map(|v| v.color.a()).max().unwrap_or(0),
+                            )),
+                            _ => None,
+                        };
+                        if let Some((id, alpha)) = texture
+                            && [low.id(), high.id(), other.id()].contains(&id)
+                        {
+                            assert!(
+                                textures.image(id).is_some(),
+                                "sample {sample}: dead cover texture"
+                            );
+                            art.push((index, id, alpha));
+                        }
+                        if let egui::Shape::Rect(rect) = shape
+                            && rect.rect == selected
+                            && rect.fill == Color32::from_rgba_unmultiplied(128, 128, 128, 13)
+                        {
+                            lift_index = Some(index);
+                        }
+                    }
+                }
+                let inks: Vec<_> = art.iter().map(|&(_, id, alpha)| (id, alpha)).collect();
+                let solid_low = (low.id(), 255);
+                let solid_other = (other.id(), 255);
+                match sample {
+                    0 | 2 | 3 => assert_eq!(inks, [solid_other, solid_low], "sample {sample}"),
+                    1 => assert_eq!(
+                        inks,
+                        [solid_low, solid_other],
+                        "reverse focus must paint last"
+                    ),
+                    4 => {
+                        assert_eq!(&inks[..2], [solid_other, solid_low]);
+                        assert_eq!(inks.len(), 3);
+                        assert_eq!(inks[2].0, high.id());
+                        assert!((1..255).contains(&inks[2].1));
+                    }
+                    5 => assert_eq!(inks, [solid_other, (high.id(), 255)]),
+                    _ => unreachable!(),
+                }
+                assert!(
+                    art.last().unwrap().0 < lift_index.unwrap(),
+                    "lift must follow art"
+                );
+                assert!(
+                    lift_index.unwrap() < title_index.unwrap(),
+                    "lift cannot overpaint title"
+                );
+                assert!(title_index.unwrap() < status_index.unwrap());
+            });
+        }
+    }
+
 }
 
 

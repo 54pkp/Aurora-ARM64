@@ -17,6 +17,7 @@ use crate::builtin::profile::edit::{
     observed_privacy, privacy_scope, refresh_draft, restrict_children,
 };
 use client::{Command, Event};
+use client::social::{CommentPageRead, comment_pagination, next_comment_start};
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Stroke, Ui, pos2, vec2};
 use extensions::Action;
 use i18n::t;
@@ -516,6 +517,7 @@ pub(crate) struct ProfileState {
     pub comment_open: bool,
     comment_scope: Option<(SteamId, SteamId)>,
     comment_start: HashMap<SteamId, u32>,
+    comment_read: Option<CommentPageRead>,
     pub edit: EditState,
 }
 
@@ -589,6 +591,7 @@ impl ProfileState {
         let retired = prior.is_some_and(|visit| {
             visit.visible_subject != subject || visit.session_revision != self.session_revision
         });
+        if prior.is_none() || retired { self.comment_read = None; }
         self.visit = Some(ProfileVisit {
             page_epoch,
             viewer: entrance,
@@ -606,6 +609,7 @@ impl ProfileState {
         self.edit = EditState { awaiting_current_read: true, ..Default::default() };
         self.bind_comment_scope(0, 0);
         self.comment_start.clear();
+        self.comment_read = None;
         self.games_search.clear();
         self.games_search_open = false;
         self.games_sort = ProfileGameSort::default();
@@ -624,6 +628,7 @@ impl ProfileState {
         let scope = (owner != 0 && subject != 0).then_some((owner, subject));
         if self.comment_scope != scope || scope.is_none() {
             self.comment_scope = scope;
+            self.comment_read = None;
             self.comment_open = false;
             self.comment_draft.clear();
         }
@@ -800,6 +805,7 @@ impl ProfileState {
                 self.edit.badges_asked = None;
             }
             Event::Link(client::Link::Offline | client::Link::Reconnecting { .. }) => {
+                self.comment_read = None;
                 self.edit.badges_asked = None;
                 self.edit.cancel_avatar_picker();
                 self.edit.asked = false;
@@ -945,15 +951,37 @@ impl ProfileState {
         }
     }
 
+    fn read_comments(&mut self, state: &client::State, client: &client::Client, id: SteamId, start: u32) {
+        if state.account == "demo" {
+            self.comment_start.insert(id, start);
+            client.send(Command::LoadComments { steam_id: id, start });
+        } else if let Some(scope) = state.comment_page_scope() {
+            let read = CommentPageRead::next(self.comment_read, scope, id, start);
+            if client.try_load_profile_comments(state, read) {
+                self.comment_read = Some(read);
+            }
+        }
+    }
+
+    fn visible_comments<'a>(&self, state: &'a client::State, id: SteamId)
+        -> Option<&'a Result<model::Comments, String>>
+    {
+        if state.account == "demo" { return state.comments.get(&id); }
+        let read = self.comment_read.filter(|read| read.matches(state.comment_page_scope(), id))?;
+        state.comment_page(read)
+    }
+
     fn request_social(&mut self, state: &client::State, client: &client::Client, id: SteamId) {
         if id == 0 || !can_fetch(state) {
             return;
         }
         self.initial_badges(state, client, id);
-        if state.comments.contains_key(&id) {
-            self.social_requested.remove(&id);
-        } else if self.social_requested.insert(id) {
-            client.send(Command::LoadComments { steam_id: id, start: 0 });
+        if state.account == "demo" {
+            if state.comments.contains_key(&id) {
+                self.social_requested.remove(&id);
+            } else if self.social_requested.insert(id) {
+                client.send(Command::LoadComments { steam_id: id, start: 0 });
+            }
         }
         self.request_review_page(state, client, id, 1);
         if self.lists_requested.insert((id, 3, 0)) {
@@ -1101,6 +1129,7 @@ fn profile_surface_subject(
         bp.page_focus_epoch, subject, native_profile_access(&f.app.state, subject), can_fetch(&f.app.state),
     );
     if retired_visit || retired_access {
+        bp.profile.comment_read = None;
         // Retire both a pending A/Enter and a held pointer from the preceding
         // owner or from a profile whose access changed on this frame. Let the next real frame select from the new registrations.
         bp.focus.current = None;
@@ -1932,7 +1961,8 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
     }
 
     // ---- Comments ----
-    y = profile_comments(bp, ui, f, left, y, width, id, mine);
+    let comment_input = bp.page() == Page::Profile(raw_id) && ui.is_enabled() && ui.is_visible();
+    y = profile_comments(bp, ui, f, left, y, width, id, mine, comment_input);
 
     y - top + 48.0 * s
 }
@@ -2540,26 +2570,36 @@ fn comment_composer_layout(width: f32, post: f32, scale: f32) -> (f32, bool) {
     if remaining >= 200.0 * scale { (remaining, false) } else { (width.max(0.0), true) }
 }
 
-fn profile_comments(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y: f32, width: f32, id: SteamId, mine: bool) -> f32 {
+fn profile_comments(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y: f32,
+    width: f32, id: SteamId, mine: bool, interactive: bool,
+) -> f32 {
     let s = f.s;
     let steam_skin = is_steam_skin(ui.ctx());
     let skin_t = steam_skin.then(|| super::steam_skin_modals::steam_surface_theme(&f.t));
     let pt = skin_t.as_ref().unwrap_or(&f.t);
     let online = can_fetch(&f.app.state);
-    bp.profile.bind_comment_scope(f.app.state.steam_id, id);
-    let total = match f.app.state.comments.get(&id) {
+    if interactive {
+        bp.profile.bind_comment_scope(f.app.state.steam_id, id);
+        if let Some(scope) = f.app.state.comment_page_scope() {
+            let current = bp.profile.comment_read.filter(|read| read.matches(Some(scope), id));
+            let start = current.map_or(Some(0), |read| next_comment_start(&f.app.state, read));
+            if let Some(start) = start {
+                bp.profile.read_comments(&f.app.state, &f.app.client, id, start);
+            }
+        }
+    }
+    let total = match bp.profile.visible_comments(&f.app.state, id) {
         Some(Ok(c)) => c.total,
         _ => 0,
     };
     let title = if total > 0 { format!("{}  ({total})", t!("Comments")) } else { t!("Comments").to_string() };
     let refresh_btn = online.then_some((Id::unique(("bp-prof-c-refresh", id)), Some(icons::REFRESH), t!("Refresh")));
-    if section_header_button(bp, ui, f, left, &mut y, width, &title, refresh_btn) {
-        bp.profile.comment_start.remove(&id);
-        f.app.client.send(Command::LoadComments { steam_id: id, start: 0 });
+    if section_header_button(bp, ui, f, left, &mut y, width, &title, refresh_btn) && interactive {
+        bp.profile.read_comments(&f.app.state, &f.app.client, id, 0);
     }
 
     let comp_rad = surface_radius(12.0, steam_skin, s);
-    let data = match f.app.state.comments.get(&id).cloned() {
+    let data = match bp.profile.visible_comments(&f.app.state, id).cloned() {
         None if !online => {
             paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, offline_status_label(&f.app.state), w::font(18.0 * s), pt.away, width);
             return y + 42.0 * s;
@@ -2669,14 +2709,14 @@ fn profile_comments(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, 
 
     if data.items.is_empty() {
         paint::line(ui.painter(), pos2(left, y + 6.0 * s), Align2::LEFT_TOP, t!("No comments yet."), w::font(18.0 * s), pt.text_faint, width);
-        return y + 48.0 * s;
+        y += 48.0 * s;
     }
 
     let my_id = f.app.state.steam_id;
     let del_w = profile_button_width(ui, Some(icons::TRASH), t!("Delete"), s, steam_skin);
     let av_rad = paint::radius(surface_radius(8.0, steam_skin, s));
     let composer_id = Id::unique(("bp-prof-c-input", id));
-    for c in &data.items {
+    for c in data.items.iter().take(model::COMMENTS_PER_PAGE as usize) {
         let can_del = online && (mine || c.author == my_id);
         let body = plain_markup(&c.html);
         let est_lines = ((body.len() as f32 / 78.0).ceil() as usize).clamp(1, 5);
@@ -2731,39 +2771,34 @@ fn profile_comments(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, 
         y += card_h + 12.0 * s;
     }
 
-    let start = bp.profile.comment_start.get(&id).copied().unwrap_or(0);
-    if data.total as usize > data.items.len() {
+    let start = if f.app.state.account == "demo" {
+        bp.profile.comment_start.get(&id).copied().unwrap_or(0)
+    } else { bp.profile.comment_read.map_or(0, |read| read.start) };
+    let menu = comment_pagination(start, data.total);
+    if menu.pages > 1 && menu.correction.is_none() {
         y += 8.0 * s;
         let mut bx = left;
         let newer_id = Id::unique(("bp-prof-c-newer", id));
         let older_id = Id::unique(("bp-prof-c-older", id));
-        let page = start / 20 + 1;
-        let pages = data.total.div_ceil(20).max(1);
-        if start > 0 {
+        let mut go = None;
+        if let Some(next) = menu.newer {
             let (r, hit) = profile_button(bp, ui, f, newer_id, pos2(bx, y), 0.0, Some(icons::CARET_LEFT), t!("Newer"), Kind::Secondary);
-            if hit.activated && online {
-                let next = start.saturating_sub(20);
-                let next_page = next / 20 + 1;
-                bp.profile.comment_start.insert(id, next);
-                set_focus(bp, boundary_pagination_focus(newer_id, older_id, composer_id, next_page, pages, true));
-                f.app.client.send(Command::LoadComments { steam_id: id, start: next });
-            }
+            if hit.activated { go = Some((next, true)); }
             bx = r.right() + 16.0 * s;
         }
-        let label = t!("Page {page} of {pages}", page = page, pages = pages);
+        let label = t!("Page {page} of {pages}", page = menu.page, pages = menu.pages);
         let lw = paint::text_width(ui.painter(), &label, w::font_medium(18.0 * s));
         let label_cy = if steam_skin { y + btn_h * 0.5 } else { y + 30.0 * s };
         ui.painter().text(pos2(bx, label_cy), Align2::LEFT_CENTER, &label, w::font_medium(18.0 * s), pt.text_dim);
         bx += lw + 18.0 * s;
-        if start + 20 < data.total {
+        if let Some(next) = menu.older {
             let (_, hit) = profile_button(bp, ui, f, older_id, pos2(bx, y), 0.0, Some(icons::CARET_RIGHT), t!("Older"), Kind::Secondary);
-            if hit.activated && online {
-                let next = start + 20;
-                let next_page = next / 20 + 1;
-                bp.profile.comment_start.insert(id, next);
-                set_focus(bp, boundary_pagination_focus(newer_id, older_id, composer_id, next_page, pages, false));
-                f.app.client.send(Command::LoadComments { steam_id: id, start: next });
-            }
+            if hit.activated { go = Some((next, false)); }
+        }
+        if online && interactive && let Some((next, newer)) = go {
+            let next_page = comment_pagination(next, data.total).page;
+            set_focus(bp, boundary_pagination_focus(newer_id, older_id, composer_id, next_page, menu.pages, newer));
+            bp.profile.read_comments(&f.app.state, &f.app.client, id, next);
         }
         y += btn_h + 12.0 * s;
     }
@@ -5604,6 +5639,41 @@ mod tests {
     }
 
     #[test]
+    fn m55r_bigpicture_comments_requests_and_projects_one_exact_offset() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let mut state = client::State::default();
+        state.apply(&Event::LoggedIn { steam_id: 10, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: 10, epoch: 3 });
+        state.apply(&Event::Link(client::Link::Online));
+        let mut profile = ProfileState::default();
+        profile.bind_comment_scope(10, 30);
+        profile.read_comments(&state, &client, 30, 0);
+        let Ok(Command::LoadCommentsForVisit { read: first }) = rx.try_recv()
+            else { panic!("first page request") };
+        state.apply(&Event::CommentPageStarted { read: first });
+        state.apply(&Event::CommentPageFinished {
+            read: first, result: Ok(model::Comments { total: 13, items: vec![] }),
+        });
+        let Some(Ok(page)) = profile.visible_comments(&state, 30) else { panic!("first page") };
+        let next = comment_pagination(first.start, page.total).older.unwrap();
+        profile.read_comments(&state, &client, 30, next);
+        let Ok(Command::LoadCommentsForVisit { read: second }) = rx.try_recv()
+            else { panic!("second page request") };
+        assert_eq!(second.start, model::COMMENTS_PER_PAGE);
+        assert!(profile.visible_comments(&state, 30).is_none());
+        state.apply(&Event::CommentPageStarted { read: second });
+        state.apply(&Event::CommentPageFinished { read: first, result: Err("stale page".into()) });
+        assert!(profile.visible_comments(&state, 30).is_none());
+        state.apply(&Event::CommentPageFinished {
+            read: second, result: Ok(model::Comments { total: 7, items: vec![] }),
+        });
+        assert!(matches!(profile.visible_comments(&state, 30), Some(Ok(page)) if page.total == 7));
+        profile.bind_comment_scope(10, 31);
+        assert!(profile.visible_comments(&state, 30).is_none());
+    }
+
+    #[test]
     fn w52_profile_editor_and_comment_drafts_require_current_account_data() {
         let mut profile = ProfileState::default();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -5620,6 +5690,7 @@ mod tests {
         profile.comment_open = true;
         profile.comment_draft = "Synthetic old comment".into();
         profile.comment_start.insert(30, 20);
+        profile.comment_read = Some(CommentPageRead::next(None, (10, 3), 30, 6));
         profile.games_search = "synthetic search".into();
         profile.games_search_open = true;
         profile.review_page = 4;
@@ -5630,6 +5701,7 @@ mod tests {
         assert!(profile.edit.draft.is_none() && profile.edit.base.is_none() && profile.edit.active_field.is_none());
         assert!(profile.edit.cached(&cached).is_none());
         assert!(profile.comment_draft.is_empty() && !profile.comment_open && profile.comment_start.is_empty());
+        assert!(profile.comment_read.is_none());
         assert!(profile.games_search.is_empty() && !profile.games_search_open);
         assert_eq!(profile.review_page, 1);
         profile.on_event(&Event::ProfileEdit(Ok(old)), &client, 40, &mut actions);

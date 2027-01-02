@@ -2199,6 +2199,8 @@ pub enum Command {
     },
     /// Comments on a profile (newest first), from `start`.
     LoadComments { steam_id: SteamId, start: u32 },
+    /// An exact selected comment page on one authenticated visit.
+    LoadCommentsForVisit { read: social::CommentPageRead },
     /// A profile's showcases (favorite game, group, artwork…). `language` is Steam's name.
     LoadShowcases { steam_id: SteamId, language: String },
     /// Steam's profile page: right column, top friends, recent activity.
@@ -2806,6 +2808,7 @@ impl std::fmt::Debug for Command {
             Command::LoadSteamCollections => f.write_str("LoadSteamCollections"),
             Command::SaveSteamCollections { .. } => f.write_str("SaveSteamCollections"),
             Command::LoadComments { steam_id, start } => f.debug_struct("LoadComments").field("steam_id", steam_id).field("start", start).finish(),
+            Command::LoadCommentsForVisit { read } => f.debug_tuple("LoadCommentsForVisit").field(read).finish(),
             Command::LoadShowcases { steam_id, language } => f.debug_struct("LoadShowcases").field("steam_id", steam_id).field("language", language).finish(),
             Command::LoadProfilePage { steam_id, language, read } => f.debug_struct("LoadProfilePage").field("steam_id", steam_id).field("language", language).field("read", read).finish(),
             Command::LoadAliases { steam_id } => f.debug_struct("LoadAliases").field("steam_id", steam_id).finish(),
@@ -3801,6 +3804,10 @@ pub enum Event {
     SteamCollectionsSaved { save: Vec<(String, collections::Entry)>, delete: Vec<String>, result: Result<(), String> },
     /// Comments on a profile, or why they can't be shown (private, turned off).
     Comments { steam_id: SteamId, result: Result<model::Comments, String> },
+    CommentPageStarted { read: social::CommentPageRead },
+    CommentPageFinished { read: social::CommentPageRead, result: Result<model::Comments, String> },
+    /// An actual successful mutation invalidating only prior reads of its target.
+    ProfileCommentsChanged { owner: SteamId, epoch: u64, subject: SteamId, order: u64 },
     Showcases { steam_id: SteamId, result: Result<Vec<model::Showcase>, String> },
     // Legacy unattributed notifications are not a current page read receipt.
     ProfilePage { steam_id: SteamId, result: Result<model::ProfilePage, String> },
@@ -6243,6 +6250,11 @@ impl Client {
     /// Reports local queue admission only; the call actor remains authoritative for playback.
     pub fn try_set_voice_deaf(&self, call: model::voice::VoiceCallScope, desired: bool) -> bool {
         self.send_with_review(Command::VoiceScoped(call, model::voice::VoiceOp::SetDeaf(desired)), None)
+    }
+
+    pub fn try_load_profile_comments(&self, state: &State, read: social::CommentPageRead) -> bool {
+        read.matches(state.comment_page_scope(), read.subject)
+            && self.send_with_review(Command::LoadCommentsForVisit { read }, None)
     }
 
     pub fn send(&self, cmd: Command) {
