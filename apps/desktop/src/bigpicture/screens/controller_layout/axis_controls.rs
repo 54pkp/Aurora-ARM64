@@ -1417,74 +1417,76 @@ fn w53_m46r_inherit_track_marker_follows_reviewed_draft_not_saved_override() {
         }
     }
 
-    #[test]
-    fn m54j_stick_editor_cancel_and_same_name_device_retarget_keep_exact_saved_pair() {
-        use client::pads::NativeAxisGroup;
-        use NativeStickSide::{Left,Right};
-        let app=42;
-        let scope=serde_json::json!({"scope_version":2,"owner":76561197960265729u64,"login_epoch":7,
-            "account":1,"game":42,"choice":BindingChoice::Auto,"layout_sha256":"a".repeat(64),
-            "copy_sha256":"b".repeat(64),"device":{"id":"fixture-A","backend":"SDL3","vendor":1,"product":2,
-            "generation":7,"epoch":"fixture"},"set":"combat","index":0});
-        let mut replaced=scope.clone();
-        replaced["device"]["id"]="fixture-B".into();replaced["device"]["generation"]=8.into();
-        let mut other_set=scope.clone();other_set["set"]="menu".into();other_set["index"]=1.into();
-        let choose=|field:StickField,t:ScopedAxisTuning,label:&str|{
-            let (labels,_)=field.options(t);
-            let n=field.next(t,labels.iter().position(|l|l==label).unwrap()).unwrap();
-            assert!(n.valid());n
-        };
-        let base=ScopedAxisTuning::default();
-        for lc in StickResponseCurve::ALL {
-        for rc in StickResponseCurve::ALL {
-            let mut current=base;
-            for (field,label) in [
-                (StickField::InvertX(Left),t!("On")),(StickField::InvertY(Left),t!("On")),
-                (StickField::Deadzone(Left),"12%"),(StickField::Curve(Left),StickField::curve_label(lc)),
-                (StickField::Gain(Left),"135%"),(StickField::InvertX(Right),t!("Off")),
-                (StickField::InvertY(Right),t!("On")),(StickField::Deadzone(Right),"22%"),
-                (StickField::Curve(Right),StickField::curve_label(rc)),(StickField::Gain(Right),"75%")
-            ] {
-                current=choose(field,current,label);
-            }
-            let swapped=choose(StickField::Mode(Left),current,t!("Swap sticks"));
-            assert_eq!(swapped.left_stick.mode,NativeStickMode::OtherStick);
-            assert_eq!(swapped.right_stick.mode,NativeStickMode::OtherStick);
-            assert_eq!((swapped.left_stick.curve,swapped.right_stick.curve),(Some(lc),Some(rc)));
-            assert_eq!((swapped.left_stick.deadzone_pct,swapped.right_stick.deadzone_pct),(Some(12),Some(22)));
-            assert!(swapped.left_stick.invert_x && swapped.stick_invert_y(Left) && swapped.stick_invert_y(Right));
-            assert!(!swapped.right_stick.invert_x);
-            assert_eq!((swapped.stick_gain(Left),swapped.stick_gain(Right)),(135,75));
-            let mut rows=vec![];
-            assert!(NativeAxisGroup::set(app,&mut rows,&scope,base,swapped));
-            let keep=choose(StickField::Gain(Right),base,"125%");
-            assert!(NativeAxisGroup::set(app,&mut rows,&other_set,base,keep));
-            let original=rows.clone();
-            let wire=serde_json::to_vec(&rows).unwrap();
-            let mut rows:Vec<NativeAxisGroup>=serde_json::from_slice(&wire).unwrap();
-            assert_eq!(rows,original);
-            // Cancel a complete alternate proposal. No CAS means no runtime configuration update.
-            let draft=choose(StickField::InvertX(Left),swapped,t!("Off"));
-            let draft=choose(StickField::Curve(Right),draft,t!("Inherit"));
-            let draft=choose(StickField::Deadzone(Right),draft,t!("Inherit"));
-            assert_ne!(draft,swapped);
-            assert_eq!(NativeAxisGroup::desired(app,&rows,&scope),Some(swapped));
-            assert_eq!(serde_json::to_vec(&rows).unwrap(),wire);
-            // Reopen checks the actual selected UI indices, not the abandoned draft.
-            for (field,label) in [(StickField::InvertX(Left),t!("On")),
-                (StickField::Deadzone(Right),"22%"),(StickField::Curve(Right),StickField::curve_label(rc))] {
-                let (labels,selected)=field.options(NativeAxisGroup::desired(app,&rows,&scope).unwrap());
-                assert_eq!(labels[selected],label);assert_eq!(field.next(swapped,selected),Some(swapped));
-            }
-            assert_eq!(editor_axis_scope(&scope,None,true),None);
-            assert_eq!(NativeAxisGroup::desired(app,&rows,&replaced),Some(base));
-            // Neither same-label new device nor another set can accept the stale proposal's expected value.
-            assert!(!NativeAxisGroup::set(app,&mut rows,&replaced,swapped,draft));
-            assert!(!NativeAxisGroup::set(app,&mut rows,&other_set,swapped,draft));
-            assert_eq!(rows,original);
-            // The exact previously saved device and set can be reread independently.
-            assert_eq!(NativeAxisGroup::desired(app,&rows,&scope),Some(swapped));
-            assert_eq!(NativeAxisGroup::desired(app,&rows,&other_set),Some(keep));
-        }}
-    }
+}
+
+#[cfg(test)]
+#[test]
+fn m54j_stick_editor_cancel_and_same_name_device_retarget_keep_exact_saved_pair() {
+    use client::{pads::NativeAxisGroup, BindingChoice};
+    use NativeStickSide::{Left,Right};
+    let app=42;
+    let scope=serde_json::json!({"scope_version":2,"owner":76561197960265729u64,"login_epoch":7,
+        "account":1,"game":42,"choice":BindingChoice::Auto,"layout_sha256":"a".repeat(64),
+        "copy_sha256":"b".repeat(64),"device":{"id":"fixture-A","backend":"SDL3","vendor":1,"product":2,
+        "generation":7,"epoch":"fixture"},"set":"combat","index":0});
+    let mut replaced=scope.clone();
+    replaced["device"]["id"]="fixture-B".into();replaced["device"]["generation"]=8.into();
+    let mut other_set=scope.clone();other_set["set"]="menu".into();other_set["index"]=1.into();
+    let choose=|field:StickField,t:ScopedAxisTuning,label:&str|{
+        let (labels,_)=field.options(t);
+        let n=field.next(t,labels.iter().position(|l|l==label).unwrap()).unwrap();
+        assert!(n.valid());n
+    };
+    let base=ScopedAxisTuning::default();
+    for lc in StickResponseCurve::ALL {
+    for rc in StickResponseCurve::ALL {
+        let mut current=base;
+        for (field,label) in [
+            (StickField::InvertX(Left),t!("On")),(StickField::InvertY(Left),t!("On")),
+            (StickField::Deadzone(Left),"12%"),(StickField::Curve(Left),StickField::curve_label(lc)),
+            (StickField::Gain(Left),"135%"),(StickField::InvertX(Right),t!("Off")),
+            (StickField::InvertY(Right),t!("On")),(StickField::Deadzone(Right),"22%"),
+            (StickField::Curve(Right),StickField::curve_label(rc)),(StickField::Gain(Right),"75%")
+        ] {
+            current=choose(field,current,label);
+        }
+        let swapped=choose(StickField::Mode(Left),current,t!("Swap sticks"));
+        assert_eq!(swapped.left_stick.mode,NativeStickMode::OtherStick);
+        assert_eq!(swapped.right_stick.mode,NativeStickMode::OtherStick);
+        assert_eq!((swapped.left_stick.curve,swapped.right_stick.curve),(Some(lc),Some(rc)));
+        assert_eq!((swapped.left_stick.deadzone_pct,swapped.right_stick.deadzone_pct),(Some(12),Some(22)));
+        assert!(swapped.left_stick.invert_x && swapped.stick_invert_y(Left) && swapped.stick_invert_y(Right));
+        assert!(!swapped.right_stick.invert_x);
+        assert_eq!((swapped.stick_gain(Left),swapped.stick_gain(Right)),(135,75));
+        let mut rows=vec![];
+        assert!(NativeAxisGroup::set(app,&mut rows,&scope,base,swapped));
+        let keep=choose(StickField::Gain(Right),base,"125%");
+        assert!(NativeAxisGroup::set(app,&mut rows,&other_set,base,keep));
+        let original=rows.clone();
+        let wire=serde_json::to_vec(&rows).unwrap();
+        let mut rows:Vec<NativeAxisGroup>=serde_json::from_slice(&wire).unwrap();
+        assert_eq!(rows,original);
+        // Cancel a complete alternate proposal. No CAS means no runtime configuration update.
+        let draft=choose(StickField::InvertX(Left),swapped,t!("Off"));
+        let draft=choose(StickField::Curve(Right),draft,t!("Inherit"));
+        let draft=choose(StickField::Deadzone(Right),draft,t!("Inherit"));
+        assert_ne!(draft,swapped);
+        assert_eq!(NativeAxisGroup::desired(app,&rows,&scope),Some(swapped));
+        assert_eq!(serde_json::to_vec(&rows).unwrap(),wire);
+        // Reopen checks the actual selected UI indices, not the abandoned draft.
+        for (field,label) in [(StickField::InvertX(Left),t!("On")),
+            (StickField::Deadzone(Right),"22%"),(StickField::Curve(Right),StickField::curve_label(rc))] {
+            let (labels,selected)=field.options(NativeAxisGroup::desired(app,&rows,&scope).unwrap());
+            assert_eq!(labels[selected],label);assert_eq!(field.next(swapped,selected),Some(swapped));
+        }
+        assert_eq!(editor_axis_scope(&scope,None,true),None);
+        assert_eq!(NativeAxisGroup::desired(app,&rows,&replaced),Some(base));
+        // Neither same-label new device nor another set can accept the stale proposal's expected value.
+        assert!(!NativeAxisGroup::set(app,&mut rows,&replaced,swapped,draft));
+        assert!(!NativeAxisGroup::set(app,&mut rows,&other_set,swapped,draft));
+        assert_eq!(rows,original);
+        // The exact previously saved device and set can be reread independently.
+        assert_eq!(NativeAxisGroup::desired(app,&rows,&scope),Some(swapped));
+        assert_eq!(NativeAxisGroup::desired(app,&rows,&other_set),Some(keep));
+    }}
 }

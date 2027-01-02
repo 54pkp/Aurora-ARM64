@@ -280,7 +280,7 @@ mod tests {
         };
         let assert_row = |app_id, context_id, expected: (u64, u64, &str, &str)| {
             let state = state.borrow();
-            let inv = &state.inventories[&(owner, app_id, context_id)];
+            let inv = state.inventories.get(&(owner, app_id, context_id)).unwrap();
             assert!(!state.inventory_refreshing(owner, app_id, context_id));
             assert_eq!((inv.steam_id, inv.app_id, inv.context_id), (owner, app_id, context_id));
             assert!(inv.error.is_none());
@@ -305,14 +305,14 @@ mod tests {
         {
             let state = state.borrow();
             assert!(state.inventory_refreshing(owner, 51, 2));
-            assert_eq!(state.inventories[&(owner, 51, 2)].items[0].name, initial.2);
+            assert_eq!(state.inventories.get(&(owner, 51, 2)).unwrap().items[0].name, initial.2);
         }
 
         assert!(finish(return_a, 51, 2, None));
         {
             let state = state.borrow();
             assert!(!state.inventory_refreshing(owner, 51, 2));
-            let empty = &state.inventories[&(owner, 51, 2)];
+            let empty = state.inventories.get(&(owner, 51, 2)).unwrap();
             assert_eq!((empty.steam_id, empty.app_id, empty.context_id), (owner, 51, 2));
             assert!(empty.error.is_none() && empty.total == 0 && empty.items.is_empty());
         }

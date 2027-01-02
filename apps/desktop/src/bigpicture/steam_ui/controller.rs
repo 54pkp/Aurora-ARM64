@@ -5556,3 +5556,152 @@ fn w52_overview_device_gear_requires_same_painted_endpoint_through_touch_release
         }
     }
 }
+
+// The live overview interaction fixture belongs to the desktop host. The
+// shared overview painter is also included by the independent headless crate,
+// which intentionally has no desktop controller, focus or client sampler.
+#[cfg(test)]
+mod m54i_assignment_handoff {
+    use super::*;
+    use crate::bigpicture::{focus::{Dir,Focus},system::display_ergonomics::ViewScalePreference};
+    use client::{ControllerFamily,DetectedController,DetectionSnapshot};
+    use egui::{Color32,Event,Id,Modifiers,PointerButton,RawInput,TouchDeviceId,TouchId,TouchPhase,ViewportId};
+
+    #[test]
+    fn live_overview_keeps_distinct_controls_through_set_device_and_scale_handoff() {
+        use ControllerOverviewAction as Action;
+        let pad = |id:&str| DetectedController {
+            id:id.into(),name:"Synthetic same name".into(),family:ControllerFamily::Xbox,
+            vendor_id:0,product_id:0,connection:client::ConnectionKind::Unknown,slot:None,battery_percent:None,
+            backend:"fixture",has_rumble:false,has_gyro:false,live:client::LiveInput::default(),
+        };
+        let a=DetectionSnapshot{backend:"fixture",controllers:vec![pad("A")],note:None};
+        let b=DetectionSnapshot{backend:"fixture",controllers:vec![pad("B")],note:None};
+        let proofs=[Id::unique("m54i-combat"),Id::unique("m54i-menu")];
+        let device=[Id::unique("m54i-device-a"),Id::unique("m54i-device-b")];
+        let mk=|after:bool| ControllerOverviewModel{
+            app_id:42,game_title:"Synthetic game",steam_input_preference:ControllerInputPreference::Enabled,
+            virtual_target_label:None,virtual_face_label:None,virtual_target_hint:None,device_preset_label:None,
+            observed:Some(if after{&b}else{&a}),layout_name:"Synthetic Layout",
+            can_edit:true,can_view:true,can_open_input:false,can_open_calibration:false,rumble_enabled:false,
+            quick:Some(ControllerQuickSummary{
+                extended_buttons_enabled:true,rear_origin:RearBindingOrigin::EndpointProven,
+                rear_scope_proof:Some(Id::unique(("m54i-rear-source",after))),rear_input_missing:false,
+                rear_bindings:if after{["B Menu","X Menu","A Menu","Y Menu"]}else{["A Combat","B Combat","X Combat","Y Combat"]}.map(str::to_owned),
+                r5_subcommand:None,r5_sub_proof:None,action_set_reason:None,gyro_mode:"Off".into(),
+                gyro_note:None,gyro_proof:None,odin_test:None,odin_overview:None,
+                action_sets:["Combat","Menu"].into_iter().zip(proofs).map(|(label,proof)|ActionSetPill{proof:Some(proof),label:label.into()}).collect(),
+                active_action_set:Some(usize::from(after)),saved_layout:None,axes:None,
+            }),
+        };
+        let view_id=view_layout_id(42);let edit_id=edit_layout_id(42);let gear_id=settings_id(42);
+        let set_id=overview_action_set_id(42,Some(proofs[1]));
+        let rear_id=overview_paddle_id(42,1,false);
+        let rear_gear=overview_paddle_id(42,1,true);
+        for ppp in [1.0_f32,1.42,2.0] {
+        for (pref,physical) in [
+            (ViewScalePreference::Manual(1.00),1.38_f32),
+            (ViewScalePreference::Auto{restore:1.30},1.42),
+            (ViewScalePreference::Manual(1.50),2.07),
+        ] {
+            let screen=Rect::from_min_size(pos2(0.,0.),vec2(1920.,1080.)/ppp);
+            let view=Rect::from_min_max(pos2(0.,58./ppp),pos2(screen.right(),screen.bottom()-59./ppp));
+            let frame_scale=if pref.is_auto(){1.38/ppp}else{physical/ppp};
+            let ctx=egui::Context::default();
+            crate::bigpicture::steam_ui::install_controller_test_fonts(&ctx);
+            let mut textures=crate::test_textures::FrameTextures::default();
+            let mut focus=Focus::default();
+            let mut tick=0_u32;
+            let mut render=|after:bool,scroll:f32,entry:Option<Id>,dir:Option<Dir>,confirm:bool,events:Vec<Event>| {
+                tick+=1;
+                let model=mk(after);
+                let q=model.quick.as_ref().unwrap();
+                let mut raw=RawInput{screen_rect:Some(screen),time:Some(1.+f64::from(tick)*0.1),focused:true,events,..Default::default()};
+                raw.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point=Some(ppp);
+                let mut seen=None;
+                let mut out=ctx.run_ui(raw,|ui|{
+                    super::super::chrome::publish_root_launcher_geometry(ui.ctx(),screen,Some(pref),frame_scale);
+                    if let Some(id)=entry{focus.current=Some(id);}
+                    focus.begin(ui,dir,confirm);
+                    let (extent,action,view_rect)=draw_controller_overview_mode_with_device_gear(
+                        ui,&mut focus,view,view.top()-scroll,frame_scale,&model,Some(pref),
+                        Some(OverviewDeviceGear::Settings(device[usize::from(after)])));
+                    let review=match action{
+                        Some(Action::OpenPaddle(1,source))=>{
+                            let id=source.opener(42,1).unwrap();
+                            let r=ui.ctx().read_response(id).unwrap().rect;
+                            let positive=take_overview_paddle_witness(ui,42,id,r,model.observed.unwrap(),q);
+                            let duplicate=take_overview_paddle_witness(ui,42,id,r,model.observed.unwrap(),q);
+                            assert!(positive&&!duplicate,"only exact current one-shot opener");
+                            true
+                        }
+                        _=>false,
+                    };
+                    focus.end(&[view_id],view_id);
+                    seen=Some((extent,action,[None;6],focus.current,review,view_rect));
+                });
+                textures.finish(&mut out);
+                let painted_view=out.shapes.iter().find_map(|sh|match &sh.shape{
+                    egui::Shape::Rect(r) if r.fill==Color32::from_rgb(26,159,255)=>Some(r.rect.intersect(sh.clip_rect)),
+                    _=>None
+                });
+                let mut result=seen.unwrap();
+                let hit=|id|crate::test_textures::last_pass_widget(&ctx,id)
+                    .filter(|r|r.interact_rect==r.rect&&view.contains_rect(r.rect)&&r.rect.is_positive())
+                    .map(|r|r.interact_rect);
+                result.2=[view_id,edit_id,gear_id,set_id,rear_id,rear_gear].map(hit);
+                if let Some(r)=result.2[0]{assert_eq!(result.5,r);assert_eq!(painted_view,Some(r));}
+                for (i,r) in result.2.iter().enumerate(){if let Some(r)=r{
+                    assert!(result.2[i+1..].iter().flatten().all(|other|!r.intersect(*other).is_positive()));
+                }}
+                (result,out.shapes.iter().filter_map(|sh|match &sh.shape{
+                    egui::Shape::Text(t)=>Some(t.galley.text().to_owned()), _=>None
+                }).collect::<Vec<_>>())
+            };
+            let touch=|id,down,pos|vec![
+                Event::PointerMoved(pos),
+                Event::Touch{device_id:TouchDeviceId(3),id:TouchId(id),phase:if down{TouchPhase::Start}else{TouchPhase::End},pos,force:None},
+                Event::PointerButton{pos,button:PointerButton::Primary,pressed:down,modifiers:Modifiers::NONE}
+            ];
+            let start=render(false,0.,Some(view_id),None,false,vec![]).0;
+            let v=start.2[0].unwrap();let e=start.2[1].unwrap();let g=start.2[2].unwrap();
+            assert!(v.right()<e.left()&&e.right()<g.left());
+            assert!(v.height()>=paint::MIN_HIT_TARGET_PX);
+            assert!((g.width()*ppp-(40.*physical).max(44.*ppp)).abs()<0.3);
+            // Real left-to-right direction and a later A produce Edit, not View or gear.
+            assert_eq!(render(false,0.,Some(view_id),Some(Dir::Right),false,vec![]).0.3,Some(edit_id));
+            assert_eq!(render(false,0.,None,None,true,vec![]).0.1,Some(Action::EditLayout));
+            let _=render(false,0.,Some(view_id),None,false,vec![]);
+            assert!(render(false,0.,None,None,false,touch(1,true,v.center())).0.1.is_none());
+            assert_eq!(render(false,0.,None,None,false,touch(1,false,v.center())).0.1,Some(Action::ViewLayout));
+            // Swap the selected device while a real gear contact is held.
+            assert!(render(false,0.,Some(gear_id),None,false,touch(2,true,g.center())).0.1.is_none());
+            assert!(render(true,0.,Some(gear_id),None,true,touch(2,false,g.center())).0.1.is_none());
+            let _=render(true,0.,Some(gear_id),None,false,vec![]);
+            assert_eq!(render(true,0.,None,None,true,vec![]).0.1,Some(Action::OpenControllerDeviceGear(Some(device[1]))));
+            // Scroll to the actual row; each set and rear binding still owns a separate registered control.
+            let scroll=260.*physical/ppp;
+            let x=render(false,scroll,Some(set_id),None,false,vec![]);
+            let set=x.0.2[3].unwrap();
+            let rear=x.0.2[4].unwrap();
+            let rg=x.0.2[5].unwrap();
+            assert!(x.1.iter().any(|t|t=="B Combat"));
+            assert!(render(false,scroll,None,None,false,touch(3,true,set.center())).0.1.is_none());
+            assert_eq!(render(false,scroll,None,None,false,touch(3,false,set.center())).0.1,Some(Action::SelectActionSet(Some(proofs[1]))));
+            let _=render(false,scroll,Some(rear_id),None,false,vec![]);
+            assert!(render(false,scroll,None,None,false,touch(4,true,rear.center())).0.1.is_none());
+            let rebound=render(true,scroll,Some(rear_id),None,true,touch(4,false,rear.center()));
+            assert_eq!(rebound.0.1,None,"old rear release and same-batch A cannot authorize new set/device");
+            assert!(rebound.1.iter().any(|t|t=="X Menu"));
+            assert!(!rebound.1.iter().any(|t|t=="B Combat"));
+            let _=render(true,scroll,Some(rear_id),None,false,vec![]);
+            let fresh=render(true,scroll,None,None,true,vec![]);
+            assert_eq!((fresh.0.1,fresh.0.4),(Some(Action::OpenPaddle(1,PaddleSource::Binding)),true));
+            let gear=render(true,scroll,Some(rear_gear),None,false,vec![]).0.2[5].unwrap();
+            assert_eq!(gear,rg,"synthetic same-width binding change preserves gear target");
+            assert!(render(true,scroll,None,None,false,touch(5,true,gear.center())).0.1.is_none());
+            let fresh_gear=render(true,scroll,None,None,false,touch(5,false,gear.center()));
+            assert_eq!((fresh_gear.0.1,fresh_gear.0.4),(Some(Action::OpenPaddle(1,PaddleSource::Gear)),true));
+        }}
+    }
+}

@@ -5937,7 +5937,7 @@ mod m29l_library_facets_tests {
         use crate::bigpicture::screens::library_search::LibraryFacetEntry;
         use i18n::Lang::{English, SimplifiedChinese};
         let raw_cn = "\u{52a8}\u{4f5c}";
-        let mut m = model(LibraryTab::AllGames, "");
+        let mut m = empty_tab_model(LibraryTab::AllGames);
         // Distinct canonical catalogue and historical keys can share a
         // translated caption. The real "All" key also collides with Clear.
         m.available_tags = ["Action", raw_cn, "All", "[1] All", "Strategy"].map(str::to_owned).to_vec();

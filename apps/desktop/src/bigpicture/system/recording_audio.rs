@@ -5903,7 +5903,10 @@ mod tests {
     fn m52n_buffer(grant:&Admission, gate:Option<&ManualPcmFence>, _layout:InputLayout,
         clock:&mut SampleClock, chunks:&mut PcmChunks, raw:&[u8], when:u64)->io::Result<PcmRead>{
         let mut read=||delivery::read_if_admitted(grant,||clock.observe_read(grant.epoch,when,
-            ||chunks.read_from(&mut raw.as_ref())));
+            || {
+                let mut reader: &[u8] = raw;
+                chunks.read_from(&mut reader)
+            }));
         match gate {Some(gate)=>gate.read_live(read),None=>read()}
     }
     #[test]

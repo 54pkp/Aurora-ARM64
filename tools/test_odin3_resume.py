@@ -330,6 +330,8 @@ __RESUME_ROOT_SCALE__
         pub(crate) mod display_ergonomics;
         pub(crate) mod hardware_info;
         pub(crate) mod panel_refresh;
+        #[cfg(test)]
+        pub(crate) mod power;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         mod controls;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1033,6 +1035,29 @@ def _resume_probe_source(desktop_src: Path) -> str:
     )
 
 
+def _resume_header_battery(source: Path) -> str:
+    """Bind the real passive header projection, never the GUI or power worker."""
+    block = _policy_span(
+        source,
+        "/// A value-only view of the existing host battery observation.",
+        "/// Passive battery presentation for one UI frame.",
+    )
+    # The generated module may use only the value types and their real impl.
+    # Refuse a changed extraction edge rather than silently pulling the
+    # remaining power page, worker or writer into the standalone test crate.
+    declarations = [
+        line for line in block.splitlines()
+        if line and not line[0].isspace() and not line.startswith(("//", "#[")) and line != "}"
+    ]
+    if not block.rstrip().endswith("\n}") or block.splitlines().count("}") != 3 or declarations != [
+        "pub(crate) enum HeaderBatteryKind {",
+        "pub(crate) struct HeaderBatteryDisplay {",
+        "impl HeaderBatteryDisplay {",
+    ]:
+        raise ValueError("resume fixture header battery boundary changed")
+    return block
+
+
 def _write_resume_snapshot_fixture(system_src: Path, system_dst: Path) -> None:
     # Armada needs the real status enum and parser, not the localization,
     # other telemetry types or an independent parser that could drift.
@@ -1046,6 +1071,13 @@ def _write_resume_snapshot_fixture(system_src: Path, system_dst: Path) -> None:
     if not boundary or not parse.rstrip().endswith("\n    }"):
         raise ValueError("resume fixture battery parser boundary changed")
     (system_dst / "hardware_info.rs").write_text(parse.rstrip() + "\n}\n", encoding="utf-8")
+
+    # Armada's real battery-read test crosses into the passive presentation
+    # mapping. Compile that exact policy at its actual sibling module path.
+    # The full power page owns UI/worker dependencies outside this probe.
+    (system_dst / "power.rs").write_text(
+        _resume_header_battery(system_src / "power.rs"), encoding="utf-8",
+    )
 
     # The ARM-only display adapters consume cached readback data. Copy only
     # the real endpoint identity and snapshot fields, not the system worker.
@@ -1271,6 +1303,21 @@ class ResumeDockBoundaryTests(unittest.TestCase):
                 path = Path("bigpicture/system") / name
                 self.assertEqual((src / path).read_bytes(), (DESKTOP / path).read_bytes())
                 self.assertIn("fn " + test + "(", (src / path).read_text(encoding="utf-8"))
+            # The production Armada tests cross the battery reader/header
+            # boundary and independently exercise the provider-restart guard.
+            # Retain both tests and the exact projection, not a copied fake.
+            system = Path("bigpicture/system")
+            armada = (src / system / "armada_power.rs").read_text(encoding="utf-8")
+            for test in (
+                "partial_status_and_limit_recovery_do_not_invent_a_capacity_or_charge_bolt",
+                "restarted_provider_cannot_confirm_the_same_limit_with_a_delayed_receipt",
+            ):
+                self.assertIn("fn " + test + "(", armada)
+            self.assertIn("        #[cfg(test)]\n        pub(crate) mod power;", generated)
+            battery = (src / system / "power.rs").read_text(encoding="utf-8")
+            self.assertEqual(battery, _resume_header_battery(DESKTOP / system / "power.rs"))
+            self.assertIn("pub(crate) fn from_active_charge(", battery)
+            self.assertNotIn("struct BatteryUiSnapshot", battery)
             manifest = tomllib.loads((project / "stubs/client/Cargo.toml").read_text(encoding="utf-8"))
             actual = manifest["dependencies"]["real_client"]
             self.assertEqual(actual["package"], "client")
@@ -1280,6 +1327,26 @@ class ResumeDockBoundaryTests(unittest.TestCase):
             self.assertNotIn("pub struct State", client_src)
             self.assertNotIn("pub enum Event", client_src)
             self.assertIn('env!("CARGO_MANIFEST_DIR")', client_src)
+
+    def test_header_battery_rejects_missing_duplicate_and_reversed_boundaries(self):
+        source = DESKTOP / "bigpicture/system/power.rs"
+        opening = "/// A value-only view of the existing host battery observation."
+        closing = "/// Passive battery presentation for one UI frame."
+        block = _resume_header_battery(source)
+        with tempfile.TemporaryDirectory(prefix="resume-header-battery-") as temp:
+            path = Path(temp) / "power.rs"
+            for malformed in (
+                block,
+                closing + "\n" + block,
+                block + opening + "\n" + closing,
+                block + closing + "\n" + closing,
+                block.replace("impl HeaderBatteryDisplay {", "impl Other {") + closing,
+                block + "fn unrelated_worker() {}\n" + closing,
+                block.rstrip()[:-1] + "\n" + closing,
+            ):
+                with self.subTest(malformed=malformed), self.assertRaises(ValueError):
+                    path.write_text(malformed, encoding="utf-8")
+                    _resume_header_battery(path)
 
     def test_sway_reader_rejects_missing_duplicate_reversed_and_crossed_boundaries(self):
         reader = self.READER + " -> usize {\n    7\n}\n"

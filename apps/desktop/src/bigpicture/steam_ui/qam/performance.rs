@@ -3131,6 +3131,7 @@ mod tests {
 #[cfg(test)]
 mod w14_gpu_discrete_paint_contract {
     use super::*;
+    use egui::{Id, Shape, vec2};
     #[test]
     fn m26o_gpu_driver_facts_keep_mode_target_and_physical_sample_separate() {
         let manual = gpu_clock_readback_notes(Some(true), Some(724), Some(583_680_000));

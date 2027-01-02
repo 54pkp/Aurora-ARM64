@@ -528,7 +528,7 @@ fn w53_display_text_range_rejects_replaced_readback_and_visit_at_all_scales() {
             let mut textures = crate::test_textures::FrameTextures::default();
             let row = Rect::from_min_size(pos2(60.0, 80.0), vec2(600.0, 100.0 * scale));
             let track = Rect::from_min_size(pos2(100.0, 100.0), vec2(520.0, 26.0 * scale));
-            let clip = Rect::from_min_size(Pos2::ZERO, vec2(850.0, 640.0));
+            let clip = Rect::from_min_size(egui::Pos2::ZERO, vec2(850.0, 640.0));
             let touch = track.expand2(vec2(0.0, 10.0 * scale)).intersect(row).intersect(clip);
             let travel = primitives::compute_sp_slider_geometry(track, 0.5, scale).track;
             let end = pos2(travel.right(), travel.center().y);
