@@ -675,7 +675,14 @@ impl View {
     /// cached readbacks, require the currently displayed game and login.
     pub fn poll(&mut self, state: &crate::State, app: AppId) -> Event {
         if !self.scope.on(state, app) {
-            self.close(Event::Failed(Error::Expired));
+            // Foreign scope sees only Expired. Do not close an already retired
+            // non-opinion outcome again: this would erase a possible SET or
+            // explicit cancellation before the old host can withdraw it.
+            if self.life.is_some()
+                || !matches!(self.event, Event::Cancelled | Event::Failed(Error::Unverified))
+            {
+                self.close(Event::Failed(Error::Expired));
+            }
             return Event::Failed(Error::Expired);
         }
         if let Some(r) = &self.bound {
@@ -1800,4 +1807,67 @@ mod tests {
         reopened.check(&[Call::Read, Call::Read, Call::Set(Choice::Agree), Call::Read]);
     }
 
+
+    #[tokio::test]
+    async fn m50q_foreign_polls_keep_only_retired_local_outcome_and_new_view_independent() {
+        const NEXT: AppId = APP + 1;
+        let s = page_state(OWNER, 11);
+        for sent in [false, true] {
+            let tape = Arc::new(Tape::new(if sent { &[FRESH, FRESH, AGREE] } else { &[FRESH] }));
+            let (mut old, opening) = s.open_compatibility_feedback(APP).unwrap();
+            drive(opening, OWNER, 11, true, &tape).await;
+            let review = old.review(&s, APP, Choice::Agree).unwrap();
+            let confirm = old.confirm(&s, APP, review).unwrap();
+            if sent {
+                drive(confirm.clone(), OWNER, 11, true, &tape).await;
+                assert_eq!(old.inbox.len(), 1); // real success, not yet consumed
+                // First foreign poll retires the receipt but must not disclose it.
+                assert_eq!(old.poll(&s, NEXT), Event::Failed(Error::Expired));
+                assert!(old.inbox.is_empty());
+            } else {
+                assert_eq!(old.withdraw(), Event::Cancelled);
+            }
+            let local = if sent { Event::Failed(Error::Unverified) } else { Event::Cancelled };
+            // More stale polls cannot turn an uncertain SET into expiry or
+            // erase an explicit local cancellation. Foreign page gets no opinion.
+            for _ in 0..2 {
+                assert_eq!(old.poll(&s, NEXT), Event::Failed(Error::Expired));
+            }
+            assert_eq!(old.withdraw(), local);
+            assert_eq!(old.poll(&s, APP), local);
+            assert!(old.review(&s, APP, Choice::Ignore).is_none());
+            drive(confirm, OWNER, 11, true, &tape).await;
+            if sent {
+                tape.check(&[Call::Read, Call::Read, Call::Set(Choice::Agree), Call::Read]);
+            } else {
+                tape.check(&[Call::Read]);
+            }
+
+            let mut other = Tape::for_app(NEXT, &[DISAGREE]);
+            *other.lane.get_mut().unwrap() = tape.lane.lock().unwrap().clone();
+            let other = Arc::new(other);
+            let (mut next, opening) = s.open_compatibility_feedback(NEXT).unwrap();
+            assert_eq!(next.poll(&s, NEXT), Event::Loading);
+            drive(opening, OWNER, 11, true, &other).await;
+            assert_eq!(next.poll(&s, NEXT), Event::Ready(decode_state(DISAGREE).unwrap()));
+            assert_eq!(next.withdraw(), Event::Cancelled);
+            other.check(&[Call::Read]);
+        }
+
+        // An actual cached opinion is not a non-sensitive local outcome.
+        // Retiring its own same-scope view must never allow foreign polling
+        // to preserve the previous opinion when the old page is visited again.
+        let tape = Arc::new(Tape::new(&[FRESH, FRESH, AGREE]));
+        let (mut old, open) = s.open_compatibility_feedback(APP).unwrap();
+        drive(open, OWNER, 11, true, &tape).await;
+        let review = old.review(&s, APP, Choice::Agree).unwrap();
+        let confirm = old.confirm(&s, APP, review).unwrap();
+        drive(confirm, OWNER, 11, true, &tape).await;
+        let confirmed = Event::ConfirmedOpinion(decode_state(AGREE).unwrap());
+        assert_eq!(old.poll(&s, APP), confirmed);
+        assert_eq!(old.withdraw(), confirmed);
+        assert_eq!(old.poll(&s, NEXT), Event::Failed(Error::Expired));
+        assert_eq!(old.poll(&s, APP), Event::Failed(Error::Expired));
+        tape.check(&[Call::Read, Call::Read, Call::Set(Choice::Agree), Call::Read]);
+    }
 }

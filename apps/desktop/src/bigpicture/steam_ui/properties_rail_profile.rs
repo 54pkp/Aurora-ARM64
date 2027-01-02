@@ -661,4 +661,68 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn m50p_rail_capability_context_reveals_same_index_and_preserves_wheel_only() {
+        use super::super::{GamePropertiesTab, PropertiesRailScroll, visible_property_tabs_for_capabilities};
+        let visible = |offset: f32, index: usize, pitch: f32, height: f32| {
+            let top = index as f32 * pitch - offset;
+            top >= -0.001 && top + pitch <= height + 0.001
+        };
+        for profile in [Existing, OdinWide] {
+            for scale in [1.0, 1.42, 1.5] {
+                let height = 132.0;
+                let installed = GamePropertiesTab::InstalledFiles;
+                let first = visible_property_tabs_for_capabilities(true, true, true);
+                let second = visible_property_tabs_for_capabilities(true, true, false);
+                let index = first.iter().position(|&tab| tab == installed).unwrap();
+                assert_eq!(second[index], installed);
+                assert_eq!(first.len(), second.len() + 1);
+                let pitch = profile.row_height(height, first.len(), scale, 44.0);
+                assert_eq!(pitch, profile.row_height(height, second.len(), scale, 44.0));
+                let mut scroll = PropertiesRailScroll::default();
+                assert!(visible(scroll.update_tabs(index, first, pitch, height, 0.0), index, pitch, height));
+                let off = scroll.update_tabs(index, first, pitch, height, -400.0);
+                assert!(!visible(off, index, pitch, height));
+                assert_eq!(scroll.update_tabs(index, first, pitch, height, 0.0), off);
+                let reveal = scroll.update_tabs(index, second, pitch, height, -400.0);
+                assert!(visible(reveal, index, pitch, height));
+                let off = scroll.update_tabs(index, second, pitch, height, -400.0);
+                assert!(!visible(off, index, pitch, height));
+                assert_eq!(scroll.update_tabs(index, second, pitch, height, 0.0), off);
+                assert!(visible(scroll.update_tabs(index, first, pitch, height, 0.0), index, pitch, height));
+            }
+        }
+    }
+
+    #[test]
+    fn m50p_rail_same_count_replacement_and_resize_reveal_without_recentering() {
+        use super::super::{GamePropertiesTab, PropertiesRailScroll, visible_property_tabs_for_capabilities};
+        let a = visible_property_tabs_for_capabilities(true, false, false);
+        let b = visible_property_tabs_for_capabilities(false, true, false);
+        assert_eq!(a.len(), b.len());
+        let old = a.iter().position(|&tab| tab == GamePropertiesTab::Dlc).unwrap();
+        assert_eq!(b[old], GamePropertiesTab::Workshop);
+        let pitch = OdinWide.row_height(132.0, a.len(), 1.0, 44.0);
+        let height = 132.0;
+        let mut scroll = PropertiesRailScroll::default();
+        let top = old as f32 * pitch;
+        let shown = |offset: f32, h: f32| offset <= top + 0.001 && top + pitch <= offset + h + 0.001;
+        let start = scroll.update_tabs(old, a, pitch, height, 0.0);
+        assert!(shown(start, height));
+        let off = scroll.update_tabs(old, a, pitch, height, 300.0);
+        assert!(!shown(off, height));
+        let replacement = scroll.update_tabs(old, b, pitch, height, 300.0);
+        assert!(shown(replacement, height));
+        let off = scroll.update_tabs(old, b, pitch, height, 300.0);
+        assert!(!shown(off, height));
+        let resized = scroll.update_tabs(old, b, pitch, height - pitch, 300.0);
+        assert!(shown(resized, height - pitch));
+
+        // Adjacent app rail states are independent just as the real app-ID
+        // keyed egui temporary storage is: returning A does not inherit B's offset.
+        let mut other = PropertiesRailScroll::default();
+        assert_eq!(other.update_tabs(0, b, pitch, height, 0.0), 0.0);
+        assert_eq!(scroll.update_tabs(old, b, pitch, height - pitch, 0.0), resized);
+    }
 }

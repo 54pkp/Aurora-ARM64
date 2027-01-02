@@ -54,7 +54,12 @@ pub(super) struct Route {
     pub(super) binding: Option<(Menu, Navigation)>,
     denied: bool,
     revoked: bool,
+    // A physical held bit is tracked even while State::send is fenced.
+    // A release is input only when the matching press was actually published
+    // in the same input generation; never promote a pre-map hold on a repeat.
     pressed: u16,
+    published: u16,
+    published_epoch: Option<u64>,
 }
 
 impl Route {
@@ -101,6 +106,7 @@ impl Dispatch<Menu, u64> for State {
         if state.phase != WorkerPhase::Active || state.closed || state.surface_epoch != *epoch {
             return;
         }
+        let publish_epoch = state.input_current().then_some(state.input_epoch);
         let route = &mut state.navigation;
         let Some((current, ticket)) = &route.binding else {
             return;
@@ -123,10 +129,21 @@ impl Dispatch<Menu, u64> for State {
                 };
                 let mask = 1u16 << (code - 1);
                 let pressed = edge == 1;
+                if route.published_epoch != publish_epoch {
+                    route.published = 0;
+                    route.published_epoch = publish_epoch;
+                }
                 if (route.pressed & mask != 0) == pressed {
                     return;
                 }
                 route.pressed ^= mask;
+                if pressed {
+                    if publish_epoch.is_none() { return; }
+                    route.published |= mask;
+                } else {
+                    if route.published & mask == 0 { return; }
+                    route.published &= !mask;
+                }
                 state.send(Message::Input(Event::Key {
                     key,
                     physical_key: None,
@@ -304,6 +321,117 @@ mod tests {
         edge(&mut state, &next, epoch + 1, 6, 1);
         expected(32, Key::Home, true);
         empty();
+    }
+
+    #[test]
+    fn first_painted_frame_retires_unpublished_back_and_axis_contacts() {
+        let epoch = 41;
+        let (conn, queue, registry, menu, mut state, events) = local_navigation_fixture(epoch, 51);
+        let q = queue.handle();
+        let capture = Arc::new(AtomicBool::new(true));
+        let ticket = Navigation::new((1, 42, 3), capture.clone());
+        state.navigation.binding = Some((menu.clone(), ticket.clone()));
+        state.navigation_first_frame_pending = true;
+        let dispatch = |state: &mut State, menu: &Menu, epoch: u64, event: Notice| {
+            <State as Dispatch<Menu, u64>>::event(state, menu, event, &epoch, &conn, &q);
+        };
+        let edge = |state: &mut State, menu: &Menu, epoch: u64, code, down| {
+            dispatch(state, menu, epoch, Notice::Action { code, state: down });
+        };
+        let expected = |input_epoch, key, pressed| {
+            assert!(matches!(events.try_recv().unwrap(),
+                Message::InputStamped(stamp, Event::Key {
+                    key: actual, pressed: down, repeat: false, physical_key: None, modifiers,
+                }) if (stamp, actual, down) == (input_epoch, key, pressed)
+                    && modifiers == Modifiers::NONE));
+        };
+        let empty = || assert!(events.try_recv().is_err(), "unpublished/retired contact escaped");
+
+        dispatch(&mut state, &menu, epoch, Notice::Granted);
+        // B, QAM and a stick direction can be held while the real first-frame
+        // barrier blocks State::send. Never publish a release for a press
+        // that did not reach the current input generation.
+        for code in [1, 5, 7] {
+            edge(&mut state, &menu, epoch, code, 1);
+            edge(&mut state, &menu, epoch, code, 1);
+        }
+        empty();
+        state.navigation_first_frame_pending = false;
+        for code in [1, 5, 7] { edge(&mut state, &menu, epoch, code, 1); }
+        empty();
+        for code in [7, 1, 5] { edge(&mut state, &menu, epoch, code, 0); }
+        empty();
+
+        // Fresh post-neutral B is exactly one logical press, not one for each
+        // active QAM/OSK layer; a second physical tap is a distinct press.
+        for (code, key) in [(1, Key::Escape), (7, Key::ArrowUp), (5, Key::F2), (1, Key::Escape)] {
+            edge(&mut state, &menu, epoch, code, 1);
+            edge(&mut state, &menu, epoch, code, 1);
+            expected(51, key, true);
+            empty();
+            edge(&mut state, &menu, epoch, code, 0);
+            edge(&mut state, &menu, epoch, code, 0);
+            expected(51, key, false);
+            empty();
+        }
+
+        // An actual capture retirement marks the grant historical, not live.
+        // Old B and axis tails cannot reach a replacement controller visit.
+        edge(&mut state, &menu, epoch, 1, 1);
+        expected(51, Key::Escape, true);
+        capture.store(false, Ordering::Release);
+        edge(&mut state, &menu, epoch, 1, 0);
+        edge(&mut state, &menu, epoch, 7, 1);
+        empty();
+        assert!(state.navigation.revoked() && ticket.granted());
+        state.navigation.destroy();
+        state.surface_epoch = epoch + 1;
+        state.input_epoch = 52;
+        let next: Menu = registry.bind(2, 1, &q, epoch + 1);
+        let fresh = Navigation::new((2, 43, 4), Arc::new(AtomicBool::new(true)));
+        state.navigation.binding = Some((next.clone(), fresh));
+        dispatch(&mut state, &next, epoch + 1, Notice::Granted);
+        edge(&mut state, &menu, epoch + 1, 1, 1);
+        edge(&mut state, &next, epoch, 1, 1);
+        edge(&mut state, &next, epoch + 1, 1, 0);
+        edge(&mut state, &next, epoch + 1, 7, 0);
+        empty();
+        edge(&mut state, &next, epoch + 1, 1, 1);
+        edge(&mut state, &next, epoch + 1, 1, 1);
+        edge(&mut state, &next, epoch + 1, 1, 0);
+        expected(52, Key::Escape, true);
+        expected(52, Key::Escape, false);
+        empty();
+    }
+
+    #[test]
+    fn release_cannot_cross_an_unpublished_input_generation() {
+        let epoch = 61;
+        let (conn, queue, _registry, menu, mut state, events) = local_navigation_fixture(epoch, 71);
+        let q = queue.handle();
+        state.navigation.binding = Some((menu.clone(),
+            Navigation::new((1, 42, 3), Arc::new(AtomicBool::new(true)))));
+        let event = |state: &mut State, event: Notice| {
+            <State as Dispatch<Menu, u64>>::event(state, &menu, event, &epoch, &conn, &q);
+        };
+        let edge = |state: &mut State, code, down| event(state, Notice::Action { code, state: down });
+        event(&mut state, Notice::Granted);
+        edge(&mut state, 1, 1);
+        assert!(matches!(events.try_recv().unwrap(), Message::InputStamped(71,
+            Event::Key { key: Key::Escape, pressed: true, .. })));
+        // Defensive same-route input-generation transition. Configure normally
+        // revokes the granted surface; even if the consumer stamp changes
+        // first, an old published key release cannot be relabelled as new.
+        state.input_epoch = 72;
+        edge(&mut state, 1, 0);
+        assert!(events.try_recv().is_err(), "old B release received new input stamp");
+        edge(&mut state, 1, 1);
+        edge(&mut state, 1, 0);
+        assert!(matches!(events.try_recv().unwrap(), Message::InputStamped(72,
+            Event::Key { key: Key::Escape, pressed: true, .. })));
+        assert!(matches!(events.try_recv().unwrap(), Message::InputStamped(72,
+            Event::Key { key: Key::Escape, pressed: false, .. })));
+        assert!(events.try_recv().is_err());
     }
 
     #[test]

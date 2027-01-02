@@ -423,4 +423,156 @@ mod tests {
             assert!(!observed.confirms(&desired), "hidden-field change is not an exact readback");
         }
     }
+
+    // The wire has more flags than selectable categories. Every singular
+    // bool, including the non-editable flags and self evidence, must reject
+    // repeated encoding and non-Boolean values rather than prost last-wins.
+    #[test]
+    fn m50q_email_all_singular_flags_reject_duplicate_and_non_boolean() {
+        let original = fixture();
+        let desired = original.change(EmailOption::WishlistSales, true).unwrap();
+        let mut complete = desired.encode_to_vec();
+        complete.extend_from_slice(&[0xa8, 1, 1]);
+        assert!(decode(&complete).unwrap().confirms(&desired));
+        // Enumerate actual protobuf varints without relying on Flags::decode
+        // (which would otherwise collapse duplicates before our guard).
+        let mut cursor = complete.as_slice();
+        let mut count = 0;
+        let mut tags = Vec::new();
+        while !cursor.is_empty() {
+            let start = cursor;
+            let key = varint(&mut cursor).unwrap();
+            assert_eq!(key & 7, 0);
+            let value = varint(&mut cursor).unwrap();
+            assert!(value <= 1);
+            let consumed = start.len() - cursor.len();
+            let tag = key >> 3;
+            tags.push(tag);
+            let key_len = consumed - 1;
+            for duplicate_value in [value as u8, 1 - value as u8, 2, 127] {
+                let mut duplicated = complete.clone();
+                duplicated.extend_from_slice(&start[..key_len]);
+                duplicated.push(duplicate_value);
+                assert!(decode(&duplicated).is_none(), "accepted trailing tag {tag} value {duplicate_value}");
+                // A duplicate placed before the original is no safer.
+                let mut before = start[..key_len].to_vec();
+                before.push(duplicate_value);
+                before.extend_from_slice(&complete);
+                assert!(decode(&before).is_none(), "accepted leading tag {tag} value {duplicate_value}");
+            }
+            // No existing copy: replace the one value with an unknown enum.
+            for bad in [2, 127] {
+                let mut invalid = complete.clone();
+                let pos = complete.len() - start.len() + key_len;
+                invalid[pos] = bad;
+                assert!(decode(&invalid).is_none(), "accepted non-bool tag {tag}");
+            }
+            count += 1;
+        }
+        tags.sort_unstable();
+        assert_eq!(tags, [2,3,4,5,6,7,8,9,12,13,14,15,16,17,18,19,20,21]);
+        assert_eq!(count, 18);
+        assert_eq!(original.opted_out(EmailOption::WishlistSales), Some(false));
+        assert_eq!(original.opted_out(EmailOption::PartnerMessages), Some(true));
+    }
+
+    #[test]
+    fn m50q_email_unknown_wire_shapes_and_truncations_cannot_confirm_or_retry() {
+        let original = fixture();
+        let desired = original.change(EmailOption::WishlistSales, true).unwrap();
+        let mut full = desired.encode_to_vec();
+        full.extend_from_slice(&[0xa8, 1, 1]);
+        assert!(decode(&full).unwrap().confirms(&desired));
+        // Unknown future tag 22, using each supported opaque payload shape.
+        for extra in [
+            &[0xb0, 1, 127][..],
+            &[0xb1, 1, 0,0,0,0,0,0,0,0][..],
+            &[0xb2, 1, 3, 0xff,0xff,0xff][..],
+            &[0xb5, 1, 0,0,0,0][..],
+        ] {
+            let mut extended = full.clone();
+            extended.extend_from_slice(extra);
+            let observed = decode(&extended).expect("well-formed unknown field is readable, not writable");
+            assert_eq!(observed.opted_out(EmailOption::WishlistSales), Some(true));
+            assert_eq!(observed.opted_out(EmailOption::PartnerMessages), Some(true));
+            assert_eq!(observed.availability(), EmailOptionsAvailability::AdditionalOptionsUnverified);
+            assert!(!observed.confirms(&desired));
+            assert!(observed.change(EmailOption::WishlistSales, false).is_none());
+            assert!(observed.change(EmailOption::PartnerMessages, false).is_none());
+            // For each payload prefix, a key or value ending mid-field is invalid.
+            for n in 1..extra.len() {
+                let mut partial = full.clone();
+                partial.extend_from_slice(&extra[..n]);
+                assert!(decode(&partial).is_none(), "partial extra {extra:?}, {n}");
+            }
+        }
+        for bad in [
+            &[0][..], // zero key
+            &[0xb3, 1][..], // unsupported group
+            &[0xb6, 1][..], // invalid wire
+            &[0xb0, 1, 0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,2][..], // varint overflow
+            &[0xb2, 1, 0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,1][..], // unrepresentable remaining length
+            &[0x0a, 0, 0x0a, 0][..], // duplicate opaque address (no content)
+        ] {
+            let mut invalid = full.clone();
+            invalid.extend_from_slice(bad);
+            assert!(decode(&invalid).is_none(), "malformed payload accepted {bad:?}");
+        }
+        // Retry is explicitly a new complete self GET, not reuse of an
+        // anomalous response or the outbound SET state / ack.
+        assert!(decode(&desired.encode_to_vec()).is_none());
+        assert!(!empty_ack(&full));
+        let fresh = decode(&full).unwrap();
+        let next = fresh.change(EmailOption::PartnerMessages, false).unwrap();
+        let mut expected = desired;
+        expected.partner_messages = Some(false);
+        assert_eq!(next, expected);
+        assert_eq!(original.opted_out(EmailOption::WishlistSales), Some(false));
+        assert_eq!(original.opted_out(EmailOption::PartnerMessages), Some(true));
+    }
+
+    #[test]
+    fn m50q_email_incomplete_hidden_presence_and_payload_bound_fail_closed() {
+        let original = fixture();
+        let desired = original.change(EmailOption::WishlistSales, true).unwrap();
+        // These three flags are known to the wire but not exposed in the UI.
+        for missing in [6_u64, 17, 18] {
+            let mut body = desired.encode_to_vec();
+            body.extend_from_slice(&[0xa8, 1, 1]);
+            let mut cursor = body.as_slice();
+            let mut reduced = Vec::new();
+            while !cursor.is_empty() {
+                let start = cursor;
+                let key = varint(&mut cursor).unwrap();
+                varint(&mut cursor).unwrap();
+                if key >> 3 != missing {
+                    reduced.extend_from_slice(&start[..start.len()-cursor.len()]);
+                }
+            }
+            let observed = decode(&reduced).unwrap();
+            assert_eq!(observed.availability(), EmailOptionsAvailability::Incomplete);
+            assert_eq!(observed.opted_out(EmailOption::WishlistSales), Some(true));
+            assert_eq!(observed.opted_out(EmailOption::PartnerMessages), Some(true));
+            assert!(!observed.confirms(&desired));
+            assert!(observed.change(EmailOption::AllMarketing, true).is_none());
+            assert!(observed.change(EmailOption::PartnerMessages, false).is_none());
+        }
+
+        // A synthetic opaque future record occupying the maximum allowed
+        // message should parse as unverified (not as a writable snapshot).
+        let mut full = desired.encode_to_vec();
+        full.extend_from_slice(&[0xa8,1,1]);
+        let len = MAX_WIRE - full.len() - 5; // two-byte tag, three-byte length
+        assert!((16384..2097152).contains(&len));
+        full.extend_from_slice(&[0xb2,1, (len as u8 & 0x7f) | 0x80, ((len >> 7) as u8 & 0x7f) | 0x80, (len >> 14) as u8]);
+        full.resize(MAX_WIRE, 0);
+        let bounded = decode(&full).unwrap();
+        assert_eq!(bounded.availability(), EmailOptionsAvailability::AdditionalOptionsUnverified);
+        assert!(!bounded.confirms(&desired));
+        // Insert a complete, well-formed unknown varint before the opaque
+        // record; only the message-size guard should reject this shape.
+        full.splice(0..0, [0xb0,1,0]);
+        assert_eq!(full.len(), MAX_WIRE + 3);
+        assert!(decode(&full).is_none());
+    }
 }

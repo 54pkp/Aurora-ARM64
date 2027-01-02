@@ -34,15 +34,8 @@ fn ordered_slots(slots: &[ProfileCustomizationSlot]) -> Vec<&ProfileCustomizatio
     numbered.into_values().flatten().chain(unnumbered).collect()
 }
 
-pub async fn load(conn: &Connection, steam_id: SteamId, language: &str) -> Result<Vec<Showcase>, String> {
-    let r: CPlayerGetProfileCustomizationResponse = conn
-        .call(
-            "Player.GetProfileCustomization#1",
-            &CPlayerGetProfileCustomizationRequest { steamid: Some(steam_id), include_inactive_customizations: Some(false), include_purchased_customizations: Some(false) },
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut list: Vec<Showcase> = r
+fn project_customizations(r: &CPlayerGetProfileCustomizationResponse) -> Vec<Showcase> {
+    r
         .customizations
         .iter()
         .filter(|c| c.active.unwrap_or(true))
@@ -67,7 +60,18 @@ pub async fn load(conn: &Connection, steam_id: SteamId, language: &str) -> Resul
             ..Default::default()
         })
         .filter(|s| s.kind != 0)
-        .collect();
+        .collect()
+}
+
+pub async fn load(conn: &Connection, steam_id: SteamId, language: &str) -> Result<Vec<Showcase>, String> {
+    let r: CPlayerGetProfileCustomizationResponse = conn
+        .call(
+            "Player.GetProfileCustomization#1",
+            &CPlayerGetProfileCustomizationRequest { steamid: Some(steam_id), include_inactive_customizations: Some(false), include_purchased_customizations: Some(false) },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut list = project_customizations(&r);
 
     // Files: screenshots, artwork, workshop items, guides.
     let ids: Vec<u64> = list.iter().flat_map(|s| s.slots.iter().filter_map(|x| x.file.as_ref().map(|f| f.id))).collect::<BTreeSet<_>>().into_iter().collect();
@@ -139,7 +143,9 @@ fn project_showcase_files(list: &mut [Showcase], details: &[PublishedFileDetails
         .collect();
     for s in list {
         let full = matches!(s.kind, kind::ARTWORK | kind::SINGLE_ARTWORK | kind::SCREENSHOTS);
-        let file_layout = full || s.kind == kind::WORKSHOP;
+        // Favorite Guide cards can enrich a bare file ID from the cached profile page,
+        // so explicit denial must retire the ID, not merely omit title or image.
+        let file_layout = full || matches!(s.kind, kind::WORKSHOP | kind::GUIDES);
         let mut seen = BTreeSet::new();
         for slot in &mut s.slots {
             let Some(file) = slot.file.as_mut() else { continue };
@@ -384,7 +390,7 @@ mod file_projection_tests {
     }
     #[test]
     fn unknown_results_are_not_treated_as_denied_and_non_file_showcases_keep_slots() {
-        let mut s = [card(kind::WORKSHOP, &[11, 12]), card(kind::GUIDES, &[13, 13]), card(kind::BADGES, &[14])];
+        let mut s = [card(kind::WORKSHOP, &[11, 12]), card(kind::MY_GUIDES, &[13, 13]), card(kind::BADGES, &[14])];
         project_showcase_files(&mut s, &[detail(12, 20, "", "", ""), detail(13, 9, "", "", "")]);
         assert_eq!(files(&s[0]).iter().map(|f| f.id).collect::<Vec<_>>(), [11, 12]);
         assert_eq!(files(&s[1]).len(), 2);
@@ -434,6 +440,66 @@ mod file_projection_tests {
             assert_eq!(files(&rows[0])[0].image.as_deref(), Some("https://example.test/full?imw=800&ima=fit&impolicy=Letterbox&letterbox=false"));
             assert_eq!(files(&rows[0])[0].title, "same");
             assert!(files(&rows[1])[0].image.is_none());
+        }
+    }
+
+    #[test]
+    fn m50p_denied_guide_slots_cannot_feed_stale_html_after_reorder_or_empty_refresh() {
+        let customization = |active, slots| ProfileCustomization {
+            customization_type: Some(kind::GUIDES), active: Some(active), slots,
+            ..Default::default()
+        };
+        let wire_slot = |position, file| ProfileCustomizationSlot {
+            slot: Some(position), publishedfileid: Some(file),
+            appid: Some(4242), notes: Some("synthetic slot note".into()),
+            ..Default::default()
+        };
+        let good = detail(20, 1, "current guide", "https://example.test/good", "");
+        let denied = detail(10, 15, "private guide", "", "");
+        let removed = detail(30, 9, "removed", "", "");
+        let stale = detail(10, 1, "old private caption", "https://example.test/old", "");
+        let irrelevant = detail(99, 1, "another profile's file", "https://example.test/foreign", "");
+        let transient = detail(40, 20, "temporary", "", "");
+        // Reorder numbered slots, leave a contradictory position, duplicate one
+        // public guide, and simulate stale successful metadata plus authoritative denial.
+        for reverse in [false, true] {
+            let mut slots = vec![wire_slot(4, 20), wire_slot(0, 10), wire_slot(5, 20),
+                wire_slot(1, 30), wire_slot(2, 40), wire_slot(3, 50), wire_slot(3, 51)];
+            let mut details = vec![good.clone(), denied.clone(), stale.clone(), removed.clone(),
+                irrelevant.clone(), transient.clone()];
+            if reverse { slots.reverse(); details.reverse(); }
+            let r = CPlayerGetProfileCustomizationResponse {
+                customizations: vec![customization(false, vec![wire_slot(0, 99)]),
+                    customization(true, slots)], ..Default::default()
+            };
+            let mut list = project_customizations(&r);
+            assert_eq!(list.len(), 1);
+            project_showcase_files(&mut list, &details);
+            // The desktop guide iterator accepts every nonzero file id, including
+            // a blank placeholder; leaving ID 10 or 30 would let stale HTML paint
+            // or navigate to that denied/removed file. Missing detail isn't denial.
+            let f = files(&list[0]);
+            assert_eq!(f.iter().map(|x| x.id).collect::<Vec<_>>(), [40, 20]);
+            assert!(f[0].title.is_empty() && f[0].image.is_none());
+            assert_eq!(f[1].title, "current guide");
+            assert_eq!(list[0].slots[0].notes, "synthetic slot note");
+            assert_eq!(list[0].slots[0].app_id, 4242);
+            // New responses replace the previous roster; stale details alone
+            // cannot create a guide on a hidden, shortened or empty profile.
+            let mut short = project_customizations(&CPlayerGetProfileCustomizationResponse {
+                customizations: vec![customization(true, vec![wire_slot(0, 20)])],
+                ..Default::default()
+            });
+            project_showcase_files(&mut short, &details);
+            assert_eq!(files(&short[0]).iter().map(|f| f.id).collect::<Vec<_>>(), [20]);
+            let mut empty = project_customizations(&CPlayerGetProfileCustomizationResponse {
+                customizations: vec![customization(true, vec![]), customization(false, vec![wire_slot(0, 99)])],
+                ..Default::default()
+            });
+            project_showcase_files(&mut empty, &details);
+            assert_eq!(empty.len(), 1);
+            assert!(files(&empty[0]).is_empty());
+            assert!(project_customizations(&CPlayerGetProfileCustomizationResponse::default()).is_empty());
         }
     }
 }

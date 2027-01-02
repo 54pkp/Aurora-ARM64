@@ -2604,6 +2604,117 @@ mod inventory_write_tests {
     }
 
     #[test]
+    fn m49x_selected_asset_retired_on_empty_refresh_and_scroll_scope_returns() {
+        crate::builtin::with_language(i18n::Lang::English, || {
+            const KEY: (SteamId, AppId, u64) = (90, 730, 2);
+            let gui = egui::Context::default();
+            let theme = Theme::default();
+            ui::theme::install_fonts(&gui);
+            theme.apply(&gui);
+            let local = Default::default();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let client = client::Client::from_sender(tx);
+            let mut registry = extensions::Registry::default();
+            registry.register(Inventory::default());
+            let mut state = client::State::default();
+            state.steam_id = KEY.0;
+            state.apply(&Event::InventoryApps { steam_id: KEY.0, result: Ok(vec![model::InventoryApp {
+                app_id: KEY.1, name: "Synthetic inventory".into(), icon: None,
+                contexts: vec![(2, "Items".into(), 1), (4, "Other page".into(), 1)],
+            }]) });
+            let item = |asset, context, marker: &str, amount| InventoryItem {
+                name: marker.into(), description: vec![(marker.into(), None)],
+                context_id: context, amount, marketable: false, tradable: false, icon: String::new(),
+                ..sample_item(asset)
+            };
+            let snapshot = |context, items: Vec<InventoryItem>| Event::Inventory(model::Inventory {
+                steam_id: KEY.0, app_id: KEY.1, context_id: context,
+                total: items.len() as u32, items, error: None,
+            });
+            state.apply(&snapshot(2, vec![item(41, 2, "Original details", 17)]));
+            // A nonempty sibling page deliberately reuses asset 41.
+            state.apply(&snapshot(4, vec![item(41, 4, "Sibling details", 81)]));
+            registry.navigate("inventory", Some("90/730/@2"));
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut frame = |state: &client::State, registry: &mut extensions::Registry, events| {
+                let mut actions = Vec::new();
+                let mut out = gui.run_ui(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1160.0, 650.0))),
+                    events, ..Default::default()
+                }, |ui| {
+                    let env = extensions::Env { state, local: &local, theme: &theme, zoom: 1.0,
+                        client: &client, actions: &mut actions };
+                    assert!(registry.show_page("inventory", ui, env));
+                });
+                textures.finish(&mut out);
+                assert!(actions.is_empty(), "fresh or stale contact cannot open another extension");
+                let mut text = Vec::new();
+                let mut pending: Vec<_> = out.shapes.iter().map(|s| (&s.shape, s.clip_rect)).collect();
+                while let Some((s, clip)) = pending.pop() {
+                    match s {
+                        egui::Shape::Text(s) if clip.contains(s.pos + s.galley.size() * 0.5) => {
+                            text.push((s.galley.job.text.clone(), s.pos + s.galley.size() * 0.5));
+                        }
+                        egui::Shape::Vec(v) => pending.extend(v.iter().map(|s| (s, clip))),
+                        _ => {}
+                    }
+                }
+                let env = extensions::Env { state, local: &local, theme: &theme, zoom: 1.0,
+                    client: &client, actions: &mut actions };
+                let read = registry.with_ext::<Inventory, _>("inventory", env, |page, ctx| (
+                    page.app, page.selected, page.strip_selected_tile(ctx.state, KEY.0)
+                        .map(|(_, _, item)| item.asset_id),
+                )).unwrap();
+                (text, read)
+            };
+            let primary = |pos, pressed| vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }];
+            let label = |tx: &[(String, egui::Pos2)], name: &str| tx.iter()
+                .find(|(s, _)| s == name).map(|(_, p)| *p);
+            frame(&state, &mut registry, Vec::new());
+            let (before, read) = frame(&state, &mut registry, Vec::new());
+            // The first online frame legitimately requests the owner's directory and listings.
+            // This fixture has a receiving channel but deliberately no actor; verify and drain
+            // exactly those two reads before the stale-contact sequence, never authorize a write.
+            assert!(matches!(rx.try_recv().expect("initial directory read"),
+                Command::LoadInventoryApps { steam_id: 90 }));
+            assert!(matches!(rx.try_recv().expect("initial listings read"),
+                Command::LoadMyListings));
+            assert!(rx.try_recv().is_err(), "no other initial request");
+            assert_eq!(read, (Some((730, 2)), Some(41), Some(41)));
+            assert!(label(&before, "Original details").is_some());
+            let old_hit = label(&before, "×17").expect("old real tile badge");
+            frame(&state, &mut registry, primary(old_hit, true));
+
+            state.apply(&snapshot(2, vec![]));
+            let (empty, read) = frame(&state, &mut registry, Vec::new());
+            assert!(label(&empty, "No items here").is_some());
+            assert!(label(&empty, "Original details").is_none() && label(&empty, "Sibling details").is_none());
+            assert_eq!(read, (Some((730, 2)), None, None));
+
+            // The old physical rectangle is now occupied by a lower asset ID.
+            // Select by Name so initial detail differs from the hovered tile.
+            let env = extensions::Env { state: &state, local: &local, theme: &theme, zoom: 1.0,
+                client: &client, actions: &mut Vec::new() };
+            registry.with_ext::<Inventory, _>("inventory", env, |page, _| page.sort = Sort::Name).unwrap();
+            state.apply(&snapshot(2, vec![
+                item(51, 2, "Alpha details", 19), item(52, 2, "Beta details", 23),
+            ]));
+            let (_, read) = frame(&state, &mut registry, primary(old_hit, false));
+            assert_eq!(read, (Some((730, 2)), Some(51), Some(51)));
+            let (new, _) = frame(&state, &mut registry, Vec::new());
+            let fresh_hit = label(&new, "×23").expect("new real tile");
+            frame(&state, &mut registry, primary(fresh_hit, true));
+            let (_, read) = frame(&state, &mut registry, primary(fresh_hit, false));
+            assert_eq!(read, (Some((730, 2)), Some(52), Some(52)));
+            let (after, _) = frame(&state, &mut registry, Vec::new());
+            assert!(label(&after, "Beta details").is_some() && label(&after, "Sibling details").is_none());
+            assert!(rx.try_recv().is_err(), "no command from stale or fresh nonmarketable/nontradable contacts");
+        });
+    }
+
+    #[test]
     fn controller_rejects_selected_assets_hidden_by_projection_or_account_change() {
         let mut page = Inventory {
             active_account: 90, rendered_owner: 90, app: Some((730, 2)), selected: Some(42),

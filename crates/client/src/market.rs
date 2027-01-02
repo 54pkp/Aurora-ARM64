@@ -1840,10 +1840,32 @@ fn embedded(body: &str, marker: &str) -> Option<Value> {
     serde_json::Deserializer::from_str(&text).into_iter::<Value>().next()?.ok()
 }
 
+// Read-only market row quantities use integer values or correctly grouped
+// comma thousands. A malformed "1,2" must not silently become twelve.
+fn market_row_quantity(v: &Value) -> Option<u64> {
+    if let Some(s) = v.as_str() {
+        let s = s.trim();
+        if s.contains(',') {
+            let mut groups = s.split(',');
+            let first = groups.next()?;
+            if !(1..=3).contains(&first.len()) || !groups.all(|g| g.len() == 3) {
+                return None;
+            }
+        }
+    }
+    num(v)
+}
+
 /// [price, count, price, count, ...] -> pairs, best first as Steam sends them.
+/// Pair before validating: removing a single malformed scalar must never
+/// shift a quantity into the next price column (or vice versa).
 fn ladder(v: Option<&Value>) -> Vec<(u64, u64)> {
-    let nums: Vec<u64> = v.and_then(|x| x.as_array()).map(|a| a.iter().filter_map(num).collect()).unwrap_or_default();
-    nums.chunks(2).filter(|c| c.len() == 2).map(|c| (c[0], c[1])).collect()
+    let Some(values) = v.and_then(Value::as_array) else { return Vec::new() };
+    values.chunks_exact(2).filter_map(|pair| {
+        let price = market_row_quantity(&pair[0])?;
+        let quantity = market_row_quantity(&pair[1])?;
+        (price > 0 && quantity > 0).then_some((price, quantity))
+    }).collect()
 }
 
 // The ordered listing/home/inventory lookup already validated fees against this
@@ -1870,17 +1892,17 @@ fn apply_price_overview(out: &mut model::MarketPrice, v: &Value, currency: i32) 
         );
         return;
     }
-    out.lowest = v
-        .get("lowest_price")
-        .and_then(|s| s.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .map(String::from);
-    out.median = v
-        .get("median_price")
-        .and_then(|s| s.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .map(String::from);
-    out.volume = v.get("volume").and_then(num);
+    // Preserve valid localized server text, but no quote is not a free
+    // listing. A malformed or contradictory currency marker is not a price.
+    let display_price = |key| {
+        v.get(key)
+            .and_then(Value::as_str)
+            .filter(|s| parse_market_money(s, currency).is_some_and(|amount| amount > 0))
+            .map(String::from)
+    };
+    out.lowest = display_price("lowest_price");
+    out.median = display_price("median_price");
+    out.volume = v.get("volume").and_then(market_row_quantity);
 }
 
 fn quote_country(country: &str, currency: i32) -> String {
@@ -1957,8 +1979,8 @@ pub async fn price(web: Option<&Web>, app: AppId, hash_name: &str, currency: i32
         if embedded_object_currency(book) == Some(currency) && matches_request(book, currency) {
             out.highest_buy = book.get("amtMaxBuyOrder").and_then(num).filter(|&v| v > 0);
             out.lowest_sell = book.get("amtMinSellOrder").and_then(num).filter(|&v| v > 0);
-            out.buy_count = book.get("cBuyOrders").and_then(num);
-            out.sell_count = book.get("cSellOrders").and_then(num);
+            out.buy_count = book.get("cBuyOrders").and_then(market_row_quantity);
+            out.sell_count = book.get("cSellOrders").and_then(market_row_quantity);
             out.buy_ladder = ladder(book.get("rgCompactBuyOrders")).into_iter().take(8).collect();
             out.sell_ladder = ladder(book.get("rgCompactSellOrders")).into_iter().take(8).collect();
         } else {
@@ -2018,8 +2040,8 @@ pub async fn price(web: Option<&Web>, app: AppId, hash_name: &str, currency: i32
             if matches_request(&h, currency) {
                 out.highest_buy = h.get("highest_buy_order").and_then(num).filter(|&v| v > 0);
                 out.lowest_sell = h.get("lowest_sell_order").and_then(num).filter(|&v| v > 0);
-                out.buy_count = h.get("buy_order_count").and_then(num);
-                out.sell_count = h.get("sell_order_count").and_then(num);
+                out.buy_count = h.get("buy_order_count").and_then(market_row_quantity);
+                out.sell_count = h.get("sell_order_count").and_then(market_row_quantity);
             } else if !h.is_null() {
                 tracing::debug!(
                     expected_currency = currency,
@@ -4751,6 +4773,51 @@ mod tests {
         let book = super::embedded(page, r#"{\"amtMaxBuyOrder\""#).unwrap();
         assert_eq!(book["cSellOrders"], 51830);
         assert_eq!(super::ladder(book.get("rgCompactSellOrders")), vec![(3, 11059), (4, 25755)]);
+    }
+
+
+    #[test]
+    fn m50q_price_rows_keep_original_pairs_and_reject_phantom_free_rows() {
+        use serde_json::json;
+        assert_eq!(super::ladder(Some(&json!([1,4, 2,null, 3,7, 9]))), vec![(1,4),(3,7)]);
+        assert_eq!(super::ladder(Some(&json!([null,2, 3,4, 0,99, 5,0, "6","1,234", 7,"1,2"]))), vec![(3,4),(6,1234)]);
+        assert!(super::ladder(None).is_empty());
+        assert!(super::ladder(Some(&json!({}))).is_empty());
+        assert!(super::ladder(Some(&json!([0,1,null,3,4]))).is_empty());
+        assert_eq!(super::ladder(Some(&json!([1,"18446744073709551615", 2,"18446744073709551616"]))),vec![(1,u64::MAX)]);
+    }
+
+    #[test]
+    fn m50q_market_overview_uses_only_real_localized_price_and_quantity() {
+        use serde_json::json;
+        for (currency, raw, formatted) in [
+            (1, "$0.01", "$0.01"),
+            (23, "\u{00a5} 0.01", "\u{00a5} 0.01"),
+            (3, "0,01\u{20ac}", "0,01\u{20ac}"),
+            (4, "CHF 0.01", "CHF 0.01"),
+        ] {
+            let mut out=model::MarketPrice {currency, ..Default::default()};
+            super::apply_price_overview(&mut out,&json!({"success":true,"lowest_price":raw,"median_price":raw,"volume":"1,234"}),currency);
+            assert_eq!(out.lowest.as_deref(),Some(raw));
+            assert_eq!(out.median.as_deref(),Some(raw));
+            assert_eq!(out.volume,Some(1234));
+            assert_eq!(super::format_market_amount(1,currency).as_deref(),Some(formatted));
+            for malformed in ["", "not quoted", "$0.00", "0", "1.234.567?", "NaN", "1\n2"] {
+                let mut missing=model::MarketPrice {currency,..Default::default()};
+                super::apply_price_overview(&mut missing,&json!({"success":true,"lowest_price":malformed,"median_price":malformed,"volume":"1,2"}),currency);
+                assert!(missing.lowest.is_none() && missing.median.is_none() && missing.volume.is_none(), "{currency} {malformed}");
+            }
+        }
+        let mut cny=model::MarketPrice {currency:23,..Default::default()};
+        super::apply_price_overview(&mut cny,&json!({"success":1,"lowest_price":"$1.00","median_price":"USD 1.00","volume":0}),23);
+        assert!(cny.lowest.is_none() && cny.median.is_none());
+        assert_eq!(cny.volume,Some(0)); // known zero quantity is not an absent price
+        let mut mismatch=model::MarketPrice {currency:23,..Default::default()};
+        super::apply_price_overview(&mut mismatch,&json!({"success":true,"currency":1,"lowest_price":"\u{00a5} 1.00","volume":5}),23);
+        assert!(mismatch.lowest.is_none() && mismatch.volume.is_none());
+        let mut absent=model::MarketPrice {currency:1,..Default::default()};
+        super::apply_price_overview(&mut absent,&json!({"success":true}),1);
+        assert!(absent.lowest.is_none() && absent.median.is_none() && absent.volume.is_none());
     }
 
     #[test]

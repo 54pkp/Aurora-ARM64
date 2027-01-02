@@ -94,6 +94,33 @@ fn entry_with(
     })
 }
 
+// Both platform adapters retain their acquired guard through every fallible
+// preparation/repair step. Keep the orchestration testable without opening
+// a real executable, abstract socket, library, or container.
+// Returning Err drops a guard acquired by this invocation, not another owner.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn prepare_under_guard<G, P, E>(
+    acquire: impl FnOnce() -> Result<G, E>,
+    prepare: impl FnOnce() -> Result<P, E>,
+) -> Result<(P, G), E> {
+    let guard = acquire()?;
+    let prepared = prepare()?;
+    Ok((prepared, guard))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn run_with_maintenance_leases<L, P, G>(
+    apply: bool,
+    acquire_executable: impl FnOnce(bool) -> std::io::Result<L>,
+    preflight: impl FnOnce(bool) -> std::io::Result<(P, P, G)>,
+    repair: impl FnOnce(&P, &P, bool) -> Result<(usize, usize, usize), String>,
+) -> Result<(usize, usize, usize), String> {
+    let _executable = acquire_executable(true)
+        .map_err(|e| format!("executable lease unavailable: {e}"))?;
+    let (root, lib, _guard) = preflight(apply).map_err(|e| format!("preflight: {e}"))?;
+    repair(&root, &lib, apply).map_err(|e| format!("library: {e}"))
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod arm {
     use std::collections::BTreeSet;
@@ -452,24 +479,32 @@ mod arm {
             ));
         }
         let (uid, home) = user()?;
-        let guard = maintenance_guard(uid)?;
-        let root = home.join(".local/share/Steam");
-        let lib = installed_library(&root, uid)?;
-        if apply && installed_library(&root, uid)? != lib {
-            return Err(invalid("library selection changed"));
-        }
-        require_idle(uid).map_err(|e| io::Error::new(e.kind(), format!("process check: {e}")))?;
+        let ((root, lib), guard) = super::prepare_under_guard(
+            || maintenance_guard(uid),
+            || {
+                let root = home.join(".local/share/Steam");
+                let lib = installed_library(&root, uid)?;
+                if apply && installed_library(&root, uid)? != lib {
+                    return Err(invalid("library selection changed"));
+                }
+                require_idle(uid)
+                    .map_err(|e| io::Error::new(e.kind(), format!("process check: {e}")))?;
+                Ok((root, lib))
+            },
+        )?;
         Ok((root, lib, guard))
     }
 
     pub(super) fn run(apply: bool) -> Result<(usize, usize, usize), String> {
-        let _executable = super::executable_lease(true)
-            .map_err(|e| format!("executable lease unavailable: {e}"))?;
-        let (root, lib, _guard) = preflight(apply).map_err(|e| format!("preflight: {e}"))?;
-        // The backend revalidates app 3029110, installed depot 3029111/GID
-        // 5651209366699977846 and trusted manifest under the shared library lock.
-        client::download::repair_lepton_rootfs(&root, &lib, apply)
-            .map_err(|e| format!("library: {e}"))
+        super::run_with_maintenance_leases(
+            apply,
+            super::executable_lease,
+            preflight,
+            // The backend revalidates app 3029110, installed depot 3029111/GID
+            // 5651209366699977846 and trusted manifest under the shared library lock.
+            |root, lib, apply| client::download::repair_lepton_rootfs(root, lib, apply)
+                .map_err(|e| e.to_string()),
+        )
     }
 
     // Use the workspace parser; unlike the GUI scanner, do not silently skip
@@ -732,6 +767,139 @@ mod tests {
             stderr.is_empty(),
             "no stale failure survives a successful check"
         );
+    }
+
+    // Only a synthetic lease boundary: no real inode, socket, process list,
+    // container, filesystem, service, user account, or network is contacted.
+    struct FixtureLease<'a>(&'a std::cell::Cell<bool>);
+    impl Drop for FixtureLease<'_> {
+        fn drop(&mut self) { self.0.set(false); }
+    }
+    fn fixture_lease(flag: &std::cell::Cell<bool>) -> std::io::Result<FixtureLease<'_>> {
+        if flag.replace(true) {
+            return Err(std::io::Error::other("fixture lease occupied"));
+        }
+        Ok(FixtureLease(flag))
+    }
+
+    #[test]
+    fn m50p_lepton_prepare_failure_and_concurrent_reentry_release_only_owned_leases() {
+        use std::cell::Cell;
+        use std::io;
+        let exe = Cell::new(false);
+        let guard = Cell::new(false);
+        let helper = Cell::new(true);
+        let preparations = Cell::new(0);
+        let backend_calls = Cell::new(0);
+
+        let run = |apply: bool| run_with_maintenance_leases(
+            apply,
+            |exclusive| {
+                assert!(exclusive);
+                fixture_lease(&exe)
+            },
+            |actual_apply| {
+                assert_eq!(actual_apply, apply);
+                preparations.set(preparations.get() + 1);
+                let (paths, lease) = prepare_under_guard(
+                    || fixture_lease(&guard),
+                    || {
+                        assert!(exe.get() && guard.get());
+                        // Launcher is gone, but the real classifier still
+                        // recognises the surviving rootless network helper.
+                        if helper.get() && process::active_command(
+                            b"/usr/bin/pasta.avx2 (deleted)", b"pasta.avx2\0", b"",
+                        ) {
+                            return Err(io::Error::other("process check: related rootless helper active"));
+                        }
+                        Ok(("root-fixture", "library-fixture"))
+                    },
+                )?;
+                Ok((paths.0, paths.1, lease))
+            },
+            |root, library, actual_apply| {
+                assert_eq!((*root, *library, actual_apply), ("root-fixture", "library-fixture", apply));
+                assert!(exe.get() && guard.get(), "both leases must live through repair");
+                backend_calls.set(backend_calls.get() + 1);
+                // A nested invocation happens while this call owns both guards.
+                // It must stop at the exclusive executable lease, not preflight.
+                let denied = run_with_maintenance_leases(
+                    true,
+                    |exclusive| { assert!(exclusive); fixture_lease(&exe) },
+                    |_| -> io::Result<(&str, &str, FixtureLease<'_>)> {
+                        panic!("reentrant maintenance must not enter preflight")
+                    },
+                    |_, _, _| panic!("reentrant maintenance must not enter repair"),
+                ).unwrap_err();
+                assert!(denied.starts_with("executable lease unavailable:"));
+                assert!(exe.get() && guard.get(), "denial may not release an existing owner's leases");
+                Ok((3, 0, 0))
+            },
+        );
+        let (code, stdout, stderr) = run_check(&[CMD], run);
+        assert_eq!(code, Some(1));
+        assert!(stdout.is_empty() && stderr[0].contains("related rootless helper active"));
+        assert_eq!((preparations.get(), backend_calls.get()), (1, 0));
+        assert!(!exe.get() && !guard.get(), "a failed preparation drops both acquired leases");
+
+        helper.set(false);
+        let occupied = fixture_lease(&guard).unwrap();
+        let (code, stdout, stderr) = run_check(&[CMD], run);
+        assert_eq!(code, Some(1));
+        assert!(stdout.is_empty() && stderr[0].contains("fixture lease occupied"));
+        assert!(!exe.get() && guard.get(), "only the newly acquired executable lease is released");
+        assert_eq!(backend_calls.get(), 0);
+        drop(occupied);
+        let (code, stdout, stderr) = run_check(&[CMD], run);
+        assert_eq!(code, Some(0));
+        assert_eq!(stdout, ["lepton app=3029110 mode=check existing=3 added=0 missing=0"]);
+        assert!(stderr.is_empty());
+        assert_eq!((preparations.get(), backend_calls.get()), (3, 1));
+        assert!(!exe.get() && !guard.get());
+    }
+
+    #[test]
+    fn m50p_lepton_cancel_and_ready_repeat_use_fresh_confirmed_request() {
+        use std::cell::Cell;
+        let exe = Cell::new(false);
+        let guard = Cell::new(false);
+        let canceled = Cell::new(true);
+        let calls = Cell::new(0);
+        let run = |apply: bool| run_with_maintenance_leases(
+            apply,
+            |exclusive| { assert!(exclusive); fixture_lease(&exe) },
+            |_| {
+                let ((root, lib), lease) = prepare_under_guard(
+                    || fixture_lease(&guard),
+                    || Ok::<_, std::io::Error>(("root-fixture", "library-fixture")),
+                )?;
+                Ok((root, lib, lease))
+            },
+            |_, _, actual_apply| {
+                assert!(exe.get() && guard.get());
+                assert_eq!(actual_apply, apply);
+                calls.set(calls.get() + 1);
+                if canceled.replace(false) {
+                    Err("fixture canceled before readiness".into())
+                } else { Ok((3, 0, 0)) }
+            },
+        );
+        let (code, stdout, stderr) = run_check(&[CMD, "--apply", "--confirm-app=3029110"], run);
+        assert_eq!(code, Some(1));
+        assert!(stdout.is_empty() && stderr[0].contains("fixture canceled before readiness"));
+        assert!(!exe.get() && !guard.get());
+        let (code, stdout, stderr) = run_check(&[CMD, "--apply"], run);
+        assert_eq!((code, calls.get()), (Some(2), 1));
+        assert!(stdout.is_empty() && stderr == [USAGE]);
+        assert!(!exe.get() && !guard.get());
+        for _ in 0..2 {
+            let (code, stdout, stderr) = run_check(&[CMD, "--apply", "--confirm-app=3029110"], run);
+            assert_eq!(code, Some(0));
+            assert_eq!(stdout, ["lepton app=3029110 mode=apply existing=3 added=0 missing=0"]);
+            assert!(stderr.is_empty());
+            assert!(!exe.get() && !guard.get(), "ready repeats may not retain stale leases");
+        }
+        assert_eq!(calls.get(), 3, "each explicit valid invocation observes fresh backend result");
     }
 
     #[test]

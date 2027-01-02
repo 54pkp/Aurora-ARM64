@@ -4616,6 +4616,43 @@ mod overlay_press_tests {
         assert!(!focus.take_press());
         assert_eq!(focus.current, Some(origin));
     }
+
+    #[test]
+    fn m49x_retired_opener_cannot_confirm_the_nearest_live_neighbor() {
+        let old = Id::new("retired modal opener");
+        let neighbor = Id::new("nearest live row");
+        let default = Id::new("first default row");
+        let bar = Id::new("near bar");
+        let rect = |y| Rect::from_min_size(egui::pos2(20.0, y), egui::vec2(90.0, 40.0));
+        let item = |id, y, place| Item { id, rect: rect(y), place, pointer_rect: None };
+        // Same scene, opener retired under a nested cover. Covered paint
+        // cannot reconcile the old selection. On the first active pass, the
+        // neighbour is closer than the default and must never inherit A.
+        let mut focus = Focus {
+            current: Some(old),
+            by_pointer: true,
+            paused: true,
+            restoring: true,
+            press: true,
+            restore_reveal: Some(old),
+            ring_target: Some((old, rect(100.0), 1.0, None)),
+            last: vec![item(default, 20.0, Place::Page), item(old, 100.0, Place::Page),
+                item(neighbor, 180.0, Place::Page)],
+            items: vec![item(default, 20.0, Place::Page), item(neighbor, 101.0, Place::Page),
+                item(bar, 100.0, Place::Bar)],
+            ..Default::default()
+        };
+        assert!(!focus.end(&[default], bar));
+        assert_eq!(focus.current, Some(old));
+        assert_eq!(focus.restore_reveal, Some(old));
+        focus.paused = false;
+        assert!(focus.end(&[default], bar));
+        assert_eq!(focus.current, Some(neighbor));
+        assert_eq!(focus.restore_reveal, Some(neighbor));
+        assert!(!focus.press, "retired opener edge cannot transfer to neighbour");
+        assert!(!focus.by_pointer);
+        assert!(focus.ring_target.is_none());
+    }
 }
 
 #[cfg(test)]

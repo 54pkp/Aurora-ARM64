@@ -2270,6 +2270,132 @@ pub(super) mod native_drawer {
         }
 
         #[test]
+        fn m50p_discarded_drawer_grade_does_not_own_retained_scope() {
+            let warm = evaluate_color_pipeline_for_scanout(
+                &DisplayColorParams { temperature_k: 4200, ..Default::default() },
+                false, false, false,
+            );
+            let cool = evaluate_color_pipeline_for_scanout(
+                &DisplayColorParams { temperature_k: 8500, ..Default::default() },
+                false, false, false,
+            );
+            let exact_tint = |plan: ColorPassPlan| {
+                let ColorPassPlan::Tier2ViewportOverlay { tint_rgba: [r, g, b, a], .. } = plan
+                    else { panic!("non-neutral SDR plan must offer a visible tint") };
+                assert_ne!(a, 0);
+                Color32::from_rgba_unmultiplied(r, g, b, a)
+            };
+            assert_ne!(exact_tint(warm), exact_tint(cool));
+            let ctx = Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let shell = SpPalette::GREYNEUTRAL_2;
+            let swatch = Color32::from_rgb(57, 103, 141);
+            let sdr = PaintOutput {
+                wake: 9, evidence: Some(known_composited_sdr()),
+                output: Some(ColorOutputIdentity { node: 10, activation: 21 }),
+                ctm: false, hdr_latched: false, direct_latched: false, tint: None,
+            };
+            // Each frame genuinely discards a previously painted pass. The
+            // retained pass changes side/plan, loses the native peer (cover),
+            // then regains it. No hardware or OSK host is invoked in this fixture.
+            for (i, (retained_side, retained_plan, peer)) in [
+                (Side::Qam, cool, true),
+                (Side::Guide, warm, false),
+                (Side::Guide, warm, true),
+            ].into_iter().enumerate() {
+                let mut passes = Vec::new();
+                let mut accepted = Vec::new();
+                let mut output = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(band()),
+                        time: Some(i as f64 + 1.0), ..Default::default() },
+                    |ui| {
+                        let discarded = ui.ctx().current_pass_index() == 0;
+                        let side = if discarded {
+                            match retained_side { Side::Guide => Side::Qam, Side::Qam => Side::Guide }
+                        } else { retained_side };
+                        let plan = if discarded {
+                            if retained_plan == warm { cool } else { warm }
+                        } else { retained_plan };
+                        passes.push((ui.ctx().cumulative_frame_nr(), ui.ctx().cumulative_pass_nr()));
+                        let starts = [PaintStart::begin(ui, side), PaintStart::begin(ui, side)];
+                        let sample = match side {
+                            Side::Guide => {
+                                ui.painter().rect_filled(strip(0., 480.), 0, shell);
+                                pos2(220., 350.)
+                            }
+                            Side::Qam => {
+                                ui.painter().rect_filled(strip(1260., 1328.), 0, shell);
+                                ui.painter().rect_filled(strip(1328., 1920.), 0, shell);
+                                pos2(1450., 350.)
+                            }
+                        };
+                        ui.painter().rect_filled(Rect::from_center_size(sample, vec2(30., 30.)), 0, swatch);
+                        let panels = starts.map(|start| start.and_then(|start| start.finish(ui, band())));
+                        accepted.push(panels.iter().filter(|p| p.is_some()).count());
+                        for panel in panels.into_iter().flatten() {
+                            panel.paint_observed(ui, &plan, sdr.with_plan(&plan), sdr,
+                                discarded || peer, || Some(sdr));
+                        }
+                        if discarded || peer {
+                            // A second painter with its own shape still shares
+                            // the real pass claim, including after late discard.
+                            paint_tier2_color_pass_checked(ui.ctx(), &plan, |a| Some(a.min(MAX_TIER2_TINT_ALPHA)));
+                        }
+                        if discarded { ui.ctx().request_discard("replace provisional drawer grade"); }
+                    },
+                );
+                textures.with_frame(&mut output, |frame, out| {
+                    assert_eq!(passes.len(), 2, "genuine two-pass replay");
+                    assert_eq!(passes[0].0, passes[1].0, "same frame, distinct passes");
+                    assert_ne!(passes[0].1, passes[1].1);
+                    assert_eq!(accepted, vec![2, 2], "both drawer plates proved on each pass");
+                    let meshes = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                        egui::Shape::Mesh(mesh) => Some(mesh),
+                        _ => None,
+                    }).collect::<Vec<_>>();
+                    assert_eq!(meshes.len(), usize::from(peer), "retained grade only: frame {i}");
+                    let tint = exact_tint(retained_plan);
+                    if peer {
+                        assert!(meshes[0].vertices.iter().all(|v| v.color == tint));
+                    }
+                    assert!(!out.shapes.iter().any(|shape|
+                        matches!(&shape.shape, egui::Shape::Rect(r) if r.rect == band() && r.fill != Color32::TRANSPARENT)),
+                        "no second viewport tint");
+                    let primitives = ctx.tessellate(out.shapes.clone(), out.pixels_per_point);
+                    let pixel_at = |p: egui::Pos2| {
+                        let mut pixel = Color32::TRANSPARENT;
+                        for clipped in primitives.iter().filter(|m| m.clip_rect.contains(p)) {
+                            let egui::epaint::Primitive::Mesh(m) = &clipped.primitive else {
+                                panic!("solid software fixture must not contain a callback");
+                            };
+                            for ids in m.indices.chunks_exact(3) {
+                                let [a, b, c] = [ids[0], ids[1], ids[2]].map(|j| m.vertices[j as usize]);
+                                let signs = [(a, b), (b, c), (c, a)].map(|(v, w)|
+                                    (w.pos - v.pos).rot90().dot(p - v.pos));
+                                if signs.iter().all(|v| *v > 0.0) || signs.iter().all(|v| *v < 0.0) {
+                                    let white = egui::epaint::WHITE_UV;
+                                    assert!([a, b, c].iter().all(|v| v.color == a.color && v.uv == white));
+                                    assert_eq!(frame.image(m.texture_id).unwrap().pixels[0], Color32::WHITE);
+                                    pixel = pixel.blend(a.color);
+                                }
+                            }
+                        }
+                        pixel
+                    };
+                    let (sample, outside) = match retained_side {
+                        Side::Guide => (pos2(220., 350.), pos2(1450., 350.)),
+                        Side::Qam => (pos2(1450., 350.), pos2(220., 350.)),
+                    };
+                    for (offset, source) in [(vec2(2.25, 1.75), swatch), (vec2(37.375, 10.875), shell)] {
+                        assert_eq!(pixel_at(sample + offset), if peer { source.blend(tint) } else { source },
+                            "exact premultiplied blend on retained frame {i}");
+                    }
+                    assert_eq!(pixel_at(outside), Color32::TRANSPARENT, "no tint on old drawer or game");
+                });
+            }
+        }
+
+        #[test]
         fn w46_native_drawer_preserves_identity_ctm_and_all_output_vetoes() {
             let warm = DisplayColorParams {
                 temperature_k: 4200,

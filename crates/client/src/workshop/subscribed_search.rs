@@ -699,6 +699,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn m49w_same_query_rebases_after_last_match_removed_despite_valid_late_page() {
+        use SubscribedSearchError as Error;
+        use tokio::sync::oneshot;
+
+        let before = || [
+            Ok(packet(Some(31), Some(0), rows(1..=30, "needle"))),
+            Ok(packet(Some(31), Some(30), rows([31], "needle"))),
+        ];
+        let proof = scan(request("needle", 2), before().into_iter()).await.unwrap();
+        assert_eq!((proof.request_id, proof.total, ids(&proof)), (42, 31, vec![31]));
+
+        let active = Cell::new(42u64);
+        let (entered, ready_to_replace) = oneshot::channel::<()>();
+        let (release, held) = oneshot::channel::<()>();
+        let mut barrier = Some((entered, held));
+        let mut old_sent = Vec::new();
+        let old = search_with(request("needle", 2), || active.get() == 42, |wire| {
+            let page = wire.page();
+            old_sent.push(page);
+            let gate = if page == 2 { barrier.take() } else { None };
+            async move {
+                match page {
+                    1 => before().into_iter().next().unwrap(),
+                    2 => {
+                        let (entered, held) = gate.expect("there is one old page in flight");
+                        entered.send(()).unwrap();
+                        held.await.unwrap();
+                        before().into_iter().nth(1).unwrap()
+                    }
+                    _ => panic!("old scan requested an unproved page"),
+                }
+            }
+        }, ATTEMPT_BUDGET);
+
+        let replacement = async {
+            ready_to_replace.await.unwrap();
+            // Item 31 disappeared. A new nonmatch keeps raw total at 31.
+            // The new snapshot also has a different observed raw order.
+            let after = |page| match page {
+                1 => packet(Some(31), Some(0), rows((1..=30).rev(), "needle")),
+                2 => packet(Some(31), Some(30), rows([32], "unrelated")),
+                _ => panic!("replacement scan went beyond the raw total"),
+            };
+            let mut sent = Vec::new();
+            for (id, wanted) in [(43, 2), (44, 1)] {
+                active.set(id);
+                let seek = SubscribedSearchRequest { request_id: id, ..request("needle", wanted) };
+                let found = search_with(seek, || active.get() == id, |wire| {
+                    let page = wire.page();
+                    sent.push((id, page));
+                    ready(Ok(after(page)))
+                }, ATTEMPT_BUDGET).await.unwrap();
+                assert_eq!((found.request_id, found.total), (id, 30));
+                if wanted == 2 {
+                    assert!(found.items.is_empty());
+                } else {
+                    assert_eq!(ids(&found), (1u64..=30).rev().collect::<Vec<_>>());
+                }
+            }
+            assert_eq!(sent, [(43, 1), (43, 2), (44, 1), (44, 2)]);
+            release.send(()).unwrap();
+        };
+
+        let (late, ()) = tokio::join!(old, replacement);
+        assert_eq!(late.unwrap_err(), Error::Retired);
+        assert_eq!(old_sent, [1, 2]);
+    }
+
+    #[tokio::test]
     async fn m27u_subscribed_search_post_unsubscribe_rebase_and_cross_page_duplicate_guard() {
         // After unsubscribing the 31st match, requesting the old page 2 returns
         // the proven total (30) and an empty slice so the UI rebases to page 1.

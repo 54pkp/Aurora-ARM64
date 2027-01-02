@@ -157,4 +157,69 @@ mod tests {
         memory.suspend();
         assert_eq!(memory.returning(&replacement), None);
     }
+
+    #[test]
+    fn m50p_old_request_cannot_restore_old_choice_after_new_check_projection() {
+        let project = super::super::project_values;
+        let old_rows = project(vec![(7, 1, true), (9, 3, false), (11, 3, false)]).unwrap();
+        let new_rows = project(vec![(7, 1, true), (9, 3, true), (11, 3, false)]).unwrap();
+        let a = Choice::Category(7);
+        let b = Choice::Category(9);
+        let mut memory = ReadbackMemory::default();
+        memory.record(40, old_rows.clone(), Some(a));
+
+        // A new Ready correlation can have identical projected rows (e.g.
+        // rename-only reload, for which private labels aren't in RowModel).
+        // The arriving paint is not a witness for a same-frame Details action.
+        assert!(memory.changed(41, &old_rows), "identical rows must not hide a new request");
+        assert!(!memory.select_detail(41, &old_rows, b));
+        memory.record(41, old_rows.clone(), Some(a));
+        assert!(memory.select_detail(41, &old_rows, b));
+        assert!(!memory.select_detail(40, &old_rows, a));
+
+        memory.suspend(); // a pending edit or recovering read isn't a new Ready
+        assert_eq!(memory.returning(&new_rows), Some(b));
+        assert!(super::super::confirmed_request(42, true, Some((42, true))));
+        memory.record(42, new_rows.clone(), Some(b));
+
+        // Even an otherwise current-looking late completion can't replace
+        // the matching live request, and an old projection can't act on 42.
+        assert!(!super::super::confirmed_request(41, true, Some((42, true))));
+        assert!(!memory.select_detail(41, &new_rows, a));
+        assert!(!memory.select_detail(42, &old_rows, a));
+        assert!(!memory.changed(42, &new_rows));
+        assert_eq!(memory.selected, Some(b));
+        let (_, painted) = memory.last.as_ref().unwrap();
+        assert_eq!(
+            painted.iter().filter(|r| r.checked).map(|r| r.choice).collect::<Vec<_>>(),
+            vec![a, b]
+        );
+    }
+
+    #[test]
+    fn m50p_retired_choice_is_not_restored_by_a_new_id_with_the_same_projection() {
+        let project = super::super::project_values;
+        let a = Choice::Category(7);
+        let b = Choice::Category(9);
+        let before = project(vec![(7, 1, true), (9, 3, true), (11, 3, false)]).unwrap();
+        let successor = project(vec![(7, 1, true), (90, 3, true), (11, 3, false)]).unwrap();
+        let mut memory = ReadbackMemory::default();
+        memory.record(42, before.clone(), Some(a));
+        assert!(memory.select_detail(42, &before, b));
+
+        // A temporary status paint retains the last positive model but
+        // supplies no Details witness. A positive read with 90 at 9's old
+        // position still doesn't authorize 90 or bring 9 back.
+        memory.suspend();
+        memory.record(43, Vec::new(), None);
+        assert_eq!(memory.last.as_ref().unwrap().0, 42);
+        assert!(!memory.select_detail(42, &before, a));
+        assert_eq!(memory.returning(&before), Some(b));
+        assert_eq!(memory.returning(&successor), None, "removed identity has no fallback");
+        memory.record(44, successor.clone(), None);
+        assert!(!memory.select_detail(44, &successor, b));
+        assert!(!memory.select_detail(42, &before, b));
+        memory.suspend();
+        assert_eq!(memory.returning(&before), None);
+    }
 }

@@ -558,6 +558,52 @@ mod tests {
     }
 
     #[test]
+    fn browse_multi_platform_empty_projection_does_not_terminate_source_pagination() {
+        fn card(app_id: AppId, name: &str, platforms: (bool, bool, bool), tags: Vec<u32>) -> QueryItem {
+            QueryItem {
+                app_id, name: name.to_owned(), header: String::new(), capsule: None,
+                price: store::Price::default(), formatted_price: None, formatted_original: None,
+                package_id: None, giftable: false, review_label: None, review_percent: 0,
+                review_score: 0, review_count: 0, platforms, released: 0, tags,
+                coming_soon: false, release_text: String::new(), is_free: false, demo: None,
+                discount_ends: 0,
+            }
+        }
+
+        // These are already ranked, tag-filtered and localized source pages.
+        // Local platform projection must not rewrite the source collections.
+        let first = [card(8, "Alpha", (true, false, false), vec![3, 7]),
+            card(4, "Beta", (false, false, false), vec![3, 7])];
+        let next = [card(5, "Jeu Linux", (false, false, true), vec![3, 7, 11]),
+            card(2, "Jeu Windows", (true, false, false), vec![3, 7]),
+            card(1, "Jeu macOS", (false, true, false), vec![3, 7, 13])];
+        let first_page = || QueryPage { items: first.to_vec(), store_total: Some(3), next_start: Some(48) };
+        let next_page = || QueryPage { items: next.to_vec(), store_total: Some(3), next_start: None };
+        let both = PlatformSelection::default().toggle(2).toggle(1);
+        let empty = filter_query_page(first_page(), both);
+        assert!(empty.items.is_empty());
+        assert_ne!(empty.store_total, Some(0));
+        assert_eq!(empty.store_total, None);
+        assert_eq!(empty.next_start, Some(48));
+
+        let survivors = filter_query_page(next_page(), both);
+        assert_eq!(survivors.items.iter().map(|row| row.app_id).collect::<Vec<_>>(), [5, 1]);
+        assert_eq!(survivors.items[0].name, "Jeu Linux");
+        assert_eq!(survivors.items[0].tags, [3, 7, 11]);
+        assert_eq!(survivors.items[1].name, "Jeu macOS");
+        assert_eq!(survivors.items[1].tags, [3, 7, 13]);
+        assert_eq!(survivors.next_start, None);
+        assert_eq!(survivors.store_total, None);
+
+        let linux_only = filter_query_page(next_page(), both.toggle(1));
+        assert_eq!(linux_only.items.iter().map(|row| row.app_id).collect::<Vec<_>>(), [5]);
+        let cleared = filter_query_page(first_page(), both.toggle(1).toggle(2));
+        assert_eq!(cleared.items.iter().map(|row| row.app_id).collect::<Vec<_>>(), [8, 4]);
+        assert_eq!(cleared.store_total, Some(3));
+        assert_eq!(cleared.next_start, Some(48));
+    }
+
+    #[test]
     fn m47r_deck_rating_is_not_native_linux_and_filter_return_retires_old_home_evidence() {
         use store::SteamDeckCompat;
         let candidates = [41, 23, 88, 37, 59];

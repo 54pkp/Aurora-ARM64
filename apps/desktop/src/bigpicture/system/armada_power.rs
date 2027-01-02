@@ -16,7 +16,7 @@ use std::path::{Component, Path};
 use std::path::PathBuf;
 #[cfg(any(test, target_os = "linux"))]
 use std::process::Command;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -1439,16 +1439,16 @@ pub fn cmd_get_armada_property(property: ArmadaProperty) -> ArgvCommand {
 }
 
 #[cfg(not(test))]
-static LAST_REQUESTED_PROFILE: AtomicU8 = AtomicU8::new(0);
+static LAST_REQUESTED_PROFILE: AtomicU64 = AtomicU64::new(0);
 
 // The production worker and UI share the cache. Synchronous fixtures instead
 // get their own cache so parallel tests cannot overwrite each other's requests.
 #[cfg(test)]
 std::thread_local! {
-    static LAST_REQUESTED_PROFILE: AtomicU8 = const { AtomicU8::new(0) };
+    static LAST_REQUESTED_PROFILE: AtomicU64 = const { AtomicU64::new(0) };
 }
 
-fn with_last_requested_profile<R>(access: impl FnOnce(&AtomicU8) -> R) -> R {
+fn with_last_requested_profile<R>(access: impl FnOnce(&AtomicU64) -> R) -> R {
     #[cfg(not(test))]
     {
         access(&LAST_REQUESTED_PROFILE)
@@ -1459,20 +1459,47 @@ fn with_last_requested_profile<R>(access: impl FnOnce(&AtomicU8) -> R) -> R {
     }
 }
 
-fn record_last_requested_profile(profile: ArmadaPowerProfile) {
+// Low two bits hold the profile code; the remaining bits are a request
+// generation. Updating them together prevents a delayed automatic receipt
+// from replacing a newer explicit request, even if that request has the
+// same value as the previous one.
+const PROFILE_CODE_MASK: u64 = 3;
+
+fn next_profile_word(before: u64, profile: ArmadaPowerProfile) -> u64 {
     let code = match profile {
         ArmadaPowerProfile::Eco => 1,
         ArmadaPowerProfile::Balanced => 2,
         ArmadaPowerProfile::Performance => 3,
     };
-    with_last_requested_profile(|slot| slot.store(code, Ordering::Release));
+    (before & !PROFILE_CODE_MASK).wrapping_add(PROFILE_CODE_MASK + 1) | code
 }
+
+fn record_last_requested_profile(profile: ArmadaPowerProfile) {
+    with_last_requested_profile(|slot| {
+        let _ = slot.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+            |before| Some(next_profile_word(before, profile)));
+    });
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn profile_request_stamp() -> u64 {
+    with_last_requested_profile(|slot| slot.load(Ordering::Acquire))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn record_owned_profile_if_unchanged(stamp: u64, profile: ArmadaPowerProfile) {
+    with_last_requested_profile(|slot| {
+        let _ = slot.compare_exchange(stamp, next_profile_word(stamp, profile),
+            Ordering::AcqRel, Ordering::Acquire);
+    });
+}
+
 
 /// Returns the most recently requested [`ArmadaPowerProfile`] recorded whenever
 /// [`cmd_set_profile`] was built, if any.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(crate) fn last_requested_profile() -> Option<ArmadaPowerProfile> {
-    match with_last_requested_profile(|slot| slot.load(Ordering::Acquire)) {
+    match with_last_requested_profile(|slot| slot.load(Ordering::Acquire)) & PROFILE_CODE_MASK {
         1 => Some(ArmadaPowerProfile::Eco),
         2 => Some(ArmadaPowerProfile::Balanced),
         3 => Some(ArmadaPowerProfile::Performance),
@@ -1704,6 +1731,7 @@ struct ProfileReadbackScope {
 struct TransitionJournal {
     game: Option<u32>,
     generation: u64,
+    request_stamp: u64,
     scope: Option<ProfileReadbackScope>,
     receipt: Option<GamePowerReadout>,
 }
@@ -1714,6 +1742,7 @@ impl TransitionJournal {
         let previous = self.game;
         self.game = game;
         self.generation = self.generation.wrapping_add(1);
+        self.request_stamp = profile_request_stamp();
         self.scope = Some(scope);
         self.receipt = None;
         (previous, self.generation)
@@ -1731,6 +1760,23 @@ impl TransitionJournal {
         // Preserve the worker's ownership and existing restoration decisions;
         // a retired transition no longer supplies a UI observation.
         if self.scope.is_some() { self.receipt = Some(receipt); }
+        true
+    }
+
+    // The caller holds the journal lock throughout receipt and cache
+    // publication. A new game ticket cannot slip between its current check
+    // and the cache update; explicit manual requests use the independent CAS
+    // stamp. Scope retirement still leaves worker/restoration ownership intact.
+    fn publish_current(&mut self, game: Option<u32>, generation: u64,
+        edit_wake: Option<u64>, live_wake: u64, receipt: GamePowerReadout,
+        confirmed: Option<ArmadaPowerProfile>) -> bool {
+        if !self.work_current(game, generation, edit_wake, live_wake) {
+            return false;
+        }
+        if !self.publish(game, generation, receipt) { return false; }
+        if self.scope.is_some() && let Some(profile) = confirmed {
+            record_owned_profile_if_unchanged(self.request_stamp, profile);
+        }
         true
     }
 
@@ -1768,7 +1814,7 @@ impl TransitionJournal {
 
 #[cfg(target_os = "linux")]
 static GAME_TRANSITIONS: std::sync::Mutex<TransitionJournal> = std::sync::Mutex::new(
-    TransitionJournal { game: None, generation: 0, scope: None, receipt: None });
+    TransitionJournal { game: None, generation: 0, request_stamp: 0, scope: None, receipt: None });
 
 #[cfg(target_os = "linux")]
 fn game_profile_wake_epoch() -> u64 {
@@ -1831,10 +1877,9 @@ fn queue_game_power(game: Option<u32>, edit: Option<GameTargets>, revision: u64)
                     let j = GAME_TRANSITIONS.lock().unwrap_or_else(|e| e.into_inner());
                     j.work_current(game, ticket, edit_wake, game_profile_wake_epoch())
                 };
-                let publish = |receipt| {
+                let publish = |receipt, confirmed| {
                     let mut j = GAME_TRANSITIONS.lock().unwrap_or_else(|e| e.into_inner());
-                    j.work_current(game, ticket, edit_wake, game_profile_wake_epoch())
-                        && j.publish(game, ticket, receipt)
+                    j.publish_current(game, ticket, edit_wake, game_profile_wake_epoch(), receipt, confirmed)
                 };
                 if !current() { continue; }
                 let (per_game, global) = edit.unwrap_or_else(|| {
@@ -1869,12 +1914,10 @@ fn queue_game_power(game: Option<u32>, edit: Option<GameTargets>, revision: u64)
                             let requested = if detail == "external_change" { None } else { requested };
                             // Idle plans need no write but still deserve an actual readback, not a default.
                             let active_profile = observed.or_else(live_game_power_profile);
+                            let confirmed = requested.and(observed);
                             if !publish(GamePowerReadout {
                                 requested_profile: requested, active_profile, baseline_profile: baseline,
-                            }) { break; }
-                            if requested.is_some() && let Some(live) = observed && current() {
-                                record_last_requested_profile(live);
-                            }
+                            }, confirmed) { break; }
                             tracing::info!(from_app = ?previous, to_app = ?game, reason = detail, plan = reason, ?requested,
                                 ?active_profile, baseline_profile = ?baseline, remaining_baseline = ?state.pre_game_baseline, "game power transition");
                             break;
@@ -1883,7 +1926,7 @@ fn queue_game_power(game: Option<u32>, edit: Option<GameTargets>, revision: u64)
                             let active_profile = live_game_power_profile();
                             if !publish(GamePowerReadout {
                                 requested_profile: requested, active_profile, baseline_profile: baseline,
-                            }) { break; }
+                            }, None) { break; }
                             tracing::warn!(from_app = ?previous, to_app = ?game, reason = "unconfirmed", plan = reason, detail, ?requested,
                                 ?active_profile, baseline_profile = ?baseline, attempt = attempt + 1,
                                 "game power transition unconfirmed");
@@ -2267,6 +2310,60 @@ mod game_transition_tests {
             true
         }), Ok(("pre_game_restore", Some(P::Balanced))));
         assert_eq!((writes.get(), live.get(), state.pre_game_baseline), (3, P::Balanced, None));
+    }
+
+    #[test]
+    fn m50q_aba_and_manual_request_fence_late_profile_cache_receipts() {
+        use super::{record_last_requested_profile, last_requested_profile,
+            GamePowerReadout, ProfileReadbackScope, TransitionJournal};
+        let mut j = TransitionJournal::default();
+        let issued = std::time::Instant::now();
+        let scope = |revision| ProfileReadbackScope { revision, issued, wake: 3, ac: None };
+        let receipt = |profile| GamePowerReadout {
+            requested_profile: Some(profile), active_profile: Some(profile),
+            baseline_profile: Some(P::Balanced),
+        };
+
+        record_last_requested_profile(P::Balanced);
+        let (_, a) = j.advance(Some(7), scope(1));
+        // A manual request is a newer intent even before a new game ticket.
+        record_last_requested_profile(P::Performance);
+        assert!(j.publish_current(Some(7), a, None, 3, receipt(P::Eco), Some(P::Eco)));
+        assert_eq!(last_requested_profile(), Some(P::Performance));
+        assert_eq!(j.for_game(Some(7), 1, 3, None, issued), Some(receipt(P::Eco)),
+            "measured readout stays independent of the request cache");
+
+        let (_, b) = j.advance(Some(8), scope(2));
+        assert!(j.publish_current(Some(8), b, None, 3, receipt(P::Balanced), Some(P::Balanced)));
+        assert_eq!(last_requested_profile(), Some(P::Balanced));
+        let (_, again) = j.advance(Some(7), scope(3));
+        assert!(!j.publish_current(Some(7), a, None, 3, receipt(P::Eco), Some(P::Eco)));
+        assert!(!j.publish_current(Some(8), b, None, 3, receipt(P::Performance), Some(P::Performance)));
+        assert_eq!(last_requested_profile(), Some(P::Balanced));
+        assert_eq!(j.for_game(Some(7), 3, 3, None, issued), None);
+
+        // Same-value manual selection must still retire the worker's cache
+        // permission. Value equality alone would allow an ABA overwrite.
+        record_last_requested_profile(P::Balanced);
+        assert!(j.publish_current(Some(7), again, Some(3), 3, receipt(P::Eco), Some(P::Eco)));
+        assert_eq!(last_requested_profile(), Some(P::Balanced));
+        assert_eq!(j.for_game(Some(7), 3, 3, None, issued), Some(receipt(P::Eco)));
+        assert!(!j.publish_current(Some(7), again, Some(3), 4, receipt(P::Eco), Some(P::Eco)));
+
+        let (_, same) = j.advance(Some(7), scope(4));
+        j.observe_playing(Some(7), 5);
+        assert!(j.work_current(Some(7), same, None, 3), "only display evidence retires");
+        assert!(j.publish_current(Some(7), same, None, 3, receipt(P::Eco), Some(P::Eco)));
+        assert_eq!(last_requested_profile(), Some(P::Balanced));
+        assert_eq!(j.for_game(Some(7), 5, 3, None, issued), None);
+
+        let (_, exit) = j.advance(None, scope(6));
+        record_last_requested_profile(P::Performance);
+        assert!(j.publish_current(None, exit, None, 3, receipt(P::Balanced), Some(P::Balanced)));
+        assert_eq!(last_requested_profile(), Some(P::Performance), "late exit restore may not relabel a manual selection");
+        let (_, fresh) = j.advance(Some(7), scope(7));
+        assert!(j.publish_current(Some(7), fresh, None, 3, receipt(P::Eco), Some(P::Eco)));
+        assert_eq!(last_requested_profile(), Some(P::Eco), "fresh owned confirmation may update");
     }
 
     #[test]

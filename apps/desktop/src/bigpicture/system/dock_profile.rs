@@ -4217,4 +4217,101 @@ mod tests {
         assert_eq!(typed,disk);
     }
 
+
+    #[test]
+    fn m50p_dock_return_keeps_preference_book_through_ambiguous_reordered_observations() {
+        use serde_json::json;
+        let exact = OutputMode { width: 1920, height: 1080, mhz: 59_940 };
+        let mut source = mode_fixture(7, None, exact, ModePhase::Idle, false);
+        source.remaining_ms = 0;
+        let mut original = observed_dock_fixture(&source, "SYNTH-A");
+        original[0]["hdr"] = true.into();
+        let mut sibling = observed_dock_fixture(&source, "SYNTH-B")[0].clone();
+        sibling["name"] = "HDMI-A-1".into();
+        let panel = json!({"name":"DSI-1","active":true,"power":true,
+            "current_mode":{"width":1080,"height":1920,"refresh":59940},
+            "modes":[{"width":1080,"height":1920,"refresh":59940}]});
+        let parse = |rows: &serde_json::Value| parse_sway_get_outputs_external(&rows.to_string());
+        let mut dock = DockStateMachine::with_defaults();
+        dock.set_active_scaling(ScalingMode::Native);
+        dock.set_preferred_audio_sink("synthetic-panel");
+        let handheld = dock.handheld_plan.clone();
+        // A stale connector-only record must never be adopted by unknown B.
+        dock.reconcile_hotplug(&parse(&original));
+        dock.set_active_scaling(ScalingMode::Stretch);
+        dock.set_preferred_audio_sink("old-connector-only");
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let observed = observed_legacy_mode(exact).unwrap();
+        assert!(dock.select_owned_profile(&parse(&original)[0], &a, observed));
+        dock.set_active_scaling(ScalingMode::Fit);
+        dock.set_preferred_audio_sink("synthetic-A");
+        let preferences = dock.saved_profiles.clone();
+        let mut fence = DockOutputIdentity::new();
+
+        for reversed in [false, true] {
+            let mut rows = vec![original[0].clone(), sibling.clone(), panel.clone()];
+            if reversed { rows.reverse(); }
+            let rows = json!(rows);
+            assert_eq!(dock_scope_after_poll(&mut fence, &source, Some(&rows)), Some(7));
+            show_unowned_dock_plan(&mut dock, &parse(&rows), Some(&rows));
+            assert_eq!(dock.active_plan.connector_id, "DP-1"); // pin previous live route
+            assert_eq!(dock.active_plan.scaling, ScalingMode::Auto);
+            assert_eq!(dock.active_profile_owner(), None);
+            assert_eq!(dock.saved_profiles, preferences);
+            assert_eq!(dock.handheld_plan, handheld);
+            assert!(dock.select_owned_profile(&parse(&rows).into_iter().find(|p| p.connector_id=="DP-1").unwrap(), &a, observed));
+            assert_eq!((dock.active_plan.scaling,dock.active_plan.audio_sink.as_str()), (ScalingMode::Fit,"synthetic-A"));
+        }
+        let mut missing = original[0].clone();
+        missing.as_object_mut().unwrap().remove("serial");
+        let missing = json!([missing, panel]);
+        assert_eq!(dock_scope_after_poll(&mut fence, &source, Some(&missing)), None);
+        show_unowned_dock_plan(&mut dock, &parse(&missing), Some(&missing));
+        assert_eq!(dock.active_plan.connector_id, "DP-1");
+        assert_eq!(dock.active_plan.audio_sink, "hdmi-dp-dp-1");
+        assert_eq!(dock.active_profile_owner(), None);
+        assert_eq!(dock.saved_profiles, preferences);
+
+        // An inactive twin with same connector makes DP ambiguous. The
+        // alternate live display may be shown neutrally, not gain A's profile.
+        let mut twin = original[0].clone();
+        twin["active"] = false.into(); twin["serial"] = "SYNTH-B".into();
+        let ambiguous = json!([original[0], twin, sibling, panel]);
+        assert_eq!(dock_scope_after_poll(&mut fence, &source, Some(&ambiguous)), None);
+        assert!(parse(&ambiguous).iter().all(|row| row.connector_id != "DP-1"));
+        show_unowned_dock_plan(&mut dock, &parse(&ambiguous), Some(&ambiguous));
+        assert_eq!(dock.active_plan.connector_id, "HDMI-A-1");
+        assert_eq!((dock.active_plan.scaling,dock.active_plan.audio_sink.as_str()), (ScalingMode::Auto,"hdmi-dp-hdmi-a-1"));
+        assert_eq!(dock.saved_profiles, preferences);
+        let detached = json!([panel]);
+        assert_eq!(dock_scope_after_poll(&mut fence, &source, Some(&detached)), None);
+        show_unowned_dock_plan(&mut dock, &parse(&detached), Some(&detached));
+        assert_eq!(dock.active_plan.connector_id, HANDHELD_CONNECTOR);
+        assert_eq!(dock.active_plan.display_mode.refresh_hz, 60);
+        assert_eq!(dock.active_plan.scaling, handheld.scaling);
+        assert_eq!(dock.active_plan.audio_sink, handheld.audio_sink);
+        assert_eq!(dock.handheld_plan, handheld); // readback did not persist 60Hz as default
+        assert_eq!(dock.saved_profiles, preferences);
+
+        // A late identical sample after positive departure cannot revive
+        // the old generation. Fresh guardian generation selects A only.
+        assert_eq!(dock_scope_after_poll(&mut fence, &source, Some(&original)), None);
+        let fresh = ModeSnapshot { generation: 8, ..source.clone() };
+        assert_eq!(dock_scope_after_poll(&mut fence, &fresh, Some(&original)), Some(8));
+        assert!(dock.select_owned_profile(&parse(&original)[0], &a, observed));
+        assert_eq!((dock.active_plan.scaling,dock.active_plan.audio_sink.as_str(),dock.active_plan.auto_hdr_preserved),
+            (ScalingMode::Fit,"synthetic-A",true));
+        let mut replaced = observed_dock_fixture(&fresh, "SYNTH-B");
+        replaced[0]["hdr"] = false.into();
+        assert_eq!(dock_scope_after_poll(&mut fence, &fresh, Some(&replaced)), None);
+        let next = ModeSnapshot { generation: 9, ..fresh };
+        assert_eq!(dock_scope_after_poll(&mut fence, &next, Some(&replaced)), Some(9));
+        assert!(dock.select_owned_profile(&parse(&replaced)[0], &b, observed));
+        assert_eq!((dock.active_plan.scaling,dock.active_plan.audio_sink.as_str(),dock.active_plan.auto_hdr_preserved),
+            (ScalingMode::Auto,"hdmi-dp-dp-1",false));
+        assert_eq!(dock.saved_profiles.get(&profile_key("DP-1",Some(&a))),preferences.get(&profile_key("DP-1",Some(&a))));
+        assert_eq!(dock.handheld_plan,handheld);
+        assert!(!ALLOW_USERLAND_DPMS_TOGGLE);
+    }
 }

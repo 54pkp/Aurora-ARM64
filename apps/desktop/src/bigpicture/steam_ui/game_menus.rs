@@ -9021,20 +9021,37 @@ enum LaunchPreviewAction {
 struct PropertiesRailScroll {
     offset: f32,
     anchor: Option<usize>,
+    rows: usize,
+    // ROUTES fixes the order, but capability changes can replace a tab at
+    // the same numeric index and count. Retain membership and anchor identity.
+    scope: Option<(u16, GamePropertiesTab)>,
     height: f32,
     row_h: f32,
 }
 
 impl PropertiesRailScroll {
+    #[cfg(test)]
     fn update(&mut self, anchor: usize, rows: usize, row_h: f32, height: f32, wheel: f32) -> f32 {
+        self.update_scoped(anchor, rows, None, row_h, height, wheel)
+    }
+
+    fn update_tabs(&mut self, anchor: usize, tabs: &[GamePropertiesTab], row_h: f32, height: f32, wheel: f32) -> f32 {
+        let membership = tabs.iter().fold(0_u16, |mask, &tab| mask | (1_u16 << tab as u8));
+        let scope = tabs.get(anchor).copied().map(|tab| (membership, tab));
+        self.update_scoped(anchor, tabs.len(), scope, row_h, height, wheel)
+    }
+
+    fn update_scoped(&mut self, anchor: usize, rows: usize, scope: Option<(u16, GamePropertiesTab)>,
+        row_h: f32, height: f32, wheel: f32) -> f32 {
         let limit = (rows as f32 * row_h - height).max(0.0);
-        let anchor_changed = self.anchor != Some(anchor);
-        // A new rail selection must become visible even if wheel inertia
-        // arrives in the same frame. Wheel-only frames (including the first
-        // one) still scroll without snapping back to the selected row.
-        if wheel != 0.0 && wheel.is_finite() && (!anchor_changed || self.anchor.is_none()) {
+        let reveal_changed = self.anchor != Some(anchor) || self.rows != rows
+            || self.scope != scope || self.height != height || self.row_h != row_h;
+        // Reveal any new selection or layout/capability context even when a
+        // wheel sample arrives in the same frame. Wheel-only frames (including
+        // the first one) still scroll without snapping back to the selected row.
+        if wheel != 0.0 && wheel.is_finite() && (!reveal_changed || self.anchor.is_none()) {
             self.offset -= wheel;
-        } else if anchor_changed || self.height != height || self.row_h != row_h {
+        } else if reveal_changed {
             // Reveal just enough to show the selected tab. If even one row does
             // not fit, align its top; do not reduce its logical hit target.
             let top = anchor as f32 * row_h;
@@ -9045,6 +9062,8 @@ impl PropertiesRailScroll {
             self.offset = self.offset.clamp((top - slack).max(0.0), top);
         }
         self.anchor = Some(anchor);
+        self.rows = rows;
+        self.scope = scope;
         self.height = height;
         self.row_h = row_h;
         self.offset = self.offset.clamp(0.0, limit);
@@ -9149,7 +9168,7 @@ fn paint_properties_left_rail(
     };
     let scroll_id = ui.make_persistent_id(("sp-properties-rail-scroll", app_id));
     let offset = ui.ctx().data_mut(|d| {
-        d.get_temp_mut_or_default::<PropertiesRailScroll>(scroll_id).update(anchor, tabs.len(), row_h, avail_h, wheel)
+        d.get_temp_mut_or_default::<PropertiesRailScroll>(scroll_id).update_tabs(anchor, tabs, row_h, avail_h, wheel)
     });
     // Neither the pointer nor a scrolling row may cover the fixed game title.
     let nav_p = nav_p.with_clip_rect(clip);

@@ -1337,6 +1337,103 @@ pub(super) mod inventory {
             }
         }
 
+
+        #[test]
+        fn m50q_add_cta_scale_reflow_retires_old_contact_before_fresh_action() {
+            use crate::bigpicture::settings::dropdowns::{W21BodyActivation as Act, W21BodyInput};
+            use egui::{Event, Modifiers, PointerButton, RawInput, Sense};
+            let id = controller_calibration_row_id(ADD);
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = Rect::from_min_size(pos2(0., 0.), vec2(880., 360.));
+            let old = Rect::from_min_size(pos2(240., 45.), vec2(600., 90.));
+            let new = Rect::from_min_size(old.min, vec2(600., 158.));
+            let before = gap18_add_inventory_field(old, 1.0, None, 46.).unwrap().button;
+            let after = gap18_add_inventory_field(new, 1.5, None, 88.).unwrap().button;
+            // The pressed pixel stays in both faces: neither exit nor a new row ID
+            // explains rejection. Only the changed measured geometry retires it.
+            let at = before.intersect(after).center();
+            assert!(before.contains(at) && after.contains(at) && before != after);
+            let press = |pressed| Event::PointerButton {
+                pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            };
+            let mut tick = 1.;
+            let mut frame = |row, target, active, confirm, events| {
+                tick += 1. / 60.;
+                let mut observed = None;
+                let mut out = ctx.run_ui(RawInput {
+                    screen_rect: Some(screen), focused: true, time: Some(tick),
+                    events, ..Default::default()
+                }, |ui| {
+                    let response = ui.interact(row, id, Sense::click());
+                    let hit = Hit { focused: true, activated: confirm, glow: 1.,
+                        response: Some(response) };
+                    let body = W21BodyInput { native: true, active, scrolling: false,
+                        direction: None, clip: screen, reveal: std::cell::Cell::new(None) };
+                    observed = Some(gap18_add_inventory_activation(&body, ui, id, &hit, row, Some(target)));
+                });
+                textures.finish(&mut out);
+                observed.unwrap()
+            };
+            assert_eq!(frame(old, before, true, false, vec![Event::PointerMoved(at)]), Act::None);
+            assert_eq!(frame(old, before, true, false, vec![press(true)]), Act::None);
+            assert_eq!(frame(new, after, true, false, vec![]), Act::None);
+            assert_eq!(frame(new, after, true, false, vec![press(false)]), Act::None);
+            assert_eq!(frame(new, after, true, false, vec![]), Act::None);
+            assert_eq!(frame(new, after, true, false, vec![press(true)]), Act::None);
+            assert_eq!(frame(new, after, true, false, vec![press(false)]), Act::Pointer);
+            assert_eq!(frame(new, after, true, true, vec![]), Act::Confirm);
+        }
+
+
+        #[test]
+        fn m50q_advanced_listed_back_closes_only_the_current_sheet_then_parent() {
+            // The controller repeat menu has a real semantic role; the step
+            // fixture deliberately panics if any preference write is attempted.
+            for (width, scale) in [(560.0, 1.0), (440.0, 1.5)] {
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut bp = root();
+                bp.settings.last_row_index = Some(2);
+                bp.scroller("rows").pos = 31.;
+                bp.scroller("rows").target = 43.;
+                enter(&mut bp);
+                apply_controller_calibration_transition(&mut bp);
+                let row = controller_calibration_row_id("ctrl-repeat");
+                bp.focus.current = Some(row);
+                let screen = Rect::from_min_size(pos2(0., 0.), vec2(width, 360.));
+                let mut out = ctx.run_ui(egui::RawInput {
+                    focused: true, screen_rect: Some(screen), time: Some(1.),
+                    ..Default::default()
+                }, |ui| {
+                    let step = menu_step(["Slow", "Medium", "Fast"], Some(1),
+                        |_,_,_,_| panic!("Back must not persist repeat speed"));
+                    route_listed_setting_row(&mut bp, &ctx, row, "Held button repeat",
+                        "Medium", true, true, step);
+                    let _ = bp.settings.listed_dropdown.draw(ui, screen, scale,
+                        &SettingsDropdownFrame::default(), None);
+                });
+                textures.finish(&mut out);
+                assert!(bp.settings.listed_dropdown.is_open());
+                assert!(bp.settings.gap18_advanced_parent.is_some());
+                assert!(consume_active_settings_back(&mut bp));
+                assert!(!bp.settings.listed_dropdown.is_open());
+                assert!(bp.settings.gap18_advanced_parent.is_some());
+                assert_eq!(bp.focus.current, Some(row));
+                let mut out = ctx.run_ui(egui::RawInput {
+                    focused: true, screen_rect: Some(screen), time: Some(2.),
+                    ..Default::default()
+                }, |_| {});
+                textures.finish(&mut out);
+                assert!(consume_active_settings_back(&mut bp));
+                apply_controller_calibration_transition(&mut bp);
+                assert!(bp.settings.gap18_advanced_parent.is_none());
+                assert_eq!(bp.focus.current, Some(controller_calibration_row_id(ADVANCED)));
+                assert_eq!(bp.settings.last_row_index, Some(2));
+                assert_eq!((bp.scroller("rows").pos, bp.scroller("rows").target), (31.,43.));
+            }
+        }
+
         #[test]
         fn w52_add_controller_native_body_accepts_a_or_fresh_touch_at_each_scale() {
             use crate::bigpicture::settings::dropdowns::{W21BodyActivation, W21BodyInput};

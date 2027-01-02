@@ -15459,38 +15459,17 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
 
                     // Left section rail (7 ControllerBindingSections, >= 44px touch floor)
                     let rail_rect = layout.section_rail;
-                    let rail_items = steam_skin_controller::compute_section_rail_rects(
-                        rail_rect,
-                        picker.steam_section,
-                        None,
-                        s,
-                    );
-                    let mut focused_section = None;
-                    for (idx, (sec, item_rect)) in rail_items.into_iter().enumerate() {
-                        let hit = bp.focus.item(
-                            ui,
-                            Id::unique(("bp-steam-ctrl-sec", scope.owner, id, scope.opened, epoch, idx)),
-                            item_rect,
-                            ui.clip_rect(),
-                            Place::Page,
-                        );
-                        if hit.focused {
-                            focused_section = Some(sec);
-                            bp.focus.hide_ring();
-                        }
-                        if ready && hit.activated {
-                            picker.steam_section = sec;
-                            ui.ctx().request_repaint();
-                        }
+                    let rail_state = Id::unique(("bp-steam-ctrl-rail-anchor", scope.owner, id, scope.opened, epoch));
+                    let rail_id = |section: ControllerBindingSection| {
+                        Id::unique(("bp-steam-ctrl-sec", scope.owner, id, scope.opened, epoch, section.index()))
+                    };
+                    if let Some(section) = steam_skin_controller::controller_section_rail_interactive(
+                        ui, &mut bp.focus, rail_rect, picker.steam_section, rail_state, rail_id,
+                        ready, i18n::language(), s,
+                    ) {
+                        picker.steam_section = section;
+                        ui.ctx().request_repaint();
                     }
-                    steam_skin_controller::paint_controller_section_rail(
-                        ui.painter(),
-                        rail_rect,
-                        picker.steam_section,
-                        focused_section,
-                        i18n::language(),
-                        s,
-                    );
 
                     // Gyro unsupported warning banner (when target has no native gyro)
                     if let Some(banner_rect) = layout.gyro_banner_rect(spec.gyro_supported) {

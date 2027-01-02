@@ -9903,6 +9903,90 @@ mod w28_qam_master_output_tests {
     }
 
     #[test]
+    fn m49w_qam_volume_failed_write_switch_and_reverse_use_verified_levels() {
+        use std::sync::atomic::AtomicBool;
+
+        let now = Instant::now();
+        let invocation = Arc::new(AtomicBool::new(true));
+        let route_a = Arc::new(AtomicBool::new(true));
+        let route_b = Arc::new(AtomicBool::new(true));
+        let ticket = |id, generation, index, route: &Arc<AtomicBool>, before, volume| {
+            let out = output(index);
+            Request::QamOutput {
+                ticket: QamOutputTicket {
+                    key: QamOutputKey {
+                        id,
+                        invocation: 1,
+                        route: generation,
+                        from: out.clone(),
+                        to: out.clone(),
+                    },
+                    invocation: invocation.clone(),
+                    route: route.clone(),
+                    deadline: now + Duration::from_secs(1),
+                    before: Some(before),
+                    pulse_switch: None,
+                },
+                action: Box::new(Request::Levels {
+                    target: out.target,
+                    volume: Some(audio_mixer::clamp_volume_to_ceiling(volume, 72).min(100)),
+                    mute: false,
+                }),
+            }
+        };
+        let run = |request: &Request, backend: &mut Fake| {
+            let Request::QamOutput { ticket, .. } = request else { panic!("expected scoped request") };
+            let (readback, ok) = adjust_audio(backend, request, ticket.before.is_some_and(|(_, muted)| muted), &|| ticket.live(now));
+            (ticket.outcome(now, ok, readback.as_ref()), readback.unwrap())
+        };
+
+        let first = ticket(1, 10, 1, &route_a, (25, true), 99);
+        let mut backend = Fake {
+            reads: [snapshot(1, 25, true), snapshot(1, 72, true)].into(),
+            ..Default::default()
+        };
+        let (receipt, actual) = run(&first, &mut backend);
+        // A matching read alone must not turn an explicitly failed write into success.
+        assert_eq!(receipt, QamOutputOutcome::Unconfirmed);
+        assert_eq!((actual.current.target, actual.volume, actual.muted), (output(1).target, 72, true));
+        assert_eq!(backend.volumes, [(output(1).target, 72)]);
+
+        backend.accept = true;
+        assert_eq!(output(1).label, output(2).label);
+        let old_retry = ticket(2, 10, 1, &route_a, (72, true), 28);
+        backend.reads.push_back(snapshot(2, 72, true));
+        let (receipt, actual) = run(&old_retry, &mut backend);
+        assert_eq!(receipt, QamOutputOutcome::Unconfirmed);
+        assert_eq!((actual.current.target, actual.volume, actual.muted), (output(2).target, 72, true));
+        assert_eq!(backend.volumes.len(), 1);
+
+        route_a.store(false, Ordering::Release);
+        backend.reads.push_back(snapshot(2, 72, true));
+        assert_eq!(run(&old_retry, &mut backend).0, QamOutputOutcome::Stale);
+        assert_eq!(backend.volumes.len(), 1);
+
+        let down = ticket(3, 11, 2, &route_b, (72, true), 28);
+        backend.reads.extend([snapshot(2, 72, true), snapshot(2, 28, true)]);
+        let (receipt, actual) = run(&down, &mut backend);
+        assert_eq!(receipt, QamOutputOutcome::Confirmed);
+        assert_eq!((actual.current.target, actual.volume, actual.muted), (output(2).target, 28, true));
+
+        let up_from_old_frame = ticket(4, 11, 2, &route_b, (72, true), 100);
+        backend.reads.push_back(snapshot(2, 28, true));
+        assert_eq!(run(&up_from_old_frame, &mut backend).0, QamOutputOutcome::Unconfirmed);
+        assert_eq!(backend.volumes.len(), 2);
+
+        let up = ticket(5, 11, 2, &route_b, (actual.volume, actual.muted), 100);
+        backend.reads.extend([snapshot(2, 28, true), snapshot(2, 72, true)]);
+        let (receipt, actual) = run(&up, &mut backend);
+        assert_eq!(receipt, QamOutputOutcome::Confirmed);
+        assert_eq!((actual.current.target, actual.volume, actual.muted), (output(2).target, 72, true));
+        assert_eq!(backend.volumes, [(output(1).target, 72), (output(2).target, 28), (output(2).target, 72)]);
+        assert!(backend.reads.is_empty());
+        assert!(backend.selections.is_empty());
+    }
+
+    #[test]
     fn w28_qam_output_volume_before_mute_race_writes_nothing_and_reports_observed() {
         let mut s = state();
         let out = output(1);

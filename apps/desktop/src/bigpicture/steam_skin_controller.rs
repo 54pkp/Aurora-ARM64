@@ -785,6 +785,23 @@ pub(crate) fn paint_controller_section_rail(
     lang: Lang,
     scale: f32,
 ) {
+    let items = compute_section_rail_rects(rect, active_section, focused_section, scale);
+    paint_controller_section_rail_items(
+        painter, rect, &items, active_section, focused_section, lang, scale,
+    );
+}
+
+/// Paint the exact map already used for focus registration. A newly focused
+/// or activated item changes its ink, not the hit geometry of this pass.
+fn paint_controller_section_rail_items(
+    painter: &Painter,
+    rect: Rect,
+    items: &[(ControllerBindingSection, Rect)],
+    active_section: ControllerBindingSection,
+    focused_section: Option<ControllerBindingSection>,
+    lang: Lang,
+    scale: f32,
+) {
     if !rect_is_valid(rect) {
         return;
     }
@@ -796,10 +813,9 @@ pub(crate) fn paint_controller_section_rail(
         Stroke::new(1.0, SP_BORDER),
     );
 
-    let items = compute_section_rail_rects(rect, active_section, focused_section, s);
     let clipped = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
 
-    for (section, item_rect) in items {
+    for &(section, item_rect) in items {
         if !rect_is_valid(item_rect) || item_rect.bottom() < rect.top() || item_rect.top() > rect.bottom() {
             continue;
         }
@@ -845,6 +861,82 @@ pub(crate) fn paint_controller_section_rail(
             max_w,
         );
     }
+}
+
+/// Per-visit scroll anchor. Hover may change the logical focus but must not
+/// move the registered rows beneath a mouse/touch down or up. An actual
+/// directional/restore move or committed section change may reveal a new row.
+#[derive(Clone, Copy)]
+struct ControllerRailAnchor {
+    active: ControllerBindingSection,
+    anchor: ControllerBindingSection,
+    focused: Option<ControllerBindingSection>,
+}
+
+impl ControllerRailAnchor {
+    fn update(
+        previous: Option<Self>,
+        active: ControllerBindingSection,
+        focused: Option<ControllerBindingSection>,
+        moved: bool,
+        pointer_focus: bool,
+    ) -> Self {
+        let controller_changed = !pointer_focus && focused.is_some()
+            && (moved || previous.is_some_and(|prior| prior.focused != focused));
+        let anchor = if controller_changed {
+            focused.unwrap_or(active)
+        } else if let Some(previous) = previous {
+            if previous.active != active { active } else { previous.anchor }
+        } else {
+            focused.unwrap_or(active)
+        };
+        Self { active, anchor, focused }
+    }
+}
+
+/// Compact/accessibility editor rail: one anchor, one geometry map and one
+/// clipped registration/paint pass. The visit-scoped IDs stay caller-owned.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn controller_section_rail_interactive(
+    ui: &egui::Ui,
+    focus: &mut super::focus::Focus,
+    rect: Rect,
+    active: ControllerBindingSection,
+    state_key: egui::Id,
+    id_for: impl Fn(ControllerBindingSection) -> egui::Id,
+    ready: bool,
+    lang: Lang,
+    scale: f32,
+) -> Option<ControllerBindingSection> {
+    use super::focus::Place;
+    let key = state_key.with(ui.ctx().viewport_id());
+    let prior = ui.ctx().data(|d| d.get_temp::<ControllerRailAnchor>(key));
+    let before = ControllerBindingSection::ALL.into_iter()
+        .find(|&section| focus.current == Some(id_for(section)));
+    let anchor = ControllerRailAnchor::update(prior, active, before, focus.moved, focus.by_pointer);
+    if ui.is_enabled() && ui.is_visible() {
+        ui.ctx().data_mut(|d| d.insert_temp(key, anchor));
+    }
+    let items = compute_section_rail_rects(rect, active, Some(anchor.anchor), scale);
+    let clip = rect.intersect(ui.clip_rect());
+    let mut focused = None;
+    let mut selected = None;
+    for &(section, item_rect) in &items {
+        // Keep the offscreen logical rows available to direction navigation,
+        // while their pointer targets are clipped exactly like their paint.
+        let hit = focus.item(ui, id_for(section), item_rect, clip, Place::Page);
+        if hit.focused {
+            focused = Some(section);
+            focus.hide_ring();
+        }
+        if ready && hit.activated && !focus.moved && item_rect.intersect(clip).is_positive() {
+            selected = Some(section);
+        }
+    }
+    paint_controller_section_rail_items(
+        ui.painter(), rect, &items, selected.unwrap_or(active), focused, lang, scale,
+    );
+    selected
 }
 
 /// Paints one 50px binding row inside the right `#141a21` pane:
@@ -1990,4 +2082,161 @@ mod tests {
             }
         });
     }
+
+    #[test]
+    fn m50p_compact_rail_shared_map_and_fresh_touch_after_controller_navigation() {
+        use crate::bigpicture::focus::{Dir, Focus, Place};
+        use egui::{Event, Id, Modifiers, PointerButton, RawInput, TouchDeviceId, TouchId, TouchPhase};
+        use ControllerBindingSection::*;
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        // The actual compact caller's four-row minimum at 75% gives a
+        // 270pt rail, overflowing seven 44pt controls plus gaps and padding.
+        let scale = 0.75;
+        let panel = Rect::from_min_size(pos2(20.0, 30.0), vec2(760.0, 360.0));
+        let rail = compute_controller_layout(panel, scale).section_rail;
+        let id = |section: ControllerBindingSection| Id::unique(("m50p-compact", section.index()));
+        let key = Id::unique("m50p-rail-visit");
+        let mut focus = Focus::default();
+        focus.current = Some(id(Buttons));
+
+        let mut live = None;
+        for frame in 0..7 {
+            let dir = (frame > 0 && frame < 6).then_some(Dir::Down);
+            let mut selected = None;
+            let mut registered = None;
+            let mut out = ctx.run_ui(RawInput {
+                screen_rect: Some(screen), time: Some(1.0 + frame as f64 * 0.1), ..Default::default()
+            }, |ui| {
+                focus.begin(ui, dir, false);
+                selected = controller_section_rail_interactive(
+                    ui, &mut focus, rail, Buttons, key, id, true, Lang::English, scale,
+                );
+                registered = focus.focused().map(|(rect, place)| {
+                    assert_eq!(place, Place::Page);
+                    rect
+                });
+            });
+            textures.finish(&mut out);
+            assert_eq!(selected, None);
+            let current = out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Rect(r) if r.fill == SP_FOCUS_FILL => Some((r.rect, s.clip_rect)),
+                _ => None,
+            }).expect("actual focused rail face");
+            assert_eq!(Some(current.0), registered, "paint and registered controller target must use one map");
+            assert_eq!(current.1, rail.intersect(screen));
+            if frame >= 5 {
+                assert_eq!(focus.current, Some(id(Gyro)));
+                assert!(rail.contains_rect(current.0));
+                let hit = ctx.read_response(id(Gyro)).expect("actual Gyro response");
+                assert_eq!(hit.interact_rect, current.0);
+                live = Some(current.0.center());
+            }
+        }
+
+        let target = live.unwrap();
+        let pointer = |pressed| Event::PointerButton { pos: target, button: PointerButton::Primary,
+            pressed, modifiers: Modifiers::NONE };
+        let touch = |phase| Event::Touch { device_id: TouchDeviceId(7), id: TouchId(1),
+            phase, pos: target, force: None };
+        // A fresh touch after the controller move uses the same revealed map.
+        // The hover/press does not re-anchor the rail beneath the contact.
+        for (frame, events, expected) in [
+            (7, vec![touch(TouchPhase::Start), Event::PointerMoved(target), pointer(true)], None),
+            (8, vec![touch(TouchPhase::End), pointer(false)], Some(Gyro)),
+        ] {
+            let mut chosen = None;
+            let mut out = ctx.run_ui(RawInput {
+                screen_rect: Some(screen), time: Some(1.0 + frame as f64 * 0.1), events,
+                ..Default::default()
+            }, |ui| {
+                focus.begin(ui, None, false);
+                chosen = controller_section_rail_interactive(
+                    ui, &mut focus, rail, Buttons, key, id, true, Lang::English, scale,
+                );
+            });
+            textures.finish(&mut out);
+            assert_eq!(chosen, expected);
+        }
+    }
+
+    #[test]
+    fn m50p_compact_hover_stays_on_the_shared_map_and_hidden_rows_have_no_pointer_hit() {
+        use crate::bigpicture::focus::Focus;
+        use egui::{Event, Id, Modifiers, PointerButton, RawInput};
+        use ControllerBindingSection::*;
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let rail = compute_controller_layout(
+            Rect::from_min_size(pos2(20.0, 30.0), vec2(760.0, 360.0)), 0.75,
+        ).section_rail;
+        let id = |section: ControllerBindingSection| Id::unique(("m50p-pointer", section.index()));
+        let key = Id::unique("m50p-pointer-visit");
+        let items = compute_section_rail_rects(rail, Buttons, Some(Gyro), 0.75);
+        let j = items[Joysticks.index()].1;
+        let target = j.center();
+        let pointer = |pressed| Event::PointerButton { pos: target, button: PointerButton::Primary,
+            pressed, modifiers: Modifiers::NONE };
+        let mut focus = Focus::default();
+        focus.current = Some(id(Gyro));
+        let mut active = Buttons;
+
+        for (time, events, expected) in [
+            (1.0, vec![Event::PointerMoved(pos2(8.0, 8.0))], None),
+            (2.0, vec![Event::PointerMoved(target)], None),
+            (2.1, vec![pointer(true)], None),
+            (2.2, vec![pointer(false)], Some(Joysticks)),
+        ] {
+            let mut chosen = None;
+            let mut out = ctx.run_ui(RawInput {
+                screen_rect: Some(screen), time: Some(time), events, ..Default::default()
+            }, |ui| {
+                focus.begin(ui, None, false);
+                chosen = controller_section_rail_interactive(
+                    ui, &mut focus, rail, active, key, id, true, Lang::English, 0.75,
+                );
+            });
+            textures.finish(&mut out);
+            assert_eq!(chosen, expected);
+            assert!(ctx.read_response(id(Buttons)).is_none(),
+                "fully clipped retired row is not a touch target");
+            assert_eq!(ctx.read_response(id(Joysticks)).unwrap().interact_rect, j,
+                "hover/down/up cannot move the registered row underneath the contact");
+            if time >= 2.0 {
+                let focused = out.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Rect(r) if r.fill == SP_FOCUS_FILL => Some(r.rect),
+                    _ => None,
+                });
+                assert_eq!(focused, Some(j), "the newly hovered white face cannot re-scroll in this pass");
+                assert_eq!(focus.current, Some(id(Joysticks)));
+            }
+            if let Some(section) = chosen { active = section; }
+        }
+        assert_eq!(active, Joysticks);
+        // A held/covered owner's confirm cannot claim an action with ready=false.
+        // The following independent neutral and fresh confirm can reach the row.
+        for (time, ready, press, expected) in [
+            (2.3, false, true, None), (2.4, true, false, None),
+            (2.5, true, true, Some(Joysticks)),
+        ] {
+            let mut chosen = None;
+            let mut out = ctx.run_ui(RawInput {
+                screen_rect: Some(screen), time: Some(time), ..Default::default()
+            }, |ui| {
+                focus.begin(ui, None, press);
+                chosen = controller_section_rail_interactive(
+                    ui, &mut focus, rail, active, key, id, ready, Lang::English, 0.75,
+                );
+            });
+            textures.finish(&mut out);
+            assert_eq!(chosen, expected);
+        }
+    }
+
 }

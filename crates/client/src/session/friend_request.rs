@@ -164,13 +164,20 @@ impl FriendRequestAction {
     }
 }
 
+// Preserve the command's original immutable receipt separately from the
+// last observed peer witness which still cannot authorize another attempt.
+struct Attempt {
+    receipt: FriendRequestReceipt,
+    retry_fence: FriendRequestWitness,
+}
+
 #[derive(Default)]
 pub(super) struct FriendRequestBook {
     // A failed list can withdraw the roster without ending this login's
     // already submitted decisions. A real scope change still retires both.
     scope: Option<FriendRequestScope>,
     roster: Option<FriendRequestRoster>,
-    attempts: HashMap<SteamId, FriendRequestReceipt>,
+    attempts: HashMap<SteamId, Attempt>,
     next_revision: u64,
 }
 
@@ -178,7 +185,7 @@ impl FriendRequestBook {
     pub(super) fn retire(&mut self) {
         self.scope = None;
         self.roster = None;
-        for receipt in self.attempts.drain().map(|(_, r)| r) {
+        for receipt in self.attempts.drain().map(|(_, attempt)| attempt.receipt) {
             receipt.set(FriendRequestStatus::Submitted, FriendRequestStatus::Unconfirmed);
             receipt.set(FriendRequestStatus::Queued, FriendRequestStatus::Rejected);
         }
@@ -207,11 +214,21 @@ impl FriendRequestBook {
     }
 
     pub(super) fn waiting(&self) -> bool {
-        self.attempts.values().any(|r| r.observed().pending())
+        self.attempts.values().any(|attempt| attempt.receipt.observed().pending())
     }
 
     pub(super) fn expire(&mut self, now: Instant) {
-        for receipt in self.attempts.values().filter(|r| now >= r.deadline) {
+        let roster = self.roster.as_ref();
+        for (&target, attempt) in &mut self.attempts {
+            let receipt = &attempt.receipt;
+            if now < receipt.deadline || !receipt.observed().pending() { continue; }
+            // Repeated same-direction observations during an in-flight
+            // command are not post-timeout evidence. Retire the latest such
+            // witness when the decision expires; a future real peer read can
+            // permit a fresh decision, without relabelling this receipt.
+            if let Some(witness) = roster.and_then(|r| r.witness(target)) {
+                attempt.retry_fence = witness;
+            }
             receipt.set(FriendRequestStatus::Submitted, FriendRequestStatus::Unconfirmed);
             receipt.set(FriendRequestStatus::Queued, FriendRequestStatus::Rejected);
         }
@@ -219,8 +236,8 @@ impl FriendRequestBook {
     }
 
     fn prune(&mut self) {
-        self.attempts.retain(|id, receipt| receipt.observed().pending()
-            || self.roster.as_ref().and_then(|r| r.witness(*id)) == Some(receipt.witness));
+        self.attempts.retain(|id, attempt| attempt.receipt.observed().pending()
+            || self.roster.as_ref().and_then(|r| r.witness(*id)) == Some(attempt.retry_fence));
     }
 
     pub(super) fn observe(&mut self, scope: Option<FriendRequestScope>, full: bool,
@@ -263,7 +280,8 @@ impl FriendRequestBook {
     }
 
     fn settle(&self, full: bool, touched: &HashSet<SteamId>, friends: &HashMap<SteamId, Relationship>) {
-        for (&target, receipt) in &self.attempts {
+        for (&target, attempt) in &self.attempts {
+            let receipt = &attempt.receipt;
             if !(full || touched.contains(&target)) || receipt.observed() != FriendRequestStatus::Submitted { continue; }
             let relation = friends.get(&target).copied();
             if receipt.witness.matches_relation(relation) { continue; }
@@ -294,7 +312,7 @@ impl FriendRequestBook {
             action.reject();
             return false;
         }
-        self.attempts.insert(target, action.receipt.clone());
+        self.attempts.insert(target, Attempt { receipt: action.receipt.clone(), retry_fence: witness });
         true
     }
 }
@@ -763,5 +781,109 @@ mod tests {
         state.apply(&Event::FriendRequestRoster(fresh));
         assert!(state.friend_request_witness(8).is_some());
         assert!(!state.friend_request_login_current(first));
+    }
+
+    #[test]
+    fn m50p_expired_attempt_requires_post_expiry_peer_observation() {
+        use FriendRequestDecision::{Accept, Ignore, Cancel};
+        use FriendRequestStatus::{Confirmed, Rejected, Submitted, Unconfirmed};
+        let now = Instant::now();
+        let scope = scope(12, 0);
+        for (relation, decision, resolved) in [
+            (Relationship::RequestRecipient, Accept, Some(Relationship::Friend)),
+            (Relationship::RequestRecipient, Ignore, None),
+            (Relationship::RequestInitiator, Cancel, Some(Relationship::None)),
+        ] {
+            for refreshed_full in [false, true] {
+                let mut book = FriendRequestBook::default();
+                let roster = HashMap::from([(8, relation), (9, Relationship::RequestRecipient)]);
+                let first = book.observe(scope, true, &HashSet::new(), &roster, now).unwrap();
+                let (action, expired) = FriendRequestAction::new(first.witness(8).unwrap(), decision, now);
+                assert!(book.admit(&action, scope, &roster, now));
+                action.submitted(true);
+                let peer = first.witness(9).unwrap();
+                let (other, other_receipt) = FriendRequestAction::new(peer, Accept, now + Duration::from_secs(10));
+                assert!(book.admit(&other, scope, &roster, now + Duration::from_secs(10)));
+                other.submitted(true);
+                let refreshed = book.observe(scope, refreshed_full, &HashSet::from([8]), &roster,
+                    now + Duration::from_secs(15)).unwrap().witness(8).unwrap();
+                assert_ne!(refreshed, action.witness());
+                let (pending_duplicate, _) = FriendRequestAction::new(refreshed, decision, now + Duration::from_secs(15));
+                assert!(!book.admit(&pending_duplicate, scope, &roster, now + Duration::from_secs(15)));
+                let t = now + DEADLINE;
+                book.expire(t);
+                assert_eq!(expired.observed(), Unconfirmed);
+                assert_eq!(other_receipt.observed(), Submitted);
+                // A refreshed witness obtained while the prior command was
+                // pending is not post-expiry evidence that it is safe to retry.
+                let (stale, denied) = FriendRequestAction::new(refreshed, decision, t);
+                assert!(!book.admit(&stale, scope, &roster, t), "pre-expiry refresh must not authorize another action");
+                assert_eq!(denied.observed(), Rejected);
+                let still_stale = book.observe(scope, false, &HashSet::from([9]), &roster, t).unwrap().witness(8).unwrap();
+                assert_eq!(still_stale, refreshed);
+                let (unrelated, _) = FriendRequestAction::new(still_stale, decision, t);
+                assert!(!book.admit(&unrelated, scope, &roster, t));
+                // A new actual peer observation after expiry permits a fresh
+                // user action, preserves the other peer, and cannot relabel the old receipt.
+                let fresh = book.observe(scope, refreshed_full, &HashSet::from([8]), &roster, t).unwrap().witness(8).unwrap();
+                let (retry, retried) = FriendRequestAction::new(fresh, decision, t);
+                assert!(book.admit(&retry, scope, &roster, t));
+                assert!(!book.admit(&retry.clone(), scope, &roster, t));
+                retry.submitted(true);
+                let mut resolved_roster = roster.clone();
+                if let Some(relation) = resolved { resolved_roster.insert(8, relation); }
+                else { resolved_roster.remove(&8); }
+                book.observe(scope, false, &HashSet::from([8]), &resolved_roster, t);
+                assert_eq!(retried.observed(), Confirmed);
+                assert_eq!(expired.observed(), Unconfirmed);
+                assert_eq!(other_receipt.observed(), Submitted);
+            }
+        }
+    }
+
+    #[test]
+    fn m50p_group_projection_and_request_confirmation_keep_separate_authority() {
+        use crate::friend_groups::{Scope, FriendGroup, FriendGroupsReceipt, ReadState};
+        let now = Instant::now();
+        let scope = scope(12, 0);
+        let group_scope = Scope::current(7, 12, 0, true).unwrap();
+        let groups = |turn| FriendGroupsReceipt::observed(group_scope, turn,
+            Some(vec![FriendGroup { id: 1, name: "fixture".into(), members: vec![8] }]));
+        let mut book = FriendRequestBook::default();
+        let mut read = ReadState::default();
+        let incoming = map(Relationship::RequestRecipient);
+        read.receive(&FriendGroupsReceipt::bound(group_scope), 7, 12, true, &incoming);
+        read.receive(&groups(1), 7, 12, true, &incoming);
+        assert!(read.current(7, 12, true).is_none());
+        let incoming_witness = book.observe(scope, true, &HashSet::new(), &incoming, now).unwrap().witness(8).unwrap();
+        let (accept, receipt) = FriendRequestAction::new(incoming_witness, FriendRequestDecision::Accept, now);
+        assert!(book.admit(&accept, scope, &incoming, now));
+        accept.submitted(true);
+
+        // Authenticated roster changes before caller reads command receipt.
+        // Group classification still needs its own later observed turn.
+        let accepted = map(Relationship::Friend);
+        let updated = book.observe(scope, false, &HashSet::from([8]), &accepted, now).unwrap();
+        assert!(updated.witness(8).is_none());
+        read.prune(&accepted);
+        read.receive(&groups(1), 7, 12, true, &accepted);
+        assert!(read.current(7, 12, true).is_none());
+        read.receive(&groups(2), 7, 12, true, &accepted);
+        let projected = read.current(7, 12, true).unwrap();
+        assert_eq!(projected.classified_members(), &[8]);
+        assert_eq!(receipt.observed(), FriendRequestStatus::Confirmed);
+        assert!(!book.admit(&accept.clone(), scope, &accepted, now));
+
+        // Request ABA: later roster is independent of prior acceptance, and
+        // the old group receipt cannot resurrect a classified request.
+        read.prune(&incoming);
+        read.receive(&groups(2), 7, 12, true, &incoming);
+        assert!(read.current(7, 12, true).unwrap().classified_members().is_empty());
+        let new = book.observe(scope, true, &HashSet::new(), &incoming, now).unwrap().witness(8).unwrap();
+        assert_ne!(incoming_witness, new);
+        let (old, denied) = FriendRequestAction::new(incoming_witness, FriendRequestDecision::Ignore, now);
+        assert!(!book.admit(&old, scope, &incoming, now));
+        assert_eq!(denied.observed(), FriendRequestStatus::Rejected);
+        assert_eq!(receipt.observed(), FriendRequestStatus::Confirmed);
     }
 }

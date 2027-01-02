@@ -1220,4 +1220,67 @@ mod tests {
         assert_eq!(replay.active_layer, game);
         assert!(!replay.layer_changed && !replay.routing_changed && !replay.intercept_changed);
     }
+
+    #[test]
+    fn m49x_nested_back_batch_keeps_live_parent_and_fresh_confirm() {
+        use super::super::{GestureEdges, TopLevelInputFence, isolate_root_return_batch};
+        use crate::bigpicture::input::Press;
+        use ForegroundLayer::{InGameActive, LauncherBase, ModalDialog, OnScreenKeyboard, RightQam};
+        use InputRoutingTarget::{AuroraUi, OskCapture};
+        use InterceptDesired::InterceptUi2;
+
+        let game = InGameActive { app_id: 730 };
+        let idle = GestureEdges::default();
+        let down = GestureEdges { down: true, pressed: true, released: false };
+        let held = GestureEdges { down: true, ..idle };
+        let up = GestureEdges { released: true, ..idle };
+        for confirm_first in [false, true] {
+            let mut focus = FocusArbitratorState::new();
+            let mut fence = TopLevelInputFence::default();
+            focus.apply_event(FocusEvent::GameStarted { app_id: 730 });
+            focus.apply_event(FocusEvent::OpenRightQam);
+            focus.apply_event(FocusEvent::OpenOsk);
+            focus.reconcile_modal_owner(true, true);
+            focus.apply_event(FocusEvent::OpenModal);
+            focus.apply_event(FocusEvent::OpenModal);
+            assert_eq!(focus.layer_stack(), &[LauncherBase, game, RightQam, OnScreenKeyboard, ModalDialog]);
+
+            // A noisy drain has pad B and keyboard Escape plus A/Enter. The
+            // overlay receives one B; the root may not replay it on the OSK.
+            let mut edges = vec![(Press::B, false), (Press::B, true), (Press::A, false), (Press::A, true)];
+            if confirm_first { edges.rotate_left(2); }
+            assert!(isolate_root_return_batch(&mut edges, true, false, false, true, false));
+            assert_eq!(edges, vec![(Press::B, false)]);
+            let cancel = focus.apply_event(FocusEvent::CloseTopOverlay);
+            assert_eq!(focus.layer_stack(), &[LauncherBase, game, RightQam, OnScreenKeyboard]);
+            assert_eq!((cancel.active_layer, cancel.routing_target, cancel.intercept_desired),
+                (OnScreenKeyboard, OskCapture, InterceptUi2));
+            let settling = fence.observe(30, cancel.layer_changed, idle, down);
+            assert!(settling.blocks_press(Press::A, true, true));
+            assert!(!isolate_root_return_batch(&mut edges, true, true, false, true, false));
+            assert!(edges.is_empty());
+            let repaint = fence.observe(30, false, idle, held);
+            assert!(repaint.blocks_press(Press::A, true, true));
+
+            // A physically independent Back can close the OSK only. The old
+            // held Enter cannot confirm the returned QAM behind it.
+            let mut next_back = vec![(Press::B, false), (Press::A, true)];
+            assert!(isolate_root_return_batch(&mut next_back, true, false, false, true, false));
+            assert_eq!(next_back, vec![(Press::B, false)]);
+            let parent = focus.apply_event(FocusEvent::CloseTopOverlay);
+            assert_eq!(focus.layer_stack(), &[LauncherBase, game, RightQam]);
+            assert_eq!((parent.active_layer, parent.routing_target, parent.intercept_desired),
+                (RightQam, AuroraUi, InterceptUi2));
+            let key_release = fence.observe(31, parent.layer_changed, idle, up);
+            assert!(key_release.blocks_press(Press::A, true, true));
+            assert_eq!(focus.active_game_for_focus_restore(), None);
+
+            let fresh = fence.observe(32, false, idle, idle);
+            let mut confirm = vec![(Press::A, false)];
+            assert!(!isolate_root_return_batch(&mut confirm, true, false, true, true, false));
+            assert_eq!(confirm, vec![(Press::A, false)]);
+            assert!(!fresh.blocks_press(Press::A, false, true));
+            assert_eq!(focus.active_layer(), RightQam);
+        }
+    }
 }

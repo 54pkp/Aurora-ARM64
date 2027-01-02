@@ -1036,13 +1036,28 @@ impl WifiCardPhase {
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(super) struct WifiCardAttempt {
     target: WifiOrigin,
+    scope: RadioSettingsVisit,
+    ticket: u64,
     scan_epoch: u64,
     before_receipt: u64,
     started: Instant,
+    started_frame: u64,
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 impl WifiCardAttempt {
+    fn retired(&self, scope: RadioSettingsVisit, scan_epoch: u64, receipt: u64,
+        busy: bool, scanning: bool, exact_result: bool, frame: u64, now: Instant) -> bool
+    {
+        scope != self.scope || scan_epoch != self.scan_epoch || scanning
+            || now.checked_duration_since(self.started).is_none_or(|age| age >= Duration::from_secs(25))
+            || (receipt != self.before_receipt && receipt != self.before_receipt.wrapping_add(1))
+            // A settled snapshot without this exact accepted job's result
+            // retires the card. A later unrelated busy/receipt cannot revive
+            // it. Allow the admission frame's old pre-submit cache only.
+            || (frame != self.started_frame && !busy && !exact_result)
+    }
+
     fn phase(
         &self,
         net: &net_diag::WifiNetwork,
@@ -1050,7 +1065,7 @@ impl WifiCardAttempt {
         scan_epoch: u64,
         receipt: u64,
         busy: bool,
-        has_result: bool,
+        exact_result: bool,
         now: Instant,
     ) -> Option<WifiCardPhase> {
         let WifiOrigin::AccessPoint { bssid, ssid, security } = &self.target else { return None; };
@@ -1066,7 +1081,7 @@ impl WifiCardAttempt {
         }
         if busy && receipt == self.before_receipt {
             Some(WifiCardPhase::Connecting)
-        } else if !busy && has_result && receipt == self.before_receipt.wrapping_add(1) {
+        } else if !busy && exact_result && receipt == self.before_receipt.wrapping_add(1) {
             // The immutable W09 AP action owns this receipt. It could not prove
             // association to this card. Do not turn this into a success by SSID.
             Some(WifiCardPhase::Unconfirmed)
@@ -1094,10 +1109,12 @@ fn steam_wifi_card_title(ssid: &str, phase: Option<WifiCardPhase>) -> String {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn remember_wifi_card(bp: &mut BigPicture, origin: &WifiOrigin, scan_epoch: u64, before_receipt: u64) {
+fn remember_wifi_card(bp: &mut BigPicture, origin: &WifiOrigin, scope: RadioSettingsVisit,
+    ticket: u64, scan_epoch: u64, before_receipt: u64, ctx: &egui::Context) {
     if bp.is_steam_skin() && !bp.in_game() && matches!(origin, WifiOrigin::AccessPoint { .. }) {
         bp.settings.wifi_card_attempt = Some(WifiCardAttempt {
-            target: origin.clone(), scan_epoch, before_receipt, started: Instant::now(),
+            target: origin.clone(), scope, ticket, scan_epoch, before_receipt, started: Instant::now(),
+            started_frame: ctx.cumulative_frame_nr(),
         });
     }
 }
@@ -8950,10 +8967,11 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
         let ctrl = &bp.sys_status.controls;
         let now = Instant::now();
         if let Some(attempt) = &bp.settings.wifi_card_attempt
-            && (!steam_launcher || ctrl.unavailable || !ctrl.wifi_scan_device_ready
-                || now.duration_since(attempt.started) >= Duration::from_secs(25)
-                || (ctrl.wifi_receipt_epoch != attempt.before_receipt
-                    && ctrl.wifi_receipt_epoch != attempt.before_receipt.wrapping_add(1)))
+            && (!steam_launcher || hide_host || ctrl.unavailable || !ctrl.wifi_scan_device_ready
+                || attempt.retired(scope, ctrl.wifi_scan_epoch, ctrl.wifi_receipt_epoch,
+                    ctrl.wifi_busy, ctrl.wifi_scanning(),
+                    ctrl.wifi_join_result(attempt.ticket, now).is_some(),
+                    ctx.cumulative_frame_nr(), now))
         {
             bp.settings.wifi_card_attempt = None;
         }
@@ -9112,7 +9130,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             let phase = if steam_launcher {
                 bp.settings.wifi_card_attempt.as_ref().and_then(|attempt| {
                     attempt.phase(net, &ctrl.wifi_networks, scan_epoch, ctrl.wifi_receipt_epoch,
-                        ctrl.wifi_busy, ctrl.wifi_status.is_some(), now)
+                        ctrl.wifi_busy, ctrl.wifi_join_result(attempt.ticket, now).is_some(), now)
                 })
             } else {
                 None
@@ -9183,7 +9201,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                         let before_receipt = live.wifi_receipt_epoch;
                         match bp.system.connect_wifi_ap(scan_epoch, &bssid, &ssid, sec, None, None, ctx) {
                             Ok(ticket) => {
-                                remember_wifi_card(bp, &origin, scan_epoch, before_receipt);
+                                remember_wifi_card(bp, &origin, scope, ticket, scan_epoch, before_receipt, ctx);
                                 if steam_launcher && saved && sec.requires_password() {
                                     ctx.data_mut(|d| d.insert_temp(retry_key, (scope, ticket)));
                                 }
@@ -13682,7 +13700,7 @@ pub(super) fn show_wifi_modal(
                         Ok(ticket) => {
                             *osk_open = false;
                             if let Some(epoch) = *scan_epoch {
-                                remember_wifi_card(bp, origin, epoch, before);
+                                remember_wifi_card(bp, origin, *scope, ticket, epoch, before, ui.ctx());
                             }
                             *submitted_at = Some((Instant::now(), ticket));
                             *error = Some(if *hidden {
@@ -16246,7 +16264,8 @@ mod wave8_settings_tests {
         let b = row("02:00:00:00:00:02");
         let scan = [a.clone(), b.clone()];
         let now = Instant::now();
-        let attempt = WifiCardAttempt { target: WifiOrigin::ap(&a, &scan), scan_epoch: 4, before_receipt: 9, started: now };
+        let attempt = WifiCardAttempt { target: WifiOrigin::ap(&a, &scan), scope: wifi_synthetic_visit(), ticket: 41,
+            scan_epoch: 4, before_receipt: 9, started: now, started_frame: 1 };
         let phase = |net, epoch, receipt, busy, result| attempt.phase(net, &scan, epoch, receipt, busy, result, now);
         assert_eq!(phase(&a, 4, 9, true, false), Some(WifiCardPhase::Connecting));
         assert_eq!(phase(&b, 4, 9, true, false), None);
@@ -18340,5 +18359,43 @@ fn m29i_system_diagnostic_rows_expose_touchscreen_and_display_ppi_provenance() {
         assert!(text.starts_with("1920×1080 · 100%"), "{text}");
         assert!(!text.contains("367"), "stale PPI leaked for {reason:?}: {text}");
         assert!(!text.contains("210"), "Deck estimate leaked for {reason:?}: {text}");
+    }
+}
+
+
+#[cfg(test)]
+mod m50q_wifi_card_receipt_tests {
+    use super::*;
+
+    fn fixture(scope: RadioSettingsVisit, now: Instant, ticket: u64) -> WifiCardAttempt {
+        WifiCardAttempt { target: WifiOrigin::AccessPoint { bssid: "02:00:00:00:00:01".into(),
+            ssid: "synthetic".into(), security: net_diag::WifiSecurity::Wpa2 },
+            scope, ticket, scan_epoch: 4, before_receipt: 9, started: now, started_frame: 1 }
+    }
+
+    #[test]
+    fn m50q_card_retires_on_unmatched_outcome_and_stays_retired_for_next_busy() {
+        let scope = RadioSettingsVisit { page_epoch: 1, viewport: egui::ViewportId::ROOT,
+            owner: Some(7), login_epoch: 3, online: true };
+        let now = Instant::now();
+        let attempt = fixture(scope, now, 41);
+        assert!(!attempt.retired(scope, 4, 9, false, false, false, 1, now));
+        assert!(!attempt.retired(scope, 4, 9, true, false, false, 2, now));
+        assert!(attempt.retired(scope, 4, 9, false, false, false, 3, now));
+        assert!(attempt.retired(scope, 4, 10, false, false, false, 3, now));
+        assert!(!attempt.retired(scope, 4, 10, false, false, true, 3, now));
+        assert!(attempt.retired(scope, 4, 9, true, true, false, 3, now));
+        for changed in [RadioSettingsVisit { page_epoch: 2, ..scope },
+            RadioSettingsVisit { login_epoch: 4, ..scope },
+            RadioSettingsVisit { owner: Some(8), ..scope },
+            RadioSettingsVisit { online: false, ..scope }]
+        {
+            assert!(attempt.retired(changed, 4, 9, true, false, false, 2, now));
+        }
+        assert!(attempt.retired(scope, 5, 9, true, false, false, 2, now));
+        let successor = fixture(scope, now, 42);
+        assert!(!successor.retired(scope, 4, 9, true, false, false, 4, now));
+        assert!(successor.retired(scope, 4, 10, false, false, false, 5, now));
+        assert!(!successor.retired(scope, 4, 10, false, false, true, 5, now));
     }
 }

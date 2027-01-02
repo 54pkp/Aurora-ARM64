@@ -3859,6 +3859,17 @@ impl SettingsPageLayout {
         let mut job = egui::text::LayoutJob::simple(text.to_string(), font, color, max_width.max(1.0));
         job.wrap.max_rows = max_rows;
         job.wrap.overflow_character = Some('…');
+        // Preserve normal row wrapping, including bounded/ellipsized labels.
+        // Complete help must fit its painted lane: egui may round a wrapped
+        // galley past the requested width. Reuse the existing glyph-aware
+        // remeasurement only when this full-wrap layout actually overflows.
+        if max_rows == usize::MAX && max_width.is_finite() && max_width >= 1.0 {
+            let initial = painter.layout_job(job.clone());
+            if !initial.elided && hard_row_text_bounds(&initial).width() <= max_width {
+                return initial;
+            }
+            return hard_row_text_layout(painter, job, max_width);
+        }
         painter.layout_job(job)
     }
 
@@ -7799,6 +7810,184 @@ mod row_renderer {
             label_h + 18.0 * control_scale
         };
         content_h.max(min_h)
+    }
+
+    #[cfg(test)]
+    mod m49x_settings_padding_tests {
+        use super::*;
+        use super::super::host;
+        #[test]
+        fn m49x_wrapped_scale_help_keeps_last_control_in_the_content_aperture() {
+            use crate::bigpicture::focus::{Dir, Hit, Scroller};
+            use host::dropdowns::{W21BodyActivation as A, W21BodyInput};
+            use egui::{Color32, FontId, Pos2, Rect, Vec2, vec2};
+
+            let title = "Mise à l’échelle automatique de l’interface";
+            let help = "Adapte automatiquement la taille des commandes pour que le texte \
+                        reste lisible sur un écran étroit. La taille du texte reste indépendante.";
+            for (width, scale, pct) in [(420.0, 1.0, 100), (360.0, 1.25, 150), (300.0, 1.42, 150)] {
+                let ctx = egui::Context::default();
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 900.0));
+                let (rail, full_pane) = super::settings_paint::columns(screen, 78.0 * scale);
+                let col = super::settings_paint::RowColumn::measured(full_pane, width);
+                let mut layout = None;
+                let mut measure = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    super::settings_paint::publish_native_text_scale(ui.ctx(), pct);
+                    let text = super::settings_paint::text_scale_factor(
+                        super::settings_paint::settings_text_scale_pct(ui.ctx()));
+                    let nominal = col.row(0.0, 44.0);
+                    let lane = crate::bigpicture::steam_skin_settings::settings_toggle_geometry(nominal, scale, true);
+                    let wrap = |text: &str, size| SettingsPageLayout::layout_wrapped(
+                        ui.painter(), text, FontId::proportional(size), Color32::WHITE, lane.label.width(), usize::MAX);
+                    let label = wrap(title, 16.0 * scale * text);
+                    let note = wrap(help, 12.0 * scale * text);
+                    let height = super::calibrated_native_field_height(label.size().y, note.size().y, true, scale, false);
+                    layout = Some((label, note, height));
+                });
+                crate::test_textures::finish_frame(&ctx, &mut measure);
+                let (label, note, height) = layout.unwrap();
+                assert!(note.rows.len() >= 2 && !note.elided, "use the measured multi-line help");
+                assert_eq!(note.job.text, help);
+                assert!(height >= label.size().y + note.size().y + 6.0 * scale, "reserve the painted help height");
+
+                for short in [false, true] {
+                    let viewport_h = if short { 44.0 * scale } else { height + 44.0 * scale };
+                    let area = Rect::from_min_size(full_pane.min + vec2(0.0, 36.0), vec2(full_pane.width(), viewport_h));
+                    let clip = area.shrink2(Vec2::new(0.0, 5.0));
+                    let mut y = area.top() + viewport_h;
+                    let gap = super::settings_paint::CARD_GAP * scale;
+                    let previous = col.next(&mut y, 46.0 * scale, gap);
+                    let row = col.next(&mut y, height, gap);
+                    let geom = crate::bigpicture::steam_skin_settings::settings_toggle_geometry(row, scale, true);
+                    assert!(row.left() > rail.right() && row.right() < full_pane.right());
+                    assert!(previous.bottom() < row.top());
+                    assert!(geom.label.right() < geom.track.left() && row.contains_rect(geom.track));
+                    let body = W21BodyInput { native: true, active: true, scrolling: false,
+                        direction: None, clip, reveal: std::cell::Cell::new(None) };
+                    let target = body.display_reveal_target(row, Some(geom.track)).unwrap();
+                    assert_eq!(target, if short { geom.track } else { row });
+                    assert!(!body.visible(row, Some(geom.track)));
+
+                    let span = SettingsPageLayout::display_scale_reveal_span(target, area, clip, 0.0).unwrap();
+                    let mut scroll = Scroller::default();
+                    scroll.reveal(span.0, span.1, area.height(), 12.0 * scale);
+                    // Caller retains trailing scroll slack below the last visible setting.
+                    scroll.clamp(y - area.top() + 40.0 * scale, area.height());
+                    let delta = vec2(0.0, -scroll.target);
+                    let shown = row.translate(delta);
+                    let geom = crate::bigpicture::steam_skin_settings::settings_toggle_geometry(shown, scale, true);
+                    assert!(body.visible(shown, Some(geom.track)) && clip.contains_rect(geom.track));
+                    assert_eq!(clip.contains_rect(shown), !short);
+                    assert!(!body.visible(shown, Some(geom.track.translate(vec2(0.0, viewport_h)))) || !short);
+
+                    // The full-row synthetic aperture may be taller than the measuring viewport.
+                    let paint_screen = Rect::from_min_size(Pos2::ZERO, vec2(width, screen.height().max(area.bottom() + 8.0)));
+                    let mut painted = ctx.run_ui(egui::RawInput { screen_rect: Some(paint_screen), ..Default::default() }, |ui| {
+                        let p = ui.painter().with_clip_rect(clip);
+                        super::settings_paint::paint_card(&p, shown, true, scale);
+                        super::settings_paint::paint_switch_track(&p, geom.track, Color32::BLUE);
+                        crate::bigpicture::steam_skin_settings::paint_settings_toggle_text(
+                            &p, geom.label, label.clone(), Some(note.clone()), (Color32::WHITE, Color32::GRAY), scale);
+                    });
+                    crate::test_textures::finish_frame(&ctx, &mut painted);
+                    let inks: Vec<_> = painted.shapes.iter().filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(ink) => Some((shape.clip_rect, ink)),
+                        _ => None,
+                    }).collect();
+                    assert_eq!(inks.len(), 2);
+                    for (ink_clip, ink) in &inks {
+                        assert!(clip.contains_rect(*ink_clip) && geom.label.contains_rect(*ink_clip));
+                        assert!(ink_clip.right() < geom.track.left());
+                        if !short {
+                            assert!(ink_clip.contains_rect(Rect::from_min_size(ink.pos, ink.galley.size())), "width={width}, scale={scale}, pct={pct}, shown={shown:?}, geom={:?}, clip={ink_clip:?}, ink={:?}, text={:?}",geom.label,Rect::from_min_size(ink.pos,ink.galley.size()),ink.galley.job.text);
+                            assert!(ink_clip.contains_rect(hard_row_text_bounds(&ink.galley).translate(ink.pos.to_vec2())), "full logical/mesh ink must fit");
+                        }
+                    }
+                    assert!(inks[0].1.pos.y + inks[0].1.galley.size().y < inks[1].1.pos.y);
+                    // Real native activation reducer: the exact revealed control is
+                    // actionable on fresh A, but not on the scrolling/direction edge.
+                    let id = egui::Id::unique(("m49x-settings-padding", short));
+                    let a_hit = Hit { focused: true, activated: true, glow: 1.0, response: None };
+                    for (scrolling, direction, expected) in [
+                        (true, None, A::None), (false, Some(Dir::Down), A::None),
+                        (false, None, A::Confirm),
+                    ] {
+                        let mut result = None;
+                        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(paint_screen), ..Default::default() }, |ui| {
+                            let input = W21BodyInput { native: true, active: true, scrolling, direction,
+                                clip, reveal: std::cell::Cell::new(None) };
+                            result = Some(input.activate(ui, id, &a_hit, shown, Some(geom.track)));
+                        });
+                        crate::test_textures::finish_frame(&ctx, &mut out);
+                        assert_eq!(result, Some(expected));
+                    }
+
+                    // Genuine egui pointer events, not a fabricated clicked flag.
+                    // A click in the adjacent rail cannot activate this row, while a
+                    // fresh contact on the visible switch can, even for a tall card.
+                    let event = |pos, pressed| egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE
+                    };
+                    let rail_point = Pos2::new(rail.center().x, geom.track.center().y);
+                    let switch_point = geom.track.center();
+                    let steps = [
+                        (vec![], A::None),
+                        (vec![egui::Event::PointerMoved(rail_point), event(rail_point, true)], A::None),
+                        (vec![event(rail_point, false)], A::None),
+                        (vec![egui::Event::PointerMoved(switch_point), event(switch_point, true)], A::None),
+                        (vec![event(switch_point, false)], A::Pointer),
+                    ];
+                    for (events, expected) in steps {
+                        let mut result = None;
+                        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(paint_screen), events, ..Default::default() }, |ui| {
+                            let response = ui.interact(shown.intersect(clip), id, egui::Sense::click());
+                            let hit = Hit { focused: true, activated: response.clicked(), glow: 1.0,
+                                response: Some(response) };
+                            result = Some(body.activate(ui, id, &hit, shown, Some(geom.track)));
+                        });
+                        crate::test_textures::finish_frame(&ctx, &mut out);
+                        assert_eq!(result, Some(expected));
+                    }
+                }
+            }
+        }
+
+
+        #[test]
+        fn m49x_complete_help_remeasurement_preserves_normal_and_bounded_layouts() {
+            use egui::{Color32, FontId, Rect, Pos2, vec2};
+            let ctx = egui::Context::default();
+            let mut captured = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 500.0))), ..Default::default()
+            }, |ui| {
+                let p = ui.painter();
+                let font = FontId::proportional(25.56);
+                let text = "Adapte automatiquement la taille des commandes";
+                let mut bounded = egui::text::LayoutJob::simple(text.to_owned(), font.clone(), Color32::WHITE, 63.7);
+                bounded.wrap.max_rows = 2;
+                bounded.wrap.overflow_character = Some('…');
+                let expected = p.layout_job(bounded);
+                let actual = SettingsPageLayout::layout_wrapped(p, text, font.clone(), Color32::WHITE, 63.7, 2);
+                let short = SettingsPageLayout::layout_wrapped(p, "UI", font.clone(), Color32::WHITE, 250.0, usize::MAX);
+                let mut natural = egui::text::LayoutJob::simple("UI".to_owned(), font.clone(), Color32::WHITE, 250.0);
+                natural.wrap.max_rows = usize::MAX;
+                natural.wrap.overflow_character = Some('…');
+                let unchanged = p.layout_job(natural);
+                let complete = SettingsPageLayout::layout_wrapped(p, text, font, Color32::WHITE, 63.7, usize::MAX);
+                captured = Some((expected, actual, short, unchanged, complete));
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            let (expected, actual, short, unchanged, complete) = captured.unwrap();
+            assert_eq!(expected.rect, actual.rect);
+            assert_eq!(expected.elided, actual.elided);
+            assert_eq!(expected.rows.len(), actual.rows.len());
+            assert_eq!(short.rect, unchanged.rect);
+            assert_eq!(short.rows.len(), unchanged.rows.len());
+            assert_eq!(complete.job.text, "Adapte automatiquement la taille des commandes");
+            assert!(!complete.elided && complete.rows.len() > 2);
+            assert!(hard_row_text_bounds(&complete).width() <= 63.7);
+        }
     }
 
     // The existing private Quick Chat field stays untouched. Only a real

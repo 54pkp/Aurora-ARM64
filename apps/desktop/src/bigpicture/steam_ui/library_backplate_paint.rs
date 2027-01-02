@@ -3177,4 +3177,116 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn m49w_reused_clipped_cell_keeps_badges_when_the_current_cover_is_absent() {
+        use egui::{RawInput, Shape, ViewportId};
+
+        for unit in [1.0_f32, 1.5] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 540.0));
+            let slot = Rect::from_min_size(pos2(40.0, 40.0), vec2(140.0, 210.0) * unit);
+            let clip = Rect::from_min_max(pos2(16.0, 20.0),
+                pos2(slot.right() - 15.0 * unit, screen.bottom() - 10.0));
+            let ink_a = Color32::from_rgb(184, 63, 35);
+            let ink_b = Color32::from_rgb(43, 110, 169);
+            let load = |name, ink| ctx.load_texture(name, ColorImage::filled([160, 240], ink),
+                egui::TextureOptions::LINEAR);
+            let a = load("m49w-resident-old", ink_a);
+            let a_id = a.id();
+            let missing = TextureId::Managed(42_049);
+            let mut b = None;
+            let mut b_id = missing;
+            let mut marker_anchor = None;
+
+            // Same on-screen cell, with an independent incoming title. The old
+            // texture remains resident, but is never a valid fallback for B.
+            for frame in 0..5 {
+                if frame == 2 {
+                    let incoming = load("m49w-current-cover", ink_b);
+                    b_id = incoming.id();
+                    b = Some(incoming);
+                }
+                if frame == 3 { drop(b.take()); }
+                let id = match frame { 0 | 4 => a_id, 1 => missing, _ => b_id };
+                let expected_art = match frame { 0 | 4 => Some((a_id, ink_a)),
+                    2 => Some((b_id, ink_b)), _ => None };
+                let mut input = RawInput { screen_rect: Some(screen), ..Default::default() };
+                input.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(unit);
+                let mut accepted = false;
+                let mut raster = Rect::NOTHING;
+                let mut out = ctx.run_ui(input, |ui| {
+                    let p = ui.painter().with_clip_rect(clip);
+                    raster = super::super::library_material_paint::focused_compositor_rect(
+                        slot, p.pixels_per_point(),
+                    );
+                    accepted = try_paint_recent_card_art(&p, slot, id, [160, 240], true);
+                    paint_library_card_decorations_with_download(&p, raster, unit,
+                        RecentCardDecor {
+                            focused: true, rim: None, date: None, reserve_date_strip: false,
+                            badges: RecentBadgeState {
+                                controller_full: true, steam_os_compatible: true, group_count: Some(3),
+                            },
+                        }, None, false, Some(DownloadRingBadge { progress: None, paused: true }), true);
+                });
+                textures.with_frame(&mut out, |cache, output| {
+                    assert_eq!(accepted, expected_art.is_some());
+                    let visible = raster.intersect(clip);
+                    assert!(visible.width() >= 0.75 * raster.width() && visible.width() < raster.width());
+                    let mut actual_art = Vec::new();
+                    let mut count_centers = Vec::new();
+                    let mut ring_centers = Vec::new();
+                    let mut compatible_ink = false;
+                    for shape in &output.shapes {
+                        match &shape.shape {
+                            Shape::Mesh(mesh) if mesh.texture_id == a_id
+                                || mesh.texture_id == b_id || mesh.texture_id == missing => {
+                                let (wanted, ink) = expected_art.expect("missing cover cannot paint stale art or badge blur");
+                                assert_eq!(mesh.texture_id, wanted);
+                                assert_eq!(cache.image(wanted).unwrap().pixels[0], ink);
+                                assert!(mesh.calc_bounds().intersect(shape.clip_rect).is_positive());
+                                actual_art.push(mesh.vertices.len());
+                            }
+                            Shape::Mesh(mesh) if !mesh.vertices.is_empty() &&
+                                mesh.vertices.iter().all(|v| v.color.b() > v.color.r().saturating_add(20)) => {
+                                compatible_ink |= shape.clip_rect == visible
+                                    && visible.expand(1.0).contains_rect(mesh.calc_bounds());
+                            }
+                            Shape::Text(text) if text.galley.text() == "3" => {
+                                assert_eq!(shape.clip_rect, visible);
+                                assert!(visible.contains_rect(text.visual_bounding_rect()));
+                                count_centers.push(text.visual_bounding_rect().center());
+                            }
+                            Shape::Circle(circle) if circle.fill == Color32::from_black_alpha(179)
+                                && (circle.radius - 12.0 * unit).abs() < 0.1 => {
+                                assert_eq!(shape.clip_rect, visible);
+                                assert!(visible.expand(0.01).contains_rect(circle.visual_bounding_rect()));
+                                ring_centers.push(circle.center);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if expected_art.is_some() {
+                        assert_eq!(actual_art.len(), 2, "one portrait and one same-cell badge blur");
+                        assert!(actual_art[1] > actual_art[0], "the blur must not be a second portrait");
+                    } else {
+                        assert!(actual_art.is_empty());
+                    }
+                    assert!(compatible_ink, "losing art does not hide the confirmed compatibility mark");
+                    assert_eq!((count_centers.len(), ring_centers.len()), (1, 1));
+                    let anchors = (count_centers[0], ring_centers[0]);
+                    if let Some(previous) = marker_anchor {
+                        assert_eq!(anchors, previous, "art arrival and eviction must not move live markers");
+                    } else {
+                        marker_anchor = Some(anchors);
+                    }
+                    assert_eq!(output.textures_delta.free.contains(&b_id), frame == 3);
+                    assert_eq!(cache.image(a_id).unwrap().pixels[0], ink_a);
+                });
+                if frame >= 3 { assert!(textures.image(b_id).is_none()); }
+            }
+        }
+    }
+
 }

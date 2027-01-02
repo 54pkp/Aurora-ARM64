@@ -163,4 +163,58 @@ mod tests {
                 "a current press and release still activate the visible CTA");
         }
     }
+
+    #[test]
+    fn m50q_gap7_same_row_dropdown_cover_and_close_frame_retire_old_input() {
+        use super::super::dropdowns::{W21BodyActivation as Act, W21BodyInput};
+        use crate::bigpicture::focus::Hit;
+        use egui::{Event, Id, Modifiers, PointerButton, RawInput, Rect, Sense, pos2, vec2};
+
+        for (width, height, unit) in [(336., 96., 0.5), (560., 144., 0.75)] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = Rect::from_min_size(pos2(0., 0.), vec2(width + 80., 260.));
+            let row = Rect::from_min_size(pos2(20., 40.), vec2(width, height));
+            let (pad, w, h) = action(width, height, unit);
+            let button = Rect::from_center_size(pos2(row.right()-pad-w/2., row.center().y), vec2(w,h));
+            let live = Rect::from_min_max(pos2(row.left(), button.top()-2.), pos2(row.right(), button.bottom()+2.));
+            assert!(live.contains_rect(button) && !live.contains_rect(row));
+            let id = Id::unique(("bp-set-row", super::super::LIBRARY, "manage-hidden-games"));
+            let at = button.center();
+            let press = |pressed| Event::PointerButton {
+                pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            };
+            let mut time = 1.;
+            let mut frame = |active, confirm, events| {
+                time += 1. / 60.;
+                let mut observed = None;
+                let mut out = ctx.run_ui(RawInput {
+                    screen_rect: Some(screen), focused: true, time: Some(time), events,
+                    ..Default::default()
+                }, |ui| {
+                    let response = ui.interact(row, id, Sense::click());
+                    let hit = Hit { focused: true, activated: confirm, glow: 1., response: Some(response) };
+                    let body = W21BodyInput { native: true, active, scrolling: false, direction: None,
+                        clip: live, reveal: std::cell::Cell::new(None) };
+                    observed = Some((body.activate(ui, id, &hit, row, Some(button)), body.reveal.get()));
+                });
+                textures.finish(&mut out);
+                observed.unwrap()
+            };
+            // The caller's active predicate is false while a listed sheet
+            // owns the frame AND on its B-close frame. Neither frame may
+            // submit a confirmation to the very same background row ID.
+            assert_eq!(frame(false, true, vec![]), (Act::None, None));
+            assert_eq!(frame(false, true, vec![]), (Act::None, None));
+            assert_eq!(frame(true, false, vec![Event::PointerMoved(at)]), (Act::None, None));
+            assert_eq!(frame(true, false, vec![press(true)]), (Act::None, None));
+            assert_eq!(frame(false, true, vec![]), (Act::None, None));
+            assert_eq!(frame(false, true, vec![press(false)]), (Act::None, None));
+            assert_eq!(frame(true, false, vec![]), (Act::None, None));
+            assert_eq!(frame(true, true, vec![]), (Act::Confirm, None));
+            assert_eq!(frame(true, false, vec![Event::PointerMoved(at)]), (Act::None, None));
+            assert_eq!(frame(true, false, vec![press(true)]), (Act::None, None));
+            assert_eq!(frame(true, false, vec![press(false)]), (Act::Pointer, None));
+        }
+    }
 }
