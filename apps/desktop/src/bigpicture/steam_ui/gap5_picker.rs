@@ -395,7 +395,11 @@ fn show_catalog_impl(
         d.insert_temp(terminal_key, frame);
     });
     let min_hit = paint::MIN_HIT_TARGET_PX;
-    let screen = screen.intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
+    // A nested overlay may deliberately paint against the viewport rather
+    // than the platform safe area. Neither its broad Ui clip nor the
+    // caller's view alone can admit an option outside the usable content.
+    let screen = screen.intersect(ui.ctx().content_rect())
+        .intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
     let access = PickerAccess::from_ui(ui);
     let p = ui.painter();
     let metrics = if settings {
@@ -806,6 +810,111 @@ mod tests {
         fonts.families.insert(w::font_medium(30.0).family, fallback);
         ctx.set_fonts(fonts);
         ctx
+    }
+
+    #[test]
+    fn m57q_nested_fractional_safe_area_keeps_last_option_focus_and_shrinks_offset() {
+        use egui::{RawInput, SafeAreaInsets, UiBuilder, ViewportId};
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 420.0));
+        let requested = Rect::from_min_max(pos2(8.0, 6.0), pos2(622.0, 411.0));
+        // Parent intentionally grants a broad local clip (e.g. overlay
+        // chrome). The current platform content rect is tighter and shifted.
+        let parent_clip = Rect::from_min_max(pos2(25.0, 12.0), pos2(611.0, 396.0));
+        let insets = SafeAreaInsets(egui::epaint::MarginF32 {
+            left: 48.25, right: 45.75, top: 37.5, bottom: 71.25,
+        });
+        let long = ["First", "Second", "Third", "Fourth", "Fifth", "Sixth",
+            "Seventh", "Eighth", "Ninth", "Tenth", "Eleventh", "Last option\nSecond line"];
+        let short = ["First", "New final"];
+        for settings in [false, true] {
+            for (scale, ppp, text_pct) in [(1.17, 1.25, 125u8), (1.42, 1.37, 142), (1.50, 1.55, 150)] {
+                let ctx = test_context();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                let mut textures = FrameTextures::default();
+                let mut focus = Focus::default();
+                let key = Id::unique(("m57q-nested-sheet", settings, text_pct));
+                let last = long.len()-1;
+                let mut time = 0.0;
+                let mut draw = |options: &[&str], selected: usize, confirm: bool| {
+                    time += 0.05;
+                    let mut raw = RawInput { screen_rect: Some(viewport), safe_area_insets: Some(insets),
+                        time: Some(time), focused: true, ..Default::default() };
+                    raw.viewports.entry(ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+                    let mut result = SpDropdownOutcome::Cancelled;
+                    let mut safe = Rect::NOTHING;
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        safe = ui.ctx().content_rect();
+                        let mut nested = ui.new_child(UiBuilder::new().max_rect(requested));
+                        nested.set_clip_rect(parent_clip);
+                        assert!(!safe.contains_rect(nested.clip_rect()), "fixture must cross a real safe inset");
+                        super::super::settings_paint::publish_native_text_scale(nested.ctx(), text_pct);
+                        nested.ctx().data_mut(|d| {
+                            d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), true);
+                            d.insert_temp(Id::unique("aurora_decky_live_scale_pct"), text_pct);
+                        });
+                        focus.begin_drawer(&nested, None, confirm, |_| false, false);
+                        let unit = if settings {
+                            super::super::chrome::steam_launcher_css_scale(requested, scale, nested.ctx().pixels_per_point())
+                        } else { adaptive_unit(requested, scale) };
+                        result = if settings {
+                            // Actual resolution child catalogue has neither
+                            // its own More navigation row nor invented Cancel.
+                            show_settings_catalog(&nested, &mut focus, requested, key, options,
+                                Some(selected), unit, scale, None, None)
+                        } else {
+                            show_with_title(&nested, &mut focus, requested, key, Menu::Resolution,
+                                options, Some(selected), unit, scale, "Synthetic options")
+                        };
+                    });
+                    textures.finish(&mut out);
+                    (result, safe.intersect(requested).intersect(parent_clip), out)
+                };
+                for _ in 0..2 {
+                    let (result, safe, _) = draw(&long, last, false);
+                    assert_eq!(result, SpDropdownOutcome::Open);
+                    let state = ctx.data(|d| d.get_temp::<PickerState>(key.with("picker-state"))).unwrap();
+                    let geom = state.geometry.as_ref().unwrap();
+                    assert_eq!(geom.clip, safe, "nested picker must use current platform safe aperture");
+                    assert!(safe.expand(0.01).contains_rect(geom.body)
+                        && safe.expand(0.01).contains_rect(geom.rows_body));
+                }
+                let (result, safe, out) = draw(&long, last, false);
+                assert_eq!(result, SpDropdownOutcome::Open);
+                let state = ctx.data(|d| d.get_temp::<PickerState>(key.with("picker-state"))).unwrap();
+                let g = state.geometry.as_ref().unwrap();
+                assert_eq!(state.active, Some(last));
+                assert!((g.pixels_per_point-ppp).abs() < 0.01);
+                let total: f32 = g.row_heights.iter().sum();
+                assert!(state.offset > 0.0 && state.offset <= total-g.body.height()+0.01);
+                assert!(g.row_heights[..long.len()].iter().all(|&h| h+0.01 >= paint::MIN_HIT_TARGET_PX));
+                let top_pad = if settings {g.row_heights[long.len()]} else {0.0};
+                let y = g.body.top()-state.offset+top_pad+g.row_heights[..last].iter().sum::<f32>();
+                let row = Rect::from_min_size(pos2(g.rows_body.left(), y),
+                    vec2(g.rows_body.width(), g.row_heights[last]));
+                assert!(g.rows_body.expand(0.01).contains_rect(row));
+                let hit = crate::test_textures::last_pass_widget(&ctx, key.with(last)).unwrap().interact_rect;
+                assert!(safe.expand(0.01).contains_rect(hit) && hit.height()+0.01 >= paint::MIN_HIT_TARGET_PX);
+                assert!((hit.min-row.min).length() < 0.05 && (hit.max-row.max).length() < 0.05);
+                assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r)
+                    if r.fill == Color32::WHITE && (r.rect.min-row.min).length()<0.05
+                        && (r.rect.max-row.max).length()<0.05 && r.corner_radius==CornerRadius::ZERO)));
+                assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r)
+                    if r.stroke.color==Color32::WHITE && r.stroke.width==1.0
+                        && r.stroke_kind==StrokeKind::Inside && safe.expand(0.01).contains_rect(r.rect)
+                        && r.rect.expand(0.01).contains_rect(g.body))), "high contrast border stays inside safe aperture");
+                let (result, safe, _) = draw(&short, 1, false);
+                assert_eq!(result, SpDropdownOutcome::Open);
+                let state = ctx.data(|d| d.get_temp::<PickerState>(key.with("picker-state"))).unwrap();
+                let g = state.geometry.as_ref().unwrap();
+                let total: f32 = g.row_heights.iter().sum();
+                assert_eq!(state.active, Some(1));
+                assert_eq!(g.clip, safe);
+                assert!(state.offset >= 0.0 && state.offset <= (total-g.body.height()).max(0.0)+0.01);
+                assert!(state.offset.abs() < 0.01, "short child list fits; old scroll must converge");
+                assert_eq!(draw(&short, 1, false).0, SpDropdownOutcome::Open);
+                assert_eq!(draw(&short, 1, true).0, SpDropdownOutcome::Selected(1));
+            }
+        }
     }
 
     #[test]

@@ -175,10 +175,69 @@ pub(super) struct LoopbackHttpResponse {
     pub body: String,
 }
 
+/// Internal stream instance, scoped by the host's plugin view and its
+/// application/account context generation. The JS bridge still uses stream_id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HttpStreamKey {
+    pub stream_id: u64,
+    instance: u64,
+    generation: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum LoopbackStreamEvent {
-    Chunk { stream_id: u64, data: String },
-    Closed { stream_id: u64, error: Option<String> },
+    Chunk { key: HttpStreamKey, data: String },
+    Closed { key: HttpStreamKey, error: Option<String> },
+    // An open rejected before its headers must still retire the slot. This
+    // is internal housekeeping, not a JS stream-close notification.
+    OpenFailed { key: HttpStreamKey },
+}
+
+impl LoopbackStreamEvent {
+    fn key(&self) -> HttpStreamKey {
+        match self { Self::Chunk { key, .. } | Self::Closed { key, .. } | Self::OpenFailed { key } => *key }
+    }
+}
+
+// One reserved slot per admitted instance. A saturated shared chunk queue
+// cannot drop a terminal message or force the host to wait for capacity.
+// The worker and cancellation path race for this single-use permit.
+#[derive(Clone)]
+struct StreamTerminal(std::sync::Arc<std::sync::Mutex<Option<
+    tokio::sync::mpsc::OwnedPermit<LoopbackStreamEvent>,
+>>>);
+
+impl StreamTerminal {
+    fn reserve(tx: &tokio::sync::mpsc::Sender<LoopbackStreamEvent>) -> Result<Self, LoopbackVerifyError> {
+        let permit = tx.clone().try_reserve_owned().map_err(|err| match err {
+            tokio::sync::mpsc::error::TrySendError::Full(_) => LoopbackVerifyError::TooManyStreams,
+            tokio::sync::mpsc::error::TrySendError::Closed(_) => LoopbackVerifyError::TransportError,
+        })?;
+        Ok(Self(std::sync::Arc::new(std::sync::Mutex::new(Some(permit)))))
+    }
+
+    fn publish(&self, ev: LoopbackStreamEvent) {
+        let permit = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(permit) = permit { let _ = permit.send(ev); }
+    }
+}
+
+// The guard is moved into the task before its first poll. All early or
+// aborted opens retire their admission, without borrowing another stream ID.
+struct StreamPumpTerminal {
+    key: HttpStreamKey,
+    terminal: StreamTerminal,
+    opened: bool,
+}
+
+impl Drop for StreamPumpTerminal {
+    fn drop(&mut self) {
+        self.terminal.publish(if self.opened {
+            LoopbackStreamEvent::Closed { key: self.key, error: Some("stream_error".into()) }
+        } else {
+            LoopbackStreamEvent::OpenFailed { key: self.key }
+        });
+    }
 }
 
 /// Shared `reqwest::Client` for generalized loopback HTTP proxy requests.
@@ -794,8 +853,20 @@ fn decode_utf8_chunks(pending: &mut Vec<u8>, input: &[u8], max_chunk_bytes: usiz
 }
 
 struct ActiveHttpStream {
+    key: HttpStreamKey,
     abort: tokio::task::AbortHandle,
-    tx: tokio::sync::mpsc::Sender<LoopbackStreamEvent>,
+    terminal: StreamTerminal,
+    closing: bool,
+}
+
+impl ActiveHttpStream {
+    fn close(&mut self) -> bool {
+        if self.closing { return false; }
+        self.closing = true;
+        self.terminal.publish(LoopbackStreamEvent::Closed { key: self.key, error: None });
+        self.abort.abort();
+        true
+    }
 }
 
 /// Manages bounded, procfs-verified loopback HTTP requests and cancellable
@@ -805,6 +876,7 @@ struct ActiveHttpStream {
 /// all in-flight streams cleanly on [`Drop`].
 pub(super) struct LoopbackHttpStreams {
     active: BTreeMap<u64, ActiveHttpStream>,
+    next_instance: u64,
 }
 
 impl Default for LoopbackHttpStreams {
@@ -823,16 +895,48 @@ impl LoopbackHttpStreams {
     pub(super) fn new() -> Self {
         Self {
             active: BTreeMap::new(),
+            next_instance: 0,
         }
     }
 
-    fn reap_finished(&mut self) {
-        self.active.retain(|_, entry| !entry.abort.is_finished());
+    #[cfg(test)]
+    pub(super) fn active_count(&self) -> usize {
+        self.active.values().filter(|entry| !entry.closing && !entry.abort.is_finished()).count()
     }
 
-    pub(super) fn active_count(&mut self) -> usize {
-        self.reap_finished();
-        self.active.len()
+    fn admission_key(&mut self, stream_id: u64, generation: u64) -> Result<HttpStreamKey, LoopbackVerifyError> {
+        // Keep a retiring ID reserved until its terminal receipt is consumed;
+        // task completion is not evidence that its FIFO was already drained.
+        if stream_id == 0 || self.active.contains_key(&stream_id) {
+            return Err(LoopbackVerifyError::InvalidUrl);
+        }
+        if self.active.len() >= MAX_HTTP_STREAMS_PER_VIEW {
+            return Err(LoopbackVerifyError::TooManyStreams);
+        }
+        self.next_instance = self.next_instance.checked_add(1).ok_or(LoopbackVerifyError::TooManyStreams)?;
+        Ok(HttpStreamKey { stream_id, instance: self.next_instance, generation })
+    }
+
+    /// Only packets for the exact instance can reach the renderer. Old
+    /// chunks are retired at context/explicit cancellation, but its terminal
+    /// is still delivered once before that wire ID may be reused. Natural
+    /// EOF follows the valid chunks on the same bounded FIFO.
+    pub(super) fn take_event(&mut self, ev: LoopbackStreamEvent, generation: u64) -> Option<LoopbackStreamEvent> {
+        let key = ev.key();
+        let entry = self.active.get(&key.stream_id)?;
+        if entry.key != key { return None; }
+        match &ev {
+            LoopbackStreamEvent::Chunk { .. } =>
+                (!entry.closing && key.generation == generation).then_some(ev),
+            LoopbackStreamEvent::Closed { .. } => {
+                self.active.remove(&key.stream_id);
+                Some(ev)
+            }
+            LoopbackStreamEvent::OpenFailed { .. } => {
+                self.active.remove(&key.stream_id);
+                None
+            }
+        }
     }
 
     /// Execute a single bounded (`<= 4 MiB`) loopback HTTP request against a
@@ -901,26 +1005,22 @@ impl LoopbackHttpStreams {
         &mut self,
         plugin_name: &str,
         stream_id: u64,
+        generation: u64,
         req: LoopbackHttpRequest,
         tx: tokio::sync::mpsc::Sender<LoopbackStreamEvent>,
     ) -> Result<
         tokio::sync::oneshot::Receiver<Result<LoopbackHttpResponse, LoopbackVerifyError>>,
         LoopbackVerifyError,
     > {
-        let active = self.active_count();
-        if stream_id == 0 || self.active.contains_key(&stream_id) {
-            return Err(LoopbackVerifyError::InvalidUrl);
-        }
-        if active >= MAX_HTTP_STREAMS_PER_VIEW {
-            return Err(LoopbackVerifyError::TooManyStreams);
-        }
-
+        let key = self.admission_key(stream_id, generation)?;
         let target = parse_loopback_http_target(&req.url)?;
         if !declaration::allows_general_proxy(plugin_name, target.port) {
             return Err(LoopbackVerifyError::ForbiddenPort);
         }
         let policy = loopback_policy_for_plugin(plugin_name, target.port);
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let terminal = StreamTerminal::reserve(&tx)?;
+        let mut pump_terminal = StreamPumpTerminal { key, terminal: terminal.clone(), opened: false };
         let task_tx = tx.clone();
 
         let handle = tokio::spawn(async move {
@@ -971,6 +1071,7 @@ impl LoopbackHttpStreams {
                 return;
             }
 
+            pump_terminal.opened = true;
             let mut pending = Vec::new();
             let mut rate = protocol::RateGate::new(
                 Instant::now(),
@@ -991,7 +1092,7 @@ impl LoopbackHttpStreams {
                             }
                             if task_tx
                                 .send(LoopbackStreamEvent::Chunk {
-                                    stream_id,
+                                    key,
                                     data: piece,
                                 })
                                 .await
@@ -1009,7 +1110,7 @@ impl LoopbackHttpStreams {
                             let tail = String::from_utf8_lossy(&pending).into_owned();
                             if task_tx
                                 .send(LoopbackStreamEvent::Chunk {
-                                    stream_id,
+                                    key,
                                     data: tail,
                                 })
                                 .await
@@ -1023,19 +1124,19 @@ impl LoopbackHttpStreams {
                     Err(_) => break Some("stream_error".to_owned()),
                 }
             };
-            let _ = task_tx
-                .send(LoopbackStreamEvent::Closed {
-                    stream_id,
-                    error: close_error,
-                })
-                .await;
+            pump_terminal.terminal.publish(LoopbackStreamEvent::Closed {
+                key,
+                error: close_error,
+            });
         });
 
         self.active.insert(
             stream_id,
             ActiveHttpStream {
+                key,
                 abort: handle.abort_handle(),
-                tx,
+                terminal,
+                closing: false,
             },
         );
         Ok(ready_rx)
@@ -1048,39 +1149,18 @@ impl LoopbackHttpStreams {
         req: LoopbackHttpRequest,
         tx: tokio::sync::mpsc::Sender<LoopbackStreamEvent>,
     ) -> Result<LoopbackHttpResponse, LoopbackVerifyError> {
-        let ready_rx = self.spawn_open_stream("", stream_id, req, tx)?;
+        let ready_rx = self.spawn_open_stream("", stream_id, 0, req, tx)?;
         ready_rx
             .await
             .map_err(|_| LoopbackVerifyError::TransportError)?
     }
 
     pub(super) fn close_stream(&mut self, stream_id: u64) -> bool {
-        let Some(entry) = self.active.remove(&stream_id) else {
-            return false;
-        };
-        let was_running = !entry.abort.is_finished();
-        entry.abort.abort();
-        if was_running {
-            let _ = entry.tx.try_send(LoopbackStreamEvent::Closed {
-                stream_id,
-                error: None,
-            });
-        }
-        true
+        self.active.get_mut(&stream_id).is_some_and(ActiveHttpStream::close)
     }
 
     pub(super) fn close_all(&mut self) {
-        let entries = std::mem::take(&mut self.active);
-        for (stream_id, entry) in entries {
-            let was_running = !entry.abort.is_finished();
-            entry.abort.abort();
-            if was_running {
-                let _ = entry.tx.try_send(LoopbackStreamEvent::Closed {
-                    stream_id,
-                    error: None,
-                });
-            }
-        }
+        for entry in self.active.values_mut() { entry.close(); }
     }
 
     #[cfg(test)]
@@ -1089,16 +1169,22 @@ impl LoopbackHttpStreams {
         stream_id: u64,
         abort: tokio::task::AbortHandle,
         tx: tokio::sync::mpsc::Sender<LoopbackStreamEvent>,
-    ) -> Result<(), LoopbackVerifyError> {
-        let active = self.active_count();
-        if stream_id == 0 || self.active.contains_key(&stream_id) {
-            return Err(LoopbackVerifyError::InvalidUrl);
-        }
-        if active >= MAX_HTTP_STREAMS_PER_VIEW {
-            return Err(LoopbackVerifyError::TooManyStreams);
-        }
-        self.active.insert(stream_id, ActiveHttpStream { abort, tx });
-        Ok(())
+    ) -> Result<HttpStreamKey, LoopbackVerifyError> {
+        self.register_test_stream_for(stream_id, 0, abort, tx)
+    }
+
+    #[cfg(test)]
+    pub(super) fn register_test_stream_for(
+        &mut self,
+        stream_id: u64,
+        generation: u64,
+        abort: tokio::task::AbortHandle,
+        tx: tokio::sync::mpsc::Sender<LoopbackStreamEvent>,
+    ) -> Result<HttpStreamKey, LoopbackVerifyError> {
+        let key = self.admission_key(stream_id, generation)?;
+        let terminal = StreamTerminal::reserve(&tx)?;
+        self.active.insert(stream_id, ActiveHttpStream { key, abort, terminal, closing: false });
+        Ok(key)
     }
 }
 
@@ -1354,6 +1440,109 @@ sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid 
     }
 
     #[tokio::test]
+    async fn m57s_full_fifo_reliable_terminal_and_reused_id_rejects_late_packets() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let mut streams = LoopbackHttpStreams::new();
+        let task = tokio::spawn(std::future::pending::<()>());
+        let old = streams.register_test_stream_for(12, 1, task.abort_handle(), tx.clone()).unwrap();
+        tx.try_send(LoopbackStreamEvent::Chunk { key: old, data: "queued".into() }).unwrap();
+        assert_eq!(tx.capacity(), 0); // one queued payload and one terminal reservation
+        assert!(streams.close_stream(12));
+        assert!(!streams.close_stream(12));
+        assert_eq!(streams.active_count(), 0);
+        assert_eq!(streams.admission_key(12, 1), Err(LoopbackVerifyError::InvalidUrl));
+        assert!(streams.take_event(rx.try_recv().unwrap(), 1).is_none());
+        let close = LoopbackStreamEvent::Closed { key: old, error: None };
+        assert_eq!(streams.take_event(rx.try_recv().unwrap(), 1), Some(close.clone()));
+        assert!(rx.try_recv().is_err());
+        assert!(task.await.unwrap_err().is_cancelled());
+
+        let new_task = tokio::spawn(std::future::pending::<()>());
+        let new = streams.register_test_stream_for(12, 1, new_task.abort_handle(), tx.clone()).unwrap();
+        assert_ne!(old, new); // reuse in the *same* context, not only a generation change
+        assert!(streams.take_event(LoopbackStreamEvent::Chunk { key: old, data: "late".into() }, 1).is_none());
+        assert!(streams.take_event(close, 1).is_none());
+        let fresh = LoopbackStreamEvent::Chunk { key: new, data: "new".into() };
+        assert_eq!(streams.take_event(fresh.clone(), 1), Some(fresh));
+        assert!(streams.close_stream(12));
+        assert_eq!(streams.take_event(rx.try_recv().unwrap(), 1),
+            Some(LoopbackStreamEvent::Closed { key: new, error: None }));
+        assert!(new_task.await.unwrap_err().is_cancelled());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn m57s_natural_eof_preserves_fifo_and_failed_open_retires_without_wire_close() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(3);
+        let mut streams = LoopbackHttpStreams::new();
+        let task = tokio::spawn(std::future::pending::<()>());
+        let key = streams.register_test_stream_for(9, 5, task.abort_handle(), tx.clone()).unwrap();
+        let terminal = streams.active[&9].terminal.clone();
+        let pump = StreamPumpTerminal { key, terminal: terminal.clone(), opened: true };
+        for data in ["first", "second"] {
+            tx.try_send(LoopbackStreamEvent::Chunk { key, data: data.into() }).unwrap();
+        }
+        assert_eq!(tx.capacity(), 0);
+        terminal.publish(LoopbackStreamEvent::Closed { key, error: None });
+        drop(pump); // the guard cannot overwrite normal EOF with its failure fallback
+        for data in ["first", "second"] {
+            assert_eq!(streams.take_event(rx.try_recv().unwrap(), 5),
+                Some(LoopbackStreamEvent::Chunk { key, data: data.into() }));
+        }
+        assert_eq!(streams.take_event(rx.try_recv().unwrap(), 5),
+            Some(LoopbackStreamEvent::Closed { key, error: None }));
+        assert!(rx.try_recv().is_err());
+        assert!(!streams.close_stream(9));
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+
+        let fail_task = tokio::spawn(std::future::pending::<()>());
+        let failed = streams.register_test_stream_for(9, 6, fail_task.abort_handle(), tx.clone()).unwrap();
+        drop(StreamPumpTerminal { key: failed, terminal: streams.active[&9].terminal.clone(), opened: false });
+        assert_eq!(streams.admission_key(9, 6), Err(LoopbackVerifyError::InvalidUrl));
+        let failed_ev = rx.try_recv().unwrap();
+        assert_eq!(failed_ev, LoopbackStreamEvent::OpenFailed { key: failed });
+        assert!(streams.take_event(failed_ev, 6).is_none());
+        assert!(!streams.close_stream(9));
+        assert!(rx.try_recv().is_err());
+        fail_task.abort();
+        assert!(fail_task.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn m57s_context_guard_denies_an_old_chunk_even_before_close() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(2);
+        let task = tokio::spawn(std::future::pending::<()>());
+        let mut streams = LoopbackHttpStreams::new();
+        let key = streams.register_test_stream_for(1, 1, task.abort_handle(), tx).unwrap();
+        assert!(streams.take_event(LoopbackStreamEvent::Chunk { key, data: "old".into() }, 2).is_none());
+        streams.close_all();
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn m57s_unpolled_pump_abort_retires_exact_pending_open() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let mut streams = LoopbackHttpStreams::new();
+        let key = streams.admission_key(42, 3).unwrap();
+        let terminal = StreamTerminal::reserve(&tx).unwrap();
+        let pump = StreamPumpTerminal { key, terminal: terminal.clone(), opened: false };
+        // Keep the actual guard inside an unpolled task. Explicit close
+        // consumes its only terminal reservation even if abort drops it.
+        let task = tokio::spawn(async move {
+            let _guard = pump;
+            std::future::pending::<()>().await;
+        });
+        streams.active.insert(42, ActiveHttpStream { key, abort: task.abort_handle(), terminal, closing: false });
+        assert_eq!(tx.capacity(), 0);
+        assert!(streams.close_stream(42));
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(streams.take_event(rx.try_recv().unwrap(), 3),
+            Some(LoopbackStreamEvent::Closed { key, error: None }));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn loopback_http_streams_enforces_max_streams_and_aborts_on_drop() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(32);
         let mut streams = LoopbackHttpStreams::new();
@@ -1385,22 +1574,20 @@ sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid 
         // Closing one stream aborts it and emits a Closed event.
         assert!(streams.close_stream(1));
         assert!(!streams.close_stream(1));
+        let key = streams.active[&1].key;
         let closed_1 = rx.recv().await.unwrap();
         assert_eq!(
             closed_1,
-            LoopbackStreamEvent::Closed {
-                stream_id: 1,
-                error: None,
-            }
+            LoopbackStreamEvent::Closed { key, error: None }
         );
 
         // Dropping the manager aborts all remaining active streams cleanly.
         drop(streams);
         let mut closed_ids = Vec::new();
         while let Ok(ev) = rx.try_recv() {
-            if let LoopbackStreamEvent::Closed { stream_id, error } = ev {
+            if let LoopbackStreamEvent::Closed { key, error } = ev {
                 assert_eq!(error, None);
-                closed_ids.push(stream_id);
+                closed_ids.push(key.stream_id);
             }
         }
         closed_ids.sort_unstable();

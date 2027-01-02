@@ -3795,4 +3795,136 @@ mod tests {
             assert_eq!(writes, 1, "only the fresh visible A reaches the checked writer");
         }
     }
+
+    #[test]
+    fn m57q_runtime_picker_retires_old_game_contact_and_tracks_exact_current_registration() {
+        use egui::{Event, Modifiers, PointerButton};
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        use client::runtime_config::inline_picker_fixture::{catalog, compare_and_set};
+        const A: AppId = 553420;
+        const B: AppId = 553421;
+        const KEY: &str = "m57q-fixture-a";
+        const PEER: &str = "m57q-fixture-b";
+        let tmp = tempfile::tempdir().unwrap();
+        let make = |folder: &str, include: bool| {
+            let mut rows = vec![picker_candidate(tmp.path(), "peer", PEER, "Same runtime label", "entry", 183)];
+            if include {
+                rows.push(picker_candidate(tmp.path(), folder, KEY, "Same runtime label", "entry", 183));
+            }
+            let (tools, registrations) = catalog(rows);
+            let mut snap = snapshot_with(config_with_tool(Some("old-pin")), tools, None,
+                EffectiveRuntime::NativeArm64, BinaryKind::WindowsX64ViaProtonFex);
+            snap.tool_registrations = registrations;
+            snap.resolution.selected_tool_valid = false;
+            snap
+        };
+        let first = make("first", true);
+        let missing = make("first", false);
+        let replacement = make("replacement", true);
+        let edge = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        for (skin, scale) in [(ActiveSkin::SteamGameMode, 1.42_f32), (ActiveSkin::AuroraDefault, 1.5_f32)] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut bp = BigPicture::default();
+            bp.skin.set_skin(skin);
+            bp.sync_skin_with_ctx(&ctx);
+            bp.focus.current = Some(tool_opener_id(A));
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1040.0, 1000.0));
+            let mut frame = |bp: &mut BigPicture, app, snap: &GameRuntimeSnapshot, press, events| {
+                let mut report = None;
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events,
+                    ..Default::default() }, |ui| {
+                    bp.focus.begin(ui, None, press);
+                    let mut y = 32.0;
+                    let h = paint::row_height(58.0, scale);
+                    let steam = bp.is_steam_skin();
+                    report = Some(show_tool_picker_for_arch(bp, ui, app, snap, "Tool", "",
+                        false, steam, false, ui.visuals().weak_text_color(), true,
+                        &mut y, 24.0, 760.0, scale, h, h + 8.0,
+                        |bp, ui, id, rect, icon, label, status|
+                            headless_render_row(bp, ui, screen, scale, id, rect, icon, label, status)));
+                    bp.focus.end(&[tool_opener_id(app)], tool_opener_id(app));
+                });
+                textures.finish(&mut output);
+                report.expect("actual inline picker")
+            };
+            let point = |r: &PickerRenderReport, key| r.choice_rects.iter()
+                .find(|(k,_)| k.as_deref() == Some(key)).unwrap().1.center();
+            let open = frame(&mut bp, A, &first, true, vec![]);
+            assert!(open.confirmed_choice.is_none() && bp.manage.runtime.tools_open);
+            let old = bp.manage.runtime.choice_id(Some(KEY)).unwrap();
+            let at = point(&open, KEY);
+            bp.focus.current = Some(old);
+            assert!(frame(&mut bp, A, &first, false, vec![Event::PointerMoved(at),edge(at,true)]).confirmed_choice.is_none());
+            // Defensive app boundary even before the caller's normal clear:
+            // identical registry/labels cannot reuse a different game's ID.
+            let switched = frame(&mut bp, B, &first, false, vec![]);
+            assert!(switched.confirmed_choice.is_none());
+            let new_id = bp.manage.runtime.choice_id(Some(KEY)).unwrap();
+            assert_ne!(new_id, old);
+            assert!(frame(&mut bp, B, &first, false, vec![edge(at,false)]).confirmed_choice.is_none());
+            // A selected vanished tool retires its focus rather than
+            // proposing a same-label peer at the same ordinal.
+            bp.focus.current = Some(new_id);
+            let gone = frame(&mut bp, B, &missing, true, vec![]);
+            assert!(gone.confirmed_choice.is_none());
+            assert!(bp.manage.runtime.choice_id(Some(KEY)).is_none());
+            assert_eq!(bp.focus.current, bp.manage.runtime.choice_id(None));
+            assert_eq!(missing.config.compat_tool.as_deref(), Some("old-pin"));
+            // B is the actual parent cancel policy: retire every row ID and
+            // restore the current title's opener, not the old saved pin.
+            #[cfg(target_os = "linux")]
+            {
+                bp.manage.app_id = Some(B);
+                assert!(bp.manage.cancel_inline_confirm(&mut bp.focus));
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                assert!(bp.manage.runtime.dismiss_tools());
+                bp.focus.redirect_direction(tool_opener_id(B));
+            }
+            assert_eq!(bp.focus.current, Some(tool_opener_id(B)));
+            assert!(bp.manage.runtime.painted_choices.is_empty());
+            assert!(frame(&mut bp, B, &replacement, false, vec![]).confirmed_choice.is_none());
+            let reopened = frame(&mut bp, B, &replacement, true, vec![]);
+            assert!(reopened.confirmed_choice.is_none());
+            let fresh_id = bp.manage.runtime.choice_id(Some(KEY)).unwrap();
+            assert_ne!(fresh_id, old);
+            assert_ne!(fresh_id, new_id);
+            let at = point(&reopened, KEY);
+            assert!(frame(&mut bp, B, &replacement, false, vec![Event::PointerMoved(at),edge(at,true)]).confirmed_choice.is_none());
+            let fresh = frame(&mut bp, B, &replacement, false, vec![edge(at,false)])
+                .confirmed_choice.expect("fresh exact same-label replacement");
+            assert_eq!(fresh.key.as_deref(), Some(KEY));
+            assert_ne!(fresh.key.as_deref(), Some(PEER));
+            let mut saved_a = first.config.compat_tool.clone();
+            let mut saved_b = replacement.config.compat_tool.clone();
+            assert!(fresh.commit_if_current::<()>(&first, true, |_| panic!("old registration must not write")).is_err());
+            assert!(fresh.commit_if_current::<()>(&missing, true, |_| panic!("missing tool must not write")).is_err());
+            let mut writes = 0;
+            assert!(fresh.commit_if_current(&replacement,true, |row| {
+                compare_and_set(&mut saved_a,row.expected.as_deref(),row.key.as_deref(),
+                    row.registration.as_ref(),&replacement,true,false)
+            }).is_err(), "old app/source scope must not write");
+            fresh.commit_if_current(&replacement,true,|row|{
+                let accepts=row.accepts_catalog(&replacement.tools,&replacement.tool_registrations,
+                    None,None,true,true);
+                compare_and_set(&mut saved_b,row.expected.as_deref(),row.key.as_deref(),
+                    row.registration.as_ref(),&replacement,true,accepts)?;
+                writes+=1;
+                Ok(())
+            }).unwrap();
+            assert_eq!(writes,1);
+            assert_eq!(saved_a.as_deref(),Some("old-pin"));
+            assert_eq!(saved_b.as_deref(),Some(KEY));
+            assert!(fresh.commit_if_current(&replacement,true, |row| {
+                compare_and_set(&mut saved_b,row.expected.as_deref(),row.key.as_deref(),
+                    row.registration.as_ref(),&replacement,true,true)
+            }).is_err(), "confirmation's observed value is single-use");
+            // Normal game switch clear also closes and retires current choices.
+            bp.manage.runtime.clear();
+            assert!(!bp.manage.runtime.tools_open && bp.manage.runtime.painted_choices.is_empty());
+        }
+    }
+
 }

@@ -877,3 +877,277 @@ fn m54y_gear_lower_edge_multirow_arrow_and_horizontal_crop_keep_exact_witnesses(
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn m57q_shared_clip_preserves_passive_parent_and_exact_child_tail() {
+    use super::game_menu_row_paint::{GearRowTone, paint_gear_row_face};
+    use std::sync::Arc;
+
+    const MANAGE: &str = "Manage installation and advanced compatibility settings for this game";
+    const BACK: &str = "Back to the previous settings menu";
+    // Standard, fractional native scale and larger accessibility text.
+    for (s, text_s, dpr) in [(1.0_f32, 1.0, 1.0), (1.42, 1.42, 1.42), (1.0, 1.5, 1.42)] {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert(
+            "m57q-inter".into(),
+            Arc::new(egui::FontData::from_static(include_bytes!(
+                "../../../../../crates/ui/assets/fonts/Inter-Regular.ttf",
+            ))),
+        );
+        fonts
+            .families
+            .get_mut(&egui::FontFamily::Proportional)
+            .unwrap()
+            .insert(0, "m57q-inter".into());
+        ctx.set_fonts(fonts);
+        let mut textures = FrameTextures::default();
+
+        let width = 276.0 * s;
+        let row_h = 62.0 * s;
+        let gap = 2.0 * s;
+        let margin = 16.0 * s;
+        let center_bias = 3.0 * s;
+        let caption = 42.0 * s;
+        let parent_h = 4.0 * row_h + 2.0 * gap;
+        // Just inside the live two-column gate, including its caption and margins.
+        let bounds = Rect::from_min_size(
+            pos2(11.25, 37.25),
+            vec2(2.5 * width + 0.25, parent_h + caption + 2.0 * margin + 0.25),
+        );
+        let lower = bounds.bottom() - margin;
+        let y = (bounds.center().y + center_bias - 0.5 * parent_h)
+            .clamp(bounds.top() + caption + 10.0 * s, lower - parent_h);
+        let centered = Rect::from_min_size(
+            pos2(bounds.center().x - 0.5 * width, y),
+            vec2(width, parent_h),
+        );
+        let anchor = 3.0 * row_h + 2.0 * gap;
+        let (parent, child) = side_panels(
+            bounds,
+            centered,
+            SideMetrics {
+                width,
+                row_h,
+                margin,
+                center_bias,
+            },
+            anchor,
+            3.0 * row_h + gap,
+        )
+        .expect("cascade fits just inside the host geometry gate");
+        assert_eq!(parent.right(), child.left());
+        assert!(!parent.intersect(child).is_positive());
+        assert!((child.bottom() - lower).abs() * dpr < 0.01);
+        let manage_row = Rect::from_min_size(
+            pos2(parent.left(), parent.top() + anchor),
+            vec2(width, row_h),
+        );
+        let label_cell = Rect::from_min_max(
+            pos2(manage_row.left() + 14.0 * s, manage_row.top()),
+            pos2(manage_row.right() - 36.0 * s, manage_row.bottom()),
+        );
+
+        let scroll = 6.0 * row_h + 2.0 * gap - child.height();
+        let screen = Rect::from_min_max(egui::Pos2::ZERO, bounds.max + vec2(20.0, 20.0));
+        let parent_crop =
+            Rect::from_min_max(pos2(label_cell.left() + 52.0 * s, bounds.top()), bounds.max);
+        let both_crop = Rect::from_min_max(
+            parent_crop.min,
+            pos2(child.right() - 1.0 / dpr, child.bottom() - 1.0 / dpr),
+        );
+        let back_id = egui::Id::unique("m57q-child-back");
+        let mut original_ink = None;
+
+        for (phase, ancestor) in [bounds, parent_crop, both_crop, bounds]
+            .into_iter()
+            .enumerate()
+        {
+            let parent_clip = parent.intersect(ancestor);
+            let body_clip = child.intersect(ancestor);
+            let edges = FlatGearRows::new(
+                (child.top(), child.bottom()),
+                body_clip == child,
+                scroll,
+                (row_h, gap),
+                (6, 2),
+                Some((3, 1)),
+            );
+            let back = Rect::from_min_max(
+                pos2(child.left(), edges.edge(5, 2)),
+                pos2(child.right(), edges.edge(6, 2)),
+            );
+            let visible = back.intersect(body_clip);
+            assert_eq!(
+                back.bottom(),
+                child.bottom(),
+                "clip must not move the nominal tail"
+            );
+            assert!(visible.is_positive());
+            assert_eq!(body_clip.contains_rect(back), phase != 2);
+
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            raw.viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(dpr);
+            let mut out = ctx.run_ui(raw, |ui| {
+                ui.set_clip_rect(ancestor);
+                paint_parent_with_type(
+                    ui.painter(),
+                    bounds,
+                    parent,
+                    row_h,
+                    gap,
+                    s,
+                    text_s,
+                    [
+                        ParentRow {
+                            label: "Add to collection",
+                            manage: false,
+                            submenu: false,
+                            gap_after: true,
+                        },
+                        ParentRow {
+                            label: "Game options",
+                            manage: false,
+                            submenu: false,
+                            gap_after: false,
+                        },
+                        ParentRow {
+                            label: "Properties",
+                            manage: false,
+                            submenu: false,
+                            gap_after: true,
+                        },
+                        ParentRow {
+                            label: MANAGE,
+                            manage: true,
+                            submenu: true,
+                            gap_after: false,
+                        },
+                    ],
+                );
+
+                // Same visible-intersection registration as the host; a partial
+                // egui rectangle is not its separate complete-row witness.
+                ui.set_clip_rect(body_clip);
+                ui.interact(visible, back_id, egui::Sense::click());
+                let p = ui.painter();
+                let ink = paint_gear_row_face(p, back, GearRowTone::Normal, true, 0.0);
+                paint_bounded_label(
+                    p,
+                    back.shrink2(vec2(14.0 * s, 0.0)),
+                    Align2::LEFT_CENTER,
+                    BACK,
+                    w::font(SpTypography::FIELD_LABEL * text_s),
+                    ink,
+                );
+            });
+            textures.finish(&mut out);
+            assert_eq!(
+                crate::test_textures::last_pass_widget(&ctx, back_id)
+                    .expect("active child registered")
+                    .interact_rect,
+                visible
+            );
+
+            let find_label = |label| {
+                out.shapes
+                    .iter()
+                    .find_map(|entry| match &entry.shape {
+                        egui::Shape::Text(t) if t.galley.text() == label => {
+                            Some((entry.clip_rect, t))
+                        }
+                        _ => None,
+                    })
+                    .expect("full source label is still present")
+            };
+            let (parent_label_clip, parent_text) = find_label(MANAGE);
+            assert!(!parent_text.galley.elided);
+            assert_eq!(parent_text.galley.rows.len(), 2);
+            // The raster coverage and origin must not follow a scissor edge:
+            // clipped text is a crop, not a new measurement or line break.
+            let parent_ink = parent_text.galley.mesh_bounds.translate(
+                parent_text
+                    .pos
+                    .round_to_pixels(out.pixels_per_point)
+                    .to_vec2(),
+            );
+            let origin_and_ink = (parent_text.pos, parent_ink);
+            assert!(label_cell.expand(0.001).contains_rect(parent_ink));
+            let crumb = out
+                .shapes
+                .iter()
+                .find_map(|entry| match &entry.shape {
+                    egui::Shape::Rect(face) if face.fill == SpPalette::GREYNEUTRAL_7 => {
+                        Some((entry.clip_rect, face.rect))
+                    }
+                    _ => None,
+                })
+                .expect("passive breadcrumb face");
+            assert_eq!(crumb.0, parent_clip);
+            assert!((crumb.1.min - manage_row.min).length() * dpr < 0.01);
+            assert!((crumb.1.max - manage_row.max).length() * dpr < 0.01);
+            let crumb_lane = Rect::from_min_max(
+                pos2(crumb.1.left() + 14.0 * s, crumb.1.top()),
+                pos2(crumb.1.right() - 36.0 * s, crumb.1.bottom()),
+            );
+            assert_eq!(parent_label_clip, crumb_lane.intersect(parent_clip));
+            if let Some(original) = original_ink {
+                assert_eq!(
+                    origin_and_ink, original,
+                    "ancestor clip must not reflow parent text"
+                );
+            } else {
+                original_ink = Some(origin_and_ink);
+            }
+            assert_eq!(
+                parent_label_clip.contains_rect(parent_ink),
+                phase != 1 && phase != 2
+            );
+
+            let mut arrows = out.shapes.iter().filter_map(|entry| match &entry.shape {
+                egui::Shape::Path(p) if p.points.len() == 3 => Some((entry.clip_rect, p)),
+                _ => None,
+            });
+            let (arrow_clip, arrow) = arrows.next().expect("one passive Manage arrow");
+            assert!(arrows.next().is_none());
+            assert_eq!(
+                arrow_clip, parent_clip,
+                "arrow inherits the shared ancestor clip"
+            );
+            let tip = arrow.points[1];
+            assert!((tip.x - (manage_row.right() - 11.0 * s)).abs() * dpr < 0.01);
+            assert!((tip.y - manage_row.center().y).abs() * dpr < 0.01);
+            assert!(arrow_clip.contains(tip));
+            assert!(tip.x > label_cell.right() && tip.x < child.left());
+
+            let (active_clip, active_text) = find_label(BACK);
+            assert_eq!(
+                active_clip,
+                back.shrink2(vec2(14.0 * s, 0.0)).intersect(body_clip)
+            );
+            assert_eq!(active_text.fallback_color, SpPalette::FOCUS_INK);
+            let focused: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|entry| match &entry.shape {
+                    egui::Shape::Rect(face) if face.fill == SpPalette::FOCUS_BG => {
+                        Some((entry.clip_rect, face.rect))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                focused,
+                vec![(body_clip, back)],
+                "no active face in passive parent"
+            );
+        }
+    }
+}

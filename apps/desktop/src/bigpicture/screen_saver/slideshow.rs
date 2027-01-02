@@ -380,7 +380,9 @@ impl ShotSlides {
         let Some((_, texture)) = &self.current else { return ShotDraw::Unavailable; };
         ui.painter().with_clip_rect(visible).image(texture.id(), rect, uv, Color32::WHITE);
         self.cursor = next;
-        if let Some(due) = self.cursor.due {
+        // A singleton needs no animation timer. Authorization polling is
+        // owned by the enclosing saver; a live list change can rearm rotation.
+        if let (2.., Some(due)) = (images.len(), self.cursor.due) {
             ui.ctx().request_repaint_after(due.saturating_duration_since(now));
         }
         ShotDraw::Drawn
@@ -956,4 +958,84 @@ mod tests {
             "losing all authorization returns to ordinary ROOT paint");
         assert!(all_revoked.exhausted_without_art());
     }
+}
+
+/// A static shot must not make the visit wake solely to select itself again.
+/// Its cursor, authoritative view polling and ownership rules remain intact.
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn w53_m57l_single_shot_has_no_rotation_repaint_and_retires_pixels() {
+    use super::super::screens::media::saver_shots::{SaverShot, ShotId};
+
+    let ctx = Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let mut slides = ShotSlides::default();
+    let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(200.0, 100.0));
+    let now = Instant::now();
+    let shots = [
+        SaverShot {
+            id: ShotId::synthetic(1), app: 42,
+            pixels: egui::ColorImage::filled([2, 2], Color32::RED),
+        },
+        SaverShot {
+            id: ShotId::synthetic(2), app: 42,
+            pixels: egui::ColorImage::filled([2, 2], Color32::BLUE),
+        },
+    ];
+
+    let mut frame = |slides: &mut ShotSlides, elapsed: Duration, images: &[SaverShot],
+                     paint: bool, pixel: Option<Color32>| {
+        let mut outcome = ShotDraw::Unavailable;
+        let mut output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(rect), time: Some(elapsed.as_secs_f64()), ..Default::default()
+        }, |ui| {
+            outcome = slides.update_and_paint(ui, rect, now + elapsed, images, paint);
+        });
+        textures.with_frame(&mut output, |resident, output| {
+            let texture = slides.current.as_ref().map(|(_, handle)| handle.id());
+            let drawn: Vec<_> = ctx.tessellate(output.shapes.clone(), output.pixels_per_point)
+                .into_iter().filter_map(|shape| match shape.primitive {
+                    egui::epaint::Primitive::Mesh(mesh) if !mesh.indices.is_empty() =>
+                        Some(mesh.texture_id),
+                    _ => None,
+                }).collect();
+            if let Some(pixel) = pixel {
+                let id = texture.expect("the visible shot owns a visit texture");
+                assert_eq!(outcome, ShotDraw::Drawn);
+                assert_eq!(resident.image(id).expect("real uploaded RGBA").pixels, vec![pixel; 4]);
+                assert_eq!(drawn, [id]);
+            } else {
+                assert_eq!(outcome, ShotDraw::Ready);
+                assert!(drawn.is_empty() && texture.is_none());
+            }
+            let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            (texture, delay, output.textures_delta.free.clone())
+        })
+    };
+
+    let (red, _, _) = frame(&mut slides, Duration::ZERO, &shots[..1], true, Some(Color32::RED));
+    // Let egui settle its initial immediate repaints without changing the art.
+    for second in 1..=4 {
+        assert_eq!(frame(&mut slides, Duration::from_secs(second), &shots[..1],
+            true, Some(Color32::RED)).0, red);
+    }
+    let (unchanged, delay, frees) =
+        frame(&mut slides, HOLD, &shots[..1], true, Some(Color32::RED));
+    assert_eq!(unchanged, red);
+    assert!(frees.is_empty(), "a static slide must not recreate the texture");
+    assert_eq!(delay, Duration::MAX, "one admitted shot has no rotation repaint");
+
+    let (unchanged, delay, _) = frame(&mut slides, HOLD + PROBE_STEP, &shots,
+        true, Some(Color32::RED));
+    assert_eq!(unchanged, red);
+    assert!(delay > Duration::ZERO && delay <= HOLD,
+        "a second authorized shot reinstates the real rotation deadline");
+
+    let (blue, _, frees) = frame(&mut slides, HOLD * 2, &shots, true, Some(Color32::BLUE));
+    assert_ne!(blue, red);
+    assert!(frees.contains(&red.unwrap()), "replaced visit texture is retired");
+    let (_, _, frees) = frame(&mut slides, HOLD * 2 + PROBE_STEP, &shots, false, None);
+    assert!(frees.contains(&blue.unwrap()), "leaving this paint path retires the visit texture");
+    assert!(textures.image(blue.unwrap()).is_none());
+    assert!(textures.image(red.unwrap()).is_none());
 }

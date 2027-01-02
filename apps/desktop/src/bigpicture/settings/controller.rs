@@ -1758,13 +1758,15 @@ fn selected_stick_rows(reader: &mut SelectedStickReadback, target: Option<&Local
                 };
                 // The standard persistence path repeats the exact grant and
                 // compares the before-image. The sensor is never written here.
-                if crate::app::commit_controller_preferences_guarded(&before, next,
+                let saved = crate::app::commit_controller_preferences_guarded(&before, next,
                     || selected_stick_grant(bp, f, ctx, visit, &target, side, epoch),
                     |apply| {
                         bp.settings.controller_calibration_parent.as_ref().and_then(|p| p.stick_readback.as_ref())
                             .is_some_and(|r| r.visit == visit && r.feed.lock().unwrap_or_else(|e| e.into_inner())
                                 .publish_if_current(side, epoch, Instant::now(), r.wake == current_wake_epoch(), apply))
-                    }).is_err()
+                    });
+                if should_report_calibration_save_failure(&saved,
+                    || selected_stick_grant(bp, f, ctx, visit, &target, side, epoch))
                 {
                     f.actions.push(Action::Toast(t!("Could not confirm saved calibration. Check the controller and try again.").into()));
                 }
@@ -1812,6 +1814,14 @@ fn toggle_device_rumble(cfg: &mut client::ControllerSettings, key: &str, shown: 
     cfg.set_device_calibration(key.to_owned(), next);
 }
 
+// A transaction can lose its device/page grant while staging; the resulting
+// error is not a save failure belonging to the current controller's view.
+fn should_report_calibration_save_failure(
+    saved: &std::io::Result<()>, still_current: impl FnOnce() -> bool,
+) -> bool {
+    saved.is_err() && still_current()
+}
+
 fn device_calibration_edit(bp: &BigPicture, f: &mut Frame, ctx: &egui::Context,
     owner: &DeviceDetailVisit, target: &LocalCalibrationTarget, shown: client::PadCalibration,
     shown_override: Option<client::PadCalibration>, edit: impl FnOnce(&mut client::ControllerSettings),
@@ -1829,9 +1839,9 @@ fn device_calibration_edit(bp: &BigPicture, f: &mut Frame, ctx: &egui::Context,
     let disables_rumble = shown.rumble_enabled && !next.calibration_for(&target.key).rumble_enabled;
     let result = crate::app::commit_controller_preferences(&before,next,
         || live_calibration_target(bp,f,ctx,owner,target));
-    if result.is_err() {
+    if should_report_calibration_save_failure(&result, || live_calibration_target(bp, f, ctx, owner, target)) {
         f.actions.push(Action::Toast(t!("Could not confirm saved calibration. Check the controller and try again.").into()));
-    } else if disables_rumble && pulse_belongs_to_visit(
+    } else if result.is_ok() && disables_rumble && pulse_belongs_to_visit(
         ctx.data(|data| data.get_temp::<u64>(device_pulse_visit_id())), Some(owner.nonce))
     {
         retire_device_pulse(ctx);
@@ -2113,9 +2123,11 @@ fn finish_calibration_reset(bp: &mut BigPicture, f: &mut Frame, ctx: &Context,
     };
     let saved = crate::app::commit_controller_preferences(&review.before, next, ||
         CalibrationResetScope::live(bp, f, ctx) == Some(review.scope) && review.target.live(bp, f, ctx));
-    if saved.is_err() {
+    if should_report_calibration_save_failure(&saved, ||
+        CalibrationResetScope::live(bp, f, ctx) == Some(review.scope) && review.target.live(bp, f, ctx))
+    {
         f.actions.push(Action::Toast(t!("Could not confirm saved calibration. Check the controller and try again.").into()));
-    } else if old_rumble && !new_rumble && match &review.target {
+    } else if saved.is_ok() && old_rumble && !new_rumble && match &review.target {
         CalibrationResetTarget::Global => true,
         CalibrationResetTarget::Device(owner, _) => pulse_belongs_to_visit(
             ctx.data(|data| data.get_temp::<u64>(device_pulse_visit_id())), Some(owner.nonce)),
@@ -3058,6 +3070,15 @@ mod ui_w06_settings_controller {
         bp
     }
 
+
+    #[test]
+    fn m57l_calibration_save_failure_belongs_to_the_still_current_visit() {
+        let err = Err(std::io::ErrorKind::PermissionDenied.into());
+        assert!(should_report_calibration_save_failure(&err, || true));
+        assert!(!should_report_calibration_save_failure(&err, || false));
+        assert!(!should_report_calibration_save_failure(&Ok(()), ||
+            panic!("successful commits must not recheck failure feedback")));
+    }
 
     #[test]
     fn m43l_calibration_reset_review_uses_fresh_exact_scope_and_preserves_peer() {

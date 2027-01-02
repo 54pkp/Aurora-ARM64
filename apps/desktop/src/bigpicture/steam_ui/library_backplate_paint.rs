@@ -303,13 +303,14 @@ pub(crate) fn paint_library_rail(
     let pad = 16.0 * s;
     let gap = 2.0 * s;
     let inner_gap = 7.5 * s;
-    let layout = |value: &str, color| {
+    let layout_job = |value: &str, color| {
         let mut job = LayoutJob::default();
         job.append(value, 0.0, TextFormat {
             font_id: bold.clone(), color, extra_letter_spacing: 0.5*s, ..Default::default()
         });
-        p.layout_job(job)
+        job
     };
+    let layout = |value: &str, color| p.layout_job(layout_job(value, color));
     let measure = |value: &str| layout(value,Color32::WHITE).size().x;
     let mut shoulders = [None; 2];
     for (i, (bounds, glyph)) in [[38.0, 58.5, 27.0, 20.5], [1289.5, 58.5, 26.0, 20.5]]
@@ -472,12 +473,45 @@ pub(crate) fn paint_library_rail(
 
         let clip = rail_clip.intersect(pill);
         let text = painter.with_clip_rect(clip);
-        let label_galley = layout(&label,ink);
-        text.galley(pos2(x + pad, cy - label_galley.size().y*0.5), label_galley, ink);
-        if let Some(count) = count {
-            let color = if focused { ink } else { Color32::from_rgb(139,146,154) };
-            let galley = layout(&count,color);
-            text.galley(pos2(x + pad + label_w + inner_gap, cy - galley.size().y*0.5),galley,color);
+        let label_x = x + pad;
+        let natural_count_x = label_x + label_w + inner_gap;
+        let count_color = if focused { ink } else { Color32::from_rgb(139,146,154) };
+        let count_galley = count.as_deref().map(|value| layout(value, count_color));
+        // Keep the registration, selection backing and motion at full natural width.
+        // Once an oversized current face exposes its start, reserve room for the
+        // complete inventory inside that same clipped hit, not in the bumper lane.
+        let compact = (|| {
+            let count = count_galley.as_ref()?;
+            if !(selected || focused) || item_w <= width || !clip.is_positive()
+                || label_x < clip.left() {
+                return None;
+            }
+            let count_bounds = primitives::chrome_galley_bounds(count);
+            let count_x = clip.right() - pad - count_bounds.right();
+            let title_right = count_x + count_bounds.left() - inner_gap;
+            // Leave a logical point for glyph overhang/rounding in the font layout.
+            let title_width = title_right - label_x - 1.0;
+            if title_width <= 0.0 || natural_count_x + count_bounds.right() <= clip.right() {
+                return None;
+            }
+            let mut job = layout_job(&label, ink);
+            job.wrap.max_width = title_width;
+            job.wrap.max_rows = 1;
+            job.wrap.break_anywhere = true;
+            job.wrap.overflow_character = Some('…');
+            let title = p.layout_job(job);
+            let title_bounds = primitives::chrome_galley_bounds(&title);
+            if title.rows.first().is_none_or(|row| row.glyphs.len() < 2)
+                || title_bounds.left() + label_x < clip.left()
+                || title_bounds.right() + label_x > title_right {
+                return None;
+            }
+            Some((title, count_x))
+        })();
+        let (label_galley, count_x) = compact.unwrap_or_else(|| (layout(&label, ink), natural_count_x));
+        text.galley(pos2(label_x, cy - label_galley.size().y*0.5), label_galley, ink);
+        if let Some(galley) = count_galley {
+            text.galley(pos2(count_x, cy - galley.size().y*0.5), galley, count_color);
         }
         x += item_w + gap;
     }
@@ -2059,6 +2093,263 @@ mod tests {
                 });
         });
         crate::test_textures::finish_frame(&ctx, &mut output);
+    }
+
+
+    #[test]
+    fn m57q_live_library_rail_keeps_oversized_active_inventory_between_shoulders() {
+        use RecentRailCategory::*;
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert(
+            "rail-fixture-bold".into(),
+            egui::FontData::from_static(include_bytes!(
+                "../../../../../crates/ui/assets/fonts/Inter-Bold.ttf"
+            ))
+            .into(),
+        );
+        fonts.families.insert(
+            FontFamily::Name("bold".into()),
+            vec!["rail-fixture-bold".into()],
+        );
+        ctx.set_fonts(fonts);
+
+        let s = 1.5;
+        let origin = pos2(35.0, 20.0);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(2100.0, 400.0));
+        let scope = Some(egui::Id::new("m57q-live-library"));
+        let long = "OST – Originalmusik und Soundtracks aus der Spielesammlung ".repeat(3);
+        let tabs = [
+            RailTab {
+                category: GreatOnDeck,
+                label: "Kompatibel",
+                count: None,
+            },
+            RailTab {
+                category: AllGames,
+                label: "Alle Spiele",
+                count: Some(10001),
+            },
+            RailTab {
+                category: Installed,
+                label: "Installierte Spiele",
+                count: Some(332),
+            },
+            RailTab {
+                category: Favorites,
+                label: "Persönliche Favoritensammlung",
+                count: Some(12345),
+            },
+            RailTab {
+                category: RemotePlay,
+                label: "Remote Play",
+                count: Some(345),
+            },
+            RailTab {
+                category: Collections,
+                label: "Dynamische Sammlungen und Tags",
+                count: Some(124),
+            },
+            RailTab {
+                category: NonSteam,
+                label: "Steam-fremde Spiele",
+                count: Some(105),
+            },
+            RailTab {
+                category: Soundtracks,
+                label: &long,
+                count: Some(54321),
+            },
+        ];
+        let rail = Rect::from_min_max(
+            origin + vec2(77.0, 40.0) * s,
+            origin + vec2(1277.5, 98.0) * s,
+        );
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut frame = |time, active, reveal, focus| {
+            let mut hits = Vec::new();
+            let mut shoulders = [None; 2];
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    shoulders = paint_library_rail(
+                        ui.painter(),
+                        origin,
+                        s,
+                        &tabs,
+                        active,
+                        reveal,
+                        GlyphFamily::SteamDeck,
+                        [SteamGlyph::Lb, SteamGlyph::Rb],
+                        scope,
+                        false,
+                        |i, hit, clip| {
+                            assert_eq!(i, hits.len());
+                            assert_eq!(clip, rail);
+                            hits.push(hit);
+                            focus && i == reveal
+                        },
+                    );
+                },
+            );
+            textures.finish(&mut output);
+            assert_eq!(hits.len(), tabs.len());
+            assert!(hits.windows(2).all(|w| w[0].right() <= w[1].left()));
+            let [lb, rb] = shoulders.map(|r| r.expect("both actual shoulder badges"));
+            assert!(lb.right() < rail.left() && rb.left() > rail.right());
+
+            let keyed = if focus { reveal } else { active };
+            let hit = hits[keyed];
+            let expected_fill = if focus {
+                Color32::WHITE
+            } else {
+                Color32::from_white_alpha(38)
+            };
+            let indicator = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r)
+                        if r.fill == expected_fill
+                            && (r.rect.center() - hit.center()).length() < 0.02 =>
+                    {
+                        Some(r.rect.intersect(s.clip_rect))
+                    }
+                    _ => None,
+                })
+                .expect("selected pill aligned to the live hit");
+            let hit_visible = hit.intersect(rail);
+            assert_eq!(indicator.x_range(), hit_visible.x_range());
+            assert!(!hit_visible.intersects(lb) && !hit_visible.intersects(rb));
+
+            let mut ink = Vec::new();
+            for shape in output.shapes {
+                if let egui::Shape::Text(t) = shape.shape {
+                    let bounds = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                    if shape.clip_rect.intersects(rail) && bounds.is_positive() {
+                        ink.push((t.galley, bounds, shape.clip_rect));
+                    }
+                }
+            }
+            (hits, ink)
+        };
+
+        let (lead, ink) = frame(1.0, 3, 3, false);
+        let find_count = |text: &str, ink: &[(std::sync::Arc<egui::Galley>, Rect, Rect)]| {
+            let (_, bounds, clip) = ink
+                .iter()
+                .find(|(g, _, _)| g.job.text == text)
+                .expect("numeric count is independently painted");
+            assert!(
+                clip.expand(0.02).contains_rect(*bounds),
+                "inventory {text}: ink {bounds:?} not inside {clip:?}"
+            );
+            *bounds
+        };
+        assert!(rail.contains_rect(find_count("12345", &ink)));
+        for expected in [
+            "PERSÖNLICHE FAVORITENSAMMLUNG",
+            "DYNAMISCHE SAMMLUNGEN UND TAGS",
+        ] {
+            let (title, bounds, clip) = ink
+                .iter()
+                .find(|(g, _, _)| g.job.text == expected)
+                .expect("both long neighboring labels share the live 150% rail");
+            assert!(!title.elided && clip.expand(0.02).contains_rect(*bounds));
+        }
+
+        // This is the real caller's state after selecting the last tab from the
+        // body with RB: the active selection changes; focus remains in the body.
+        let (right, ink) = frame(2.0, 7, 7, false);
+        assert!(
+            right[7].right() > rail.right(),
+            "natural hit width cannot be reduced"
+        );
+        assert!((right[7].left() - rail.left()).abs() < 0.02);
+        assert!(right[0].left() < lead[0].left());
+        let count = find_count("54321", &ink);
+        let (g, title, title_clip) = ink
+            .iter()
+            .find(|(g, _, _)| g.job.text == long.to_uppercase())
+            .expect("same tab title");
+        assert!(g.elided && g.rows.len() == 1);
+        assert!(g.rows[0].glyphs.len() > 1);
+        assert!(title_clip.expand(0.02).contains_rect(*title));
+        assert!(title.right() < count.left());
+
+        let (focused, ink) = frame(2.10, 7, 7, true);
+        assert_eq!(focused, right);
+        assert_eq!(find_count("54321", &ink), count);
+        let (body, _) = frame(2.30, 7, 7, false);
+        assert_eq!(body, right);
+        let (returned, ink) = frame(2.42, 3, 3, false);
+        // First frame starts at the closest pose that reveals this face.
+        assert!(rail.expand(0.02).contains_rect(returned[3]));
+        assert!(rail.contains_rect(find_count("12345", &ink)));
+        let (settled, ink) = frame(2.65, 3, 3, false);
+        assert_eq!(settled, lead);
+        assert!(rail.contains_rect(find_count("12345", &ink)));
+
+        // Use the same clipped callback geometry for actual synthetic egui
+        // pointer input: the RB badge cannot become a tab activation target.
+        let mut clicked = Vec::new();
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let tab_point = pos2(count.center().x, right[7].center().y);
+        let rb_point = origin + vec2(1302.5, 69.0) * s;
+        for (pos, expected) in [(rb_point, None), (tab_point, Some(7))] {
+            for events in [
+                vec![egui::Event::PointerMoved(pos)],
+                vec![button(pos, true)],
+                vec![button(pos, false)],
+            ] {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        paint_library_rail(
+                            ui.painter(),
+                            origin,
+                            s,
+                            &tabs,
+                            7,
+                            7,
+                            GlyphFamily::SteamDeck,
+                            [SteamGlyph::Lb, SteamGlyph::Rb],
+                            None,
+                            false,
+                            |i, hit, clip| {
+                                if ui
+                                    .interact(
+                                        hit.intersect(clip),
+                                        egui::Id::new(("m57q-hit", i)),
+                                        egui::Sense::click(),
+                                    )
+                                    .clicked()
+                                {
+                                    clicked.push(i);
+                                }
+                                false
+                            },
+                        );
+                    },
+                );
+                textures.finish(&mut out);
+            }
+            assert_eq!(clicked, expected.into_iter().collect::<Vec<_>>());
+            clicked.clear();
+        }
     }
 
     #[test]
