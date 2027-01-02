@@ -2037,6 +2037,43 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_preview_rebases_only_untouched_fields_on_delayed_refresh() {
+        let committed = ProfileEdit {
+            summary: "saved \u{65e5}\u{672c}\u{8a9e}".into(),
+            persona_name: "Original".into(),
+            theme: "base theme".into(),
+            privacy: ProfilePrivacy { profile: 1, ..Default::default() },
+            ..Default::default()
+        };
+        let mut base = Some(committed.clone());
+        let mut draft = committed.clone();
+        draft.summary = "discarded \u{1f31f}".into();
+        draft.persona_name = "discarded name".into();
+        draft.theme = "independent draft".into();
+        cancel_general(&mut draft, &committed);
+        assert_eq!(draft.summary, committed.summary);
+        assert_eq!(draft.persona_name, committed.persona_name);
+        assert_eq!(draft.theme, "independent draft");
+        draft.summary = "new \u{7e41}\u{9ad4} \u{1f469}\u{200d}\u{1f4bb}".into();
+        let mut draft = Some(draft);
+        let mut fresh = committed;
+        fresh.summary = "delayed prior summary \u{65e7}".into();
+        fresh.persona_name = "Fresh untouched name".into();
+        fresh.favorite_badge = 7;
+        refresh_draft(&mut base, &mut draft, &fresh);
+        assert_eq!(base.as_ref(), Some(&fresh));
+        let mut draft = draft.unwrap();
+        assert_eq!(draft.summary, "new \u{7e41}\u{9ad4} \u{1f469}\u{200d}\u{1f4bb}");
+        assert_eq!(draft.persona_name, "Fresh untouched name");
+        assert_eq!(draft.theme, "independent draft");
+        assert_eq!(draft.favorite_badge, 7);
+        assert_eq!(draft.privacy.profile, 1);
+        cancel_general(&mut draft, base.as_ref().unwrap());
+        assert_eq!(draft.summary, fresh.summary);
+        assert_eq!(draft.theme, "independent draft");
+    }
+
+    #[test]
     fn cancel_only_restores_general_and_refresh_keeps_other_drafts() {
         let old = ProfileEdit { summary: "old".into(), ..Default::default() };
         let mut base = Some(old.clone());

@@ -380,6 +380,10 @@ pub struct State {
     pub showcases: crate::read_cache::ReadCache<SteamId, Result<Vec<model::Showcase>, String>, 64>,
     /// Steam's profile page data (right column, top friends, recent activity).
     pub profile_pages: crate::read_cache::ReadCache<SteamId, Result<model::ProfilePage, String>, 64>,
+    // A completed entry keeps the exact receipt until cache eviction or retirement.
+    profile_page_reads: crate::read_cache::ReadCache<SteamId, (model::ProfilePageRead, bool), 64>,
+    profile_page_highwater: u64,
+    profile_page_retired_sequence: u64,
     /// Previous names per profile.
     pub aliases: crate::read_cache::ReadCache<SteamId, Result<Vec<model::Alias>, String>, 64>,
     /// Custom profile URLs (lowercase) resolved to SteamIDs.
@@ -997,7 +1001,7 @@ impl State {
         self.hub.retire_home_activity();
         self.hub = Default::default();
         self.profiles.clear();
-        self.profile_pages.clear();
+        self.retire_profile_page_reads();
         self.comments.clear();
         self.showcases.clear();
         self.aliases.clear();
@@ -1392,6 +1396,45 @@ impl State {
         receipt.same_request(request).then_some(result)
     }
 
+    fn retire_profile_page_reads(&mut self) {
+        // Only retire a generation at an actual scope boundary. Independent
+        // profiles may start in either order during a live connection.
+        self.profile_page_retired_sequence = self.profile_page_retired_sequence.max(self.profile_page_highwater);
+        self.profile_page_reads.clear();
+        self.profile_pages.clear();
+    }
+
+    fn profile_page_read_current(&self, read: model::ProfilePageRead) -> bool {
+        self.phase == Phase::LoggedIn && self.account != "demo" && self.online()
+            && read.current(self.steam_id, self.launch_epoch)
+    }
+
+    fn start_profile_page_read(&mut self, read: model::ProfilePageRead) {
+        if !self.profile_page_read_current(read)
+            || read.sequence <= self.profile_page_retired_sequence
+            || self.profile_page_reads.get(&read.subject).is_some_and(|(old, _)| old.sequence >= read.sequence)
+        { return; }
+        self.profile_page_highwater = self.profile_page_highwater.max(read.sequence);
+        self.profile_page_reads.insert(read.subject, (read, false));
+        self.profile_pages.remove(&read.subject);
+    }
+
+    fn finish_profile_page_read(&mut self, read: model::ProfilePageRead, result: &Result<model::ProfilePage, String>) {
+        if !self.profile_page_read_current(read) { return; }
+        let Some((current, settled)) = self.profile_page_reads.get_mut(&read.subject) else { return; };
+        if *current != read || *settled { return; }
+        *settled = true;
+        self.profile_pages.insert(read.subject, result.clone());
+    }
+
+    /// Only an actually admitted and settled request can acknowledge a page.
+    pub fn profile_page_receipt(&self, read: model::ProfilePageRead) -> Option<&Result<model::ProfilePage, String>> {
+        if !self.profile_page_read_current(read) { return None; }
+        self.profile_page_reads.get(&read.subject)
+            .filter(|(current, settled)| *current == read && *settled)?;
+        self.profile_pages.get(&read.subject)
+    }
+
     fn current_review_owner(&self)->bool{
         self.phase==Phase::LoggedIn && self.account!="demo" && self.online()
             && self.profile_review_login==Some((self.steam_id,self.launch_epoch))
@@ -1701,6 +1744,14 @@ impl State {
         {
             self.retire_force_exit_review();
         }
+        let page_read_floor = if matches!(projected.as_ref(), Event::Connecting | Event::LoggedIn { .. }
+            | Event::LoggedOut { .. } | Event::LoginCancelled | Event::LoginFailed(_) | Event::ConnectionError { .. })
+            || matches!(projected.as_ref(), Event::Link(link) if *link != crate::Link::Online)
+            || matches!(projected.as_ref(), Event::LaunchEpoch { owner, epoch } if *owner == self.steam_id && *epoch > self.launch_epoch)
+        {
+            self.profile_page_retired_sequence.max(self.profile_page_highwater)
+        } else { self.profile_page_retired_sequence };
+        let page_read_highwater = self.profile_page_highwater;
         let force_exit_floor = self.force_exit_ordinary_floor;
         let floor = self.connection_attempt_floor;
         let startup_floor = self.startup_movies_epoch_floor;
@@ -1711,6 +1762,8 @@ impl State {
         let notification_floor = self.notification_read_epoch_floor;
         let prior = self.connection_attempt;
         self.apply_projected(&projected);
+        self.profile_page_retired_sequence = self.profile_page_retired_sequence.max(page_read_floor);
+        self.profile_page_highwater = self.profile_page_highwater.max(page_read_highwater);
         self.force_exit_ordinary_floor = self.force_exit_ordinary_floor.max(force_exit_floor);
         self.startup_movies_epoch_floor = self.startup_movies_epoch_floor.max(startup_floor);
         self.recent_players_epoch_floor = self.recent_players_epoch_floor.max(recent_players_floor);
@@ -1743,6 +1796,7 @@ impl State {
             || matches!(e, Event::LaunchEpoch { owner, epoch } if *owner == self.steam_id && *epoch > self.launch_epoch)
         {
             self.retire_profile_review_receipts();
+            self.retire_profile_page_reads();
         } else if !self.scoped_profile_reviews.is_empty() {
             // A cancelled view cannot read its weak receipt even before
             // the next event; that event also drops its bounded cache data.
@@ -2006,9 +2060,9 @@ impl State {
             Event::Showcases { steam_id, result } => {
                 self.showcases.insert(*steam_id, result.clone());
             }
-            Event::ProfilePage { steam_id, result } => {
-                self.profile_pages.insert(*steam_id, result.clone());
-            }
+            Event::ProfilePage { .. } => {} // Without an exact request, no cache authority.
+            Event::ProfilePageReadStarted { read } => self.start_profile_page_read(*read),
+            Event::ProfilePageReadFinished { read, result } => self.finish_profile_page_read(*read, result),
             Event::Aliases { steam_id, result } => {
                 self.aliases.insert(*steam_id, result.clone());
             }

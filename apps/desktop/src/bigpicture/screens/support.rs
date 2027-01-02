@@ -1330,11 +1330,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
         let mut games = f.app.local.games.iter().filter(|g| g.app_id == id);
         let game = games.next().filter(|_| games.next().is_none());
         let install = game.map(|g| g.state);
-        let found = if !bp.in_game() && install.is_some_and(complete_manifest) {
-            check_folders(ui, f.app).ready.get().map(|rows| rows.contains_key(&id))
-        } else {
-            None
-        };
+        let check = (!bp.in_game() && install.is_some_and(complete_manifest))
+            .then(|| check_folders(ui, f.app));
+        let found = check.as_ref().and_then(|check| check.ready.get()).map(|rows| rows.contains_key(&id));
         let label = install
             .filter(|v| *v != InstallState::Unknown)
             .map(|v| i18n::tr_dyn(v.label()))
@@ -1452,16 +1450,44 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
                     detail::RetryPaint::Unavailable if found == Some(true) && !awaiting_catalog => t!("Installed files"),
                     detail::RetryPaint::Unavailable => t!("Unavailable"),
                 };
+                let offer_id = retry_id.with("painted-action");
+                let result = check.as_ref().filter(|_| {
+                    paint == detail::RetryPaint::Action && !closing_local && returning_local.is_none()
+                }).map(|check| &check.ready);
+                let prior = result.and_then(|result| {
+                    ui.data(|d| d.get_temp::<detail::RetryOffer>(offer_id))
+                        .filter(|offered| offered.same_offer(panel, ui, result))
+                });
+                let contact = prior.as_ref().and_then(|offered| offered.pointer_contact(ui));
+                bp.focus.witness_next_pointer_click(retry_row, contact);
                 let (pressed, row) = detail::control(bp, ui, f, retry_row, &mut y, icons::INFO, label);
-                if pressed && paint == detail::RetryPaint::Action && can_act && returning_local.is_none() {
+                let retry_now = detail::RetryOffer::dispatch(prior.as_ref(), ui, pressed, can_act);
+                if retry_now {
                     // Only an explicit repeat after a current, complete negative
                     // may replace the cell; an old worker cannot publish into it.
-                    ui.ctx().data_mut(|d| d.remove::<FolderCheck>(Id::unique("bp-lib-folders")));
+                    ui.ctx().data_mut(|d| {
+                        d.remove::<FolderCheck>(Id::unique("bp-lib-folders"));
+                        d.remove::<detail::RetryOffer>(offer_id);
+                    });
                     let anchor = detail::RetryAnchor::new(panel, frame, support_opener_fraction(row, ui.clip_rect()), paint);
                     ui.data_mut(|d| d.insert_temp(retry_id, anchor));
                     detail::restore_local_focus(bp, retry_row);
                     ui.ctx().request_repaint();
-                } else if let Some(mut anchor) = retry {
+                } else {
+                    // Do not transfer a released pointer into the next contact.
+                    let held = ui.input(|input| input.pointer.primary_down());
+                    let next = result.and_then(|result| {
+                        detail::RetryOffer::new(panel, ui, row, result, contact.filter(|_| held))
+                    });
+                    ui.data_mut(|d| {
+                        if let Some(next) = next {
+                            d.insert_temp(offer_id, next);
+                        } else {
+                            d.remove::<detail::RetryOffer>(offer_id);
+                        }
+                    });
+                }
+                if !retry_now && let Some(mut anchor) = retry {
                     if bp.focus.current == Some(retry_row) {
                         if anchor.relayout(paint, found) && !bp.focus.moved
                             && let Some(fraction) = anchor.fraction

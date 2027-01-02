@@ -1035,6 +1035,91 @@ mod tests {
         assert!(!ctrl.is_configured());
     }
 
+    #[test]
+    fn m51d_wrong_submission_cancel_and_reopen_do_not_transfer_a_draft_or_refund_attempts() {
+        use crate::bigpicture::{
+            Press,
+            pin_modal::{KeypadCell, PinInputMode, PinLockModal, PinModalOutcome, PinModalPurpose},
+        };
+
+        // Synthetic inputs only. The test modal disables persistence, and
+        // the same in-memory controller owns the entire attempt budget.
+        for mode in [PinInputMode::Numeric, PinInputMode::QuickPin] {
+            let correct = PinCode::from_digits("2468").unwrap();
+            let mut ctrl = PinLockController::from_record(PinLockRecord::with_salt(
+                &correct, "m51d-synthetic", LockScreenPolicy::default(),
+            ));
+            let confirm = match mode {
+                PinInputMode::Numeric => Press::Y,
+                PinInputMode::QuickPin => Press::Start,
+            };
+            let enter = |modal: &mut PinLockModal, ctrl: &mut PinLockController, count, now| {
+                for _ in 0..count {
+                    match mode {
+                        PinInputMode::Numeric => assert!(modal.push_digit(9, ctrl, now)),
+                        PinInputMode::QuickPin => {
+                            assert_eq!(
+                                modal.apply_press(Press::X, ctrl, now).0,
+                                PinModalOutcome::Pending
+                            );
+                        }
+                    }
+                }
+            };
+            let open = |now| {
+                let mut modal = PinLockModal::open(PinModalPurpose::Unlock, now);
+                modal.set_input_mode(mode);
+                modal
+            };
+
+            let mut modal = open(100);
+            enter(&mut modal, &mut ctrl, MIN_PIN_LEN, 100);
+            for _ in 0..3 {
+                assert_eq!(
+                    modal.apply_press(confirm, &mut ctrl, 100).0,
+                    PinModalOutcome::Pending
+                );
+            }
+            assert_eq!(modal.entered_len(), 0, "failed confirmation consumes its draft once");
+            assert_eq!(ctrl.failed_attempts(), 1, "duplicate confirmation has no second draft");
+
+            enter(&mut modal, &mut ctrl, MIN_PIN_LEN - 1, 101);
+            assert_eq!(
+                modal.apply_press(Press::B, &mut ctrl, 101).0,
+                PinModalOutcome::Cancelled
+            );
+            assert_eq!(modal.entered_len(), 0, "Back retires even an incomplete draft");
+            let mut modal = open(102);
+            assert_eq!(modal.entered_len(), 0);
+            assert_eq!(modal.apply_press(confirm, &mut ctrl, 102).0, PinModalOutcome::Pending);
+            assert_eq!(ctrl.failed_attempts(), 1, "reopen is not an attempt refund");
+
+            // Exercise the same retirement method used when the presenting
+            // input surface loses focus, without depending on a real window.
+            enter(&mut modal, &mut ctrl, MIN_PIN_LEN, 103);
+            modal.retire_entry();
+            assert_eq!(modal.entered_len(), 0, "focus retirement clears ready input");
+            assert_ne!(modal.focused_cell(), KeypadCell::Confirm);
+            assert_eq!(modal.apply_press(confirm, &mut ctrl, 103).0, PinModalOutcome::Pending);
+            assert_eq!(ctrl.failed_attempts(), 1);
+
+            for (now, attempts) in [(104, 2), (105, 3)] {
+                enter(&mut modal, &mut ctrl, MIN_PIN_LEN, now);
+                assert_eq!(modal.apply_press(confirm, &mut ctrl, now).0, PinModalOutcome::Pending);
+                assert_eq!(ctrl.failed_attempts(), attempts, "one new complete draft, one attempt");
+                assert_eq!(modal.entered_len(), 0);
+            }
+            assert_eq!(ctrl.state(), PinLockState::CooldownUntil(110));
+            assert_eq!(modal.apply_press(Press::B, &mut ctrl, 106).0, PinModalOutcome::Cancelled);
+            let mut modal = open(107);
+            assert!(!modal.push_digit(7, &ctrl, 107));
+            assert_eq!(modal.apply_press(confirm, &mut ctrl, 107).0, PinModalOutcome::Pending);
+            assert_eq!(ctrl.failed_attempts(), 3);
+            assert_eq!(ctrl.remaining_cooldown_secs(107), 3);
+            assert!(!ctrl.can_access_surface(RestrictedSurface::Settings));
+        }
+    }
+
     fn deck_pin() -> PinCode {
         PinCode::new(vec![
             PinInputKey::Lb,

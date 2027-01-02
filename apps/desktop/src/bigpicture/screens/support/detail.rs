@@ -296,6 +296,94 @@ impl RetryAnchor {
     }
 }
 
+
+/// Witness for an actually painted, actionable row. A page visit can retain
+/// navigation during a scan, but that is not consent to retry a new result.
+#[derive(Clone)]
+pub(super) struct RetryOffer {
+    panel: Panel,
+    viewport: egui::ViewportId,
+    frame: u64,
+    row: Rect,
+    result: std::sync::Weak<std::sync::OnceLock<InstalledRows>>,
+    contact: Option<Rect>,
+}
+
+impl RetryOffer {
+    pub(super) fn new(
+        panel: Panel,
+        ui: &Ui,
+        row: Rect,
+        result: &std::sync::Arc<std::sync::OnceLock<InstalledRows>>,
+        contact: Option<Rect>,
+    ) -> Option<Self> {
+        row_reachable(row, ui.clip_rect(), ui.is_visible(), ui.is_sizing_pass(), ui.ctx().will_discard())
+            .then(|| Self {
+                panel,
+                viewport: ui.ctx().viewport_id(),
+                frame: ui.ctx().cumulative_frame_nr(),
+                row,
+                result: std::sync::Arc::downgrade(result),
+                contact: contact.filter(|&origin| origin == row),
+            })
+    }
+
+    pub(super) fn same_offer(
+        &self,
+        panel: Panel,
+        ui: &Ui,
+        result: &std::sync::Arc<std::sync::OnceLock<InstalledRows>>,
+    ) -> bool {
+        self.panel == panel
+            && self.viewport == ui.ctx().viewport_id()
+            && ui.ctx().cumulative_frame_nr().checked_sub(self.frame).is_some_and(|age| age <= 1)
+            && self.result.ptr_eq(&std::sync::Arc::downgrade(result))
+    }
+
+    pub(super) fn was_painted(&self, ui: &Ui) -> bool {
+        ui.ctx().cumulative_frame_nr().checked_sub(self.frame) == Some(1)
+    }
+
+    pub(super) fn dispatch(previous: Option<&Self>, ui: &Ui, pressed: bool, can_act: bool) -> bool {
+        pressed && can_act && previous.is_some_and(|offered| offered.was_painted(ui))
+    }
+
+    // The logical focus key survives, but a release must have begun on this
+    // exact result/visible row. Focus compares this witness to real hit geometry.
+    pub(super) fn pointer_contact(&self, ui: &Ui) -> Option<Rect> {
+        if ui.ctx().current_pass_index() != 0 {
+            return self.contact;
+        }
+        let was_painted = self.was_painted(ui);
+        ui.input(|input| {
+            use egui::{Event, PointerButton, TouchPhase};
+            let mut edges = input.raw.events.iter().filter_map(|event| match event {
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed, .. } => {
+                    Some((*pos, *pressed))
+                }
+                _ => None,
+            });
+            if input.raw.events.iter().any(|event| matches!(event,
+                Event::WindowFocused(false) | Event::Touch { phase: TouchPhase::Cancel, .. }))
+            {
+                return None;
+            }
+            match edges.next() {
+                Some((pos, true)) if was_painted && self.row.contains(pos) => {
+                    match edges.next() {
+                        None => Some(self.row),
+                        Some((up, false)) if self.row.contains(up) && edges.next().is_none() => Some(self.row),
+                        _ => None,
+                    }
+                }
+                Some((pos, false)) if self.row.contains(pos) && edges.next().is_none() => self.contact,
+                None if input.pointer.primary_down() => self.contact,
+                _ => None,
+            }
+        })
+    }
+}
+
 pub(super) fn can_recheck(install: Option<InstallState>, found: Option<bool>, in_game: bool) -> bool {
     !in_game && install.is_some_and(super::complete_manifest) && found == Some(false)
 }
@@ -699,6 +787,107 @@ mod tests {
         assert!(pending.observe(Panel { scope: (8, Some(42)), ..verified }, true, 102).is_none());
         assert!(pending.observe(verified, false, 102).is_none());
         assert!(pending.observe(verified, true, 103).is_none());
+    }
+
+    #[test]
+    fn m51d_retry_receipt_fences_pending_releases_and_another_game() {
+        use std::sync::{Arc, OnceLock};
+        use egui::{Context, Event, Modifiers, PointerButton, RawInput, Sense};
+
+        let ctx = Context::default();
+        let row = Rect::from_min_size(pos2(20.0, 30.0), vec2(180.0, 40.0));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 260.0));
+        let center = row.center();
+        let id = Id::unique("stable-local-recheck-focus-id");
+        let a = Panel { scope: (7, Some(42)), epoch: 9, visit: 17,
+            install: Some(InstallIssue::FolderUnavailable), failure: None };
+        let b = Panel { scope: (7, Some(43)), visit: 19, ..a };
+        let failed = || Arc::new(OnceLock::from(InstalledRows::new()));
+        let first = failed();
+        let second = Arc::new(OnceLock::<InstalledRows>::new());
+        let third = failed();
+        let edge = |pressed| Event::PointerButton {
+            pos: center, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let mut offered = None::<RetryOffer>;
+        let mut paint = |panel: Panel, cell: &Arc<OnceLock<InstalledRows>>, confirm, events| {
+            let mut result = None;
+            let mut frame = ctx.run_ui(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                let action = RetryPaint::project(
+                    Some(InstallState::Installed), cell.get().map(|rows| rows.contains_key(&panel.scope.1.unwrap())),
+                    true,
+                ) == RetryPaint::Action;
+                let prior = offered.take().filter(|prior| action && prior.same_offer(panel, ui, cell));
+                let contact = prior.as_ref().and_then(|prior| prior.pointer_contact(ui));
+                let response = ui.interact(row, id, Sense::click());
+                let valid_click = response.clicked() && contact == Some(response.rect)
+                    && response.interact_rect == response.rect && response.enabled();
+                let dispatch = RetryOffer::dispatch(prior.as_ref(), ui, valid_click || confirm, action);
+                let held = ui.input(|input| input.pointer.primary_down());
+                offered = if action && !dispatch {
+                    RetryOffer::new(panel, ui, row, cell, contact.filter(|_| held))
+                } else {
+                    None
+                };
+                result = Some((response.clicked(), dispatch));
+            });
+            crate::test_textures::finish_frame(&ctx, &mut frame);
+            result.unwrap()
+        };
+
+        assert_eq!(paint(a, &first, false, vec![]), (false, false));
+        assert_eq!(paint(a, &first, true, vec![]), (false, true));
+        assert_eq!(paint(a, &second, false, vec![]), (false, false));
+        assert_eq!(paint(a, &second, false, vec![Event::PointerMoved(center), edge(true)]), (false, false));
+        second.set(InstalledRows::new()).unwrap();
+        assert!(first.get().unwrap().is_empty());
+        assert_eq!(paint(a, &second, false, vec![]), (false, false));
+        // Egui still sees a click on the stable ID; it cannot confer retry.
+        assert_eq!(paint(a, &second, false, vec![edge(false)]), (true, false));
+        assert_eq!(paint(a, &second, false, vec![edge(true)]), (false, false));
+        assert_eq!(paint(a, &second, false, vec![edge(false)]), (true, true));
+
+        // A subsequent result that completed before its first paint, and
+        // another game with the same row geometry, each need their own offer.
+        assert_eq!(paint(a, &third, true, vec![]), (false, false));
+        assert_eq!(paint(b, &third, true, vec![]), (false, false));
+        assert_eq!(paint(b, &third, true, vec![]), (false, true));
+
+        // A down on a valid offer may not transfer to an equally
+        // actionable replacement cell before its up.
+        assert_eq!(paint(b, &third, false, vec![]), (false, false));
+        assert_eq!(paint(b, &third, false, vec![edge(true)]), (false, false));
+        let fourth = failed();
+        assert_eq!(paint(b, &fourth, false, vec![]), (false, false));
+        assert_eq!(paint(b, &fourth, false, vec![edge(false)]), (true, false));
+        assert_eq!(paint(b, &fourth, false, vec![edge(true)]), (false, false));
+        assert_eq!(paint(b, &fourth, false, vec![edge(false)]), (true, true));
+    }
+    #[test]
+    fn m51d_cancel_keeps_the_details_opener_not_the_retry_anchor() {
+        let installed = Some(InstallState::Installed);
+        let missing = Panel { scope: (7, Some(42)), epoch: 9, visit: 17,
+            install: InstallIssue::project(installed, Some(false)), failure: None };
+        let aperture = Rect::from_min_size(pos2(0.0, 5.0), vec2(248.0, 130.0));
+        let opener = Rect::from_min_size(pos2(10.0, 41.0), vec2(220.0, 40.0));
+        let def = super::super::support_opener_fraction(opener, aperture).unwrap();
+        let opened = OpenPanel::open_nonempty(missing, Some(def), 10).unwrap();
+        let retry = RetryAnchor::new(missing, 10, Some(0.8), RetryPaint::Action);
+        let pending = Panel { install: InstallIssue::project(installed, None), ..missing };
+        let (retired, _) = opened.observe(pending, true, 11, Some(false)).unwrap();
+        assert!(!retired.current(missing, true, 12));
+        let (back, returning) = retired.observe(missing, true, 12, Some(true)).unwrap();
+        assert!(returning && back.returned);
+        let shifted = Rect::from_min_size(pos2(10.0, -20.0), vec2(220.0, 50.0));
+        let offset = super::super::support_return_target(shifted, aperture, 200.0, back.opener_fraction.unwrap()).unwrap();
+        let retry_target = super::super::support_return_target(shifted, aperture, 200.0, retry.fraction.unwrap()).unwrap();
+        assert!((offset - retry_target).abs() > 20.0);
+        let restored = shifted.translate(vec2(0.0, 200.0 - offset));
+        let actual = super::super::support_opener_fraction(restored, aperture).unwrap();
+        assert!((actual - def).abs() < 1e-4);
+        let new_game = Panel { scope: (7, Some(43)), visit: 19, ..missing };
+        assert!(back.observe(new_game, true, 13, Some(true)).is_none());
+        assert!(retry.observe(new_game, true, 11).is_none());
     }
 
     #[test]

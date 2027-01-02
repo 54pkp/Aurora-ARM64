@@ -252,13 +252,22 @@ fn verified_unverified_preference_family(
 }
 
 fn panel_family(state: &State, key: Key) -> Option<(family::FamilyGuardScope, &Family)> {
-    if let (Some(scope), Some(group)) = (
+    let (scope, group) = if let (Some(scope), Some(group)) = (
         identity::copy_access_scope(state, key.1),
         identity::selectable_family(state, key.1),
     ) {
-        return Some((scope, group));
+        (scope, group)
+    } else {
+        verified_unverified_preference_family(state, key)?
+    };
+    // A current personal licence can arrive before Family updates its owner
+    // list. Until the sources agree, the old borrowed catalogue proves neither
+    // whose copy to review nor whose activity to display. Keep a real personal
+    // row when both sources agree; this is not a change to launch admission.
+    if state.has_current_catalog_license(key.1) && !group.copies(key.1, key.0).contains(&key.0) {
+        return None;
     }
-    verified_unverified_preference_family(state, key)
+    Some((scope, group))
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -3545,6 +3554,180 @@ mod tests {
         let (_, details, review) = sheet.presentation(&state);
         assert!(details.iter().all(|line| !line.contains("Old copy fixture")));
         assert!(!review && sheet.secondary_action(&state, review).is_none());
+    }
+
+    fn m51d_publish_personal(state: &mut State, epoch: u64, turn: u64, app: Option<AppId>) {
+        for apps in [None, Some(std::sync::Arc::new(app.into_iter().collect()))] {
+            state.apply(&Event::CurrentCatalogLicense(client::CurrentCatalogLicense {
+                owner: 7, epoch, turn, apps,
+            }));
+        }
+    }
+
+    #[test]
+    fn m51d_exact_personal_receipt_retires_borrowed_confirmation_and_readback() {
+        let key = (7, 91);
+        let epoch = 51;
+        let (mut state, mut group) = w47_copy_fixture(&[8, 9]);
+        state.apply(&Event::Link(client::Link::Online));
+        state.apply(&Event::LaunchEpoch { owner: key.0, epoch });
+        state.apply(&Event::InventoryAccess { owner: key.0, key: std::sync::Arc::new(()) });
+        group.shared.push(model::SharedApp { app_id: 92, owners: vec![8, 9], ..Default::default() });
+        group.preferred.push((92, 8));
+        w47_copy_catalogue(&mut state, &group);
+        state.apply(&Event::Apps([key.1, 92].into_iter().map(|app_id| model::OwnedApp {
+            app_id, ..Default::default()
+        }).collect()));
+
+        // Holder differs from the copy owner. Only copy 9 can be selected.
+        w47_copy_running(&mut state, key.1, vec![model::FamilyPlayingMember { member: 9, owner: 8 }]);
+        let book = Catalog::read(&state, key).expect("authenticated borrowed catalogue");
+        assert_eq!(book.occupancy.as_ref().unwrap().reported_holder(8), Some(9));
+        assert_eq!(book.occupancy.as_ref().unwrap().reported_holder(9), None);
+        assert_eq!(chooser_actions(&book), vec![9]);
+        let make_manage = || ManageState {
+            family_details: Some(key),
+            family_copy: Panel {
+                fresh_for: Some(key.0), fresh_family: Some(group.id), catalog: Some(book.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut waiting = make_manage();
+        waiting.family_copy.select(9, 10, None);
+        let (request_id, old) = waiting.family_copy.confirm(Some(&book), 11, None).unwrap();
+        assert_eq!(old.lender, 9);
+        waiting.dismiss_family();
+        assert_eq!(waiting.family_copy.pending, Some((request_id, old)));
+
+        let mut manage = make_manage();
+        manage.family_copy.select(9, 10, None);
+        assert_eq!(manage.family_copy.review.unwrap().lender, 9);
+        m51d_publish_personal(&mut state, epoch, 1, Some(92));
+        assert!(state.has_current_catalog_license(92));
+        assert!(Catalog::read(&state, key).as_ref() == Some(&book));
+
+        // An independent personal receipt for this title does not rewrite the
+        // Family roster or running report, but it retires the wrong chooser.
+        m51d_publish_personal(&mut state, epoch, 2, Some(key.1));
+        assert!(state.has_current_catalog_license(key.1));
+        assert!(family::copy_occupancy(&state, key.1).is_some());
+        let conflicting = Catalog::read(&state, key);
+        assert!(manage.family_copy.confirm(conflicting.as_ref(), 11, None).is_none(),
+            "a fresh controller confirm must not send the stale borrowed preference");
+        assert!(conflicting.is_none(), "do not expose the old borrower rows or their availability");
+        assert!(manage.family_copy.pending.is_none());
+
+        // Reopening before the old response doesn't turn it into new consent or
+        // present any of the now-disputed borrowed copy details.
+        waiting.family_details = Some(key);
+        let readback = Event::PreferredCopyChanged {
+            request_id, steam_id: key.0, family_id: old.family, app_id: key.1,
+            lender: old.lender, result: Ok(()),
+        };
+        state.apply(&readback);
+        waiting.family_event(&readback, key.0);
+        let observed = Catalog::read(&state, key);
+        waiting.family_copy.verify_accepted(key, observed.as_ref());
+        assert!(waiting.family_copy.pending.is_none() && waiting.family_copy.review.is_none());
+        assert_eq!(waiting.family_copy.notice_for(key),
+            Some(t!("Could not verify the change. Refresh family copies to check your preference.")));
+
+        // Once the sources agree on the personal copy, a different, genuinely
+        // new review may choose B. A prior controller A still cannot do it.
+        waiting.dismiss_family();
+        group.shared[0].owners = vec![7, 9];
+        group.preferred = vec![(key.1, 7), (92, 8)];
+        let refresh = Event::Family { steam_id: key.0, result: Ok(model::FamilyStatus {
+            family: Some(group.clone()), role: model::FamilyRole::Adult, ..Default::default()
+        }) };
+        state.apply(&refresh);
+        waiting.family_event(&refresh, key.0);
+        waiting.family_details = Some(key);
+        let fresh = Catalog::read(&state, key).expect("current family and personal catalogues agree");
+        assert!(fresh.has_personal_copy());
+        assert_eq!(fresh.copy_use(9), CopyUse::Unknown);
+        waiting.family_copy.catalog = Some(fresh.clone());
+        assert!(waiting.family_copy.confirm(Some(&fresh), 13, None).is_none());
+        waiting.family_copy.select(9, 14, None);
+        assert_eq!(waiting.family_copy.confirm(Some(&fresh), 15, None).unwrap().1.lender, 9);
+    }
+
+    #[test]
+    fn m51d_late_exact_response_does_not_verify_a_disputed_borrow_after_reopen() {
+        let key = (7, 91);
+        let epoch = 52;
+        let (mut state, group) = w47_copy_fixture(&[8, 9]);
+        state.apply(&Event::LaunchEpoch { owner: key.0, epoch });
+        state.apply(&Event::InventoryAccess { owner: key.0, key: std::sync::Arc::new(()) });
+        w47_copy_catalogue(&mut state, &group);
+        state.apply(&Event::Apps(vec![model::OwnedApp { app_id: key.1, ..Default::default() }]));
+        w47_copy_running(&mut state, key.1, vec![]);
+        let book = Catalog::read(&state, key).unwrap();
+        let mut manage = ManageState {
+            family_details: Some(key),
+            family_copy: Panel {
+                fresh_for: Some(key.0), fresh_family: Some(group.id), catalog: Some(book.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        manage.family_copy.select(9, 20, None);
+        let (request_id, old) = manage.family_copy.confirm(Some(&book), 21, None).unwrap();
+        manage.dismiss_family();
+        m51d_publish_personal(&mut state, epoch, 1, Some(key.1));
+        assert!(state.has_current_catalog_license(key.1));
+        manage.family_details = Some(key);
+        let result = Event::PreferredCopyChanged {
+            request_id, steam_id: key.0, family_id: old.family, app_id: key.1,
+            lender: old.lender, result: Ok(()),
+        };
+        state.apply(&result);
+        manage.family_event(&result, key.0);
+        assert!(manage.family_copy.accepted.is_some(), "the exact receipt reaches the UI reducer");
+        let live = Catalog::read(&state, key);
+        manage.family_copy.verify_accepted(key, live.as_ref());
+        assert_eq!(manage.family_copy.notice_for(key),
+            Some(t!("Could not verify the change. Refresh family copies to check your preference.")));
+        assert!(manage.family_copy.review.is_none());
+        assert!(manage.family_copy.confirm(live.as_ref(), 22, None).is_none());
+    }
+
+    #[test]
+    fn m51d_anonymous_occupant_is_not_a_free_alternative_and_back_retires_review() {
+        let key = (7, 91);
+        let (mut state, group) = w47_copy_fixture(&[8, 9]);
+        w47_copy_running(&mut state, key.1, vec![model::FamilyPlayingMember { member: 8, owner: 0 }]);
+        let unknown = Catalog::read(&state, key).unwrap();
+        assert_eq!(unknown.copy_use(9), CopyUse::Unknown);
+        assert_eq!(unknown.occupancy.as_ref().unwrap().reported_holder(9), None);
+        assert_eq!(copy_use_detail(&state, &unknown, 9), t!("Copy use not verified"));
+        assert!(chooser_actions(&unknown).is_empty());
+        let mut manage = ManageState {
+            family_details: Some(key),
+            family_copy: Panel {
+                fresh_for: Some(key.0), fresh_family: Some(group.id), catalog: Some(unknown),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        manage.family_copy.select(9, 30, None);
+        assert!(manage.family_copy.review.is_none());
+        w47_copy_running(&mut state, key.1, vec![model::FamilyPlayingMember { member: 9, owner: 8 }]);
+        let free = Catalog::read(&state, key).unwrap();
+        assert_eq!(free.occupancy.as_ref().unwrap().reported_holder(8), Some(9));
+        assert_eq!(free.occupancy.as_ref().unwrap().reported_holder(9), None);
+        assert_eq!(chooser_actions(&free), vec![9]);
+        assert!(manage.family_copy.refresh_occupancy(&state));
+        manage.family_copy.select(9, 31, None);
+        assert!(manage.family_copy.review.is_some());
+        manage.dismiss_family();
+        manage.family_details = Some(key);
+        manage.family_copy.catalog = Some(free.clone());
+        assert!(manage.family_copy.confirm(Some(&free), 32, None).is_none());
+        manage.family_copy.select(9, 33, None);
+        assert_eq!(manage.family_copy.confirm(Some(&free), 34, None).unwrap().1.lender, 9);
     }
 
     fn chooser_fixture() -> (State, Family) {

@@ -273,6 +273,109 @@ mod tests {
         assert!(installed(current.get().as_bytes()).is_ok());
     }
 
+
+    #[test]
+    fn m51f_lepton_same_entry_cancel_cache_conflict_and_new_publication_receipts() {
+        use crate::{DownloadFinishError, Event, State};
+        use crate::download::Failure;
+        use crate::odin_install_finish::{cancel_transfer, last};
+        use model::{DownloadPhase, DownloadStatus};
+        use std::cell::{Cell, RefCell};
+
+        const COMPLETE: &str = r#""AppState" {
+            "appid" "3029110" "StateFlags" "4" "installdir" "Lepton"
+            "InstalledDepots" { "3029111" { "manifest" "5651209366699977846" } }
+        }"#;
+        let partial = COMPLETE.replace(r#""StateFlags" "4""#, r#""StateFlags" "1048580""#);
+        let manifest = Cell::new(partial.as_str());
+        let calls = RefCell::new(Vec::new());
+        let mut state = State::default();
+        let tick = |phase, downloaded, paused| DownloadStatus {
+            app_id: APP, phase, downloaded, download_total: 23, disk_done: downloaded,
+            disk_total: 23, speed: 100, disk_speed: 100, paused,
+            install_dir: Some("synthetic-lepton".into()), ..Default::default()
+        };
+        let completed = |state: &mut State, result: Result<(u32,u64), Failure>, accepted|
+            state.apply(&Event::DownloadFinished {
+                app_id: APP, result: Failure::finish_worker(result.map(|_| String::new()), accepted),
+            });
+        // Older successful publication and independent proof, not a reusable
+        // terminal for a new same-AppID download.
+        state.apply(&Event::Download(last(tick(DownloadPhase::Done, 23, false), 0)));
+        completed(&mut state, publish_after_evidence(|| {
+            calls.borrow_mut().push("old-cache"); Ok((DEPOT,GID))
+        }, || {
+            calls.borrow_mut().push("old-acf"); manifest.set(COMPLETE); Ok(())
+        }), false);
+        assert_eq!(state.downloads[&APP].phase, DownloadPhase::Done);
+        assert!(installed(manifest.get().as_bytes()).is_ok());
+
+        state.apply(&Event::DownloadQueue(vec![APP]));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        assert!(!state.downloads.contains_key(&APP), "the queued retry retires old Done");
+        let paused_worker = depot::Progress::default();
+        paused_worker.set_phase(depot::Phase::Downloading);
+        state.apply(&Event::Download(tick(DownloadPhase::Downloading, 3, true)));
+        assert!(state.downloads[&APP].paused);
+        let accepted = cancel_transfer(&paused_worker);
+        assert!(accepted);
+        assert!(!cancel_transfer(&paused_worker));
+        let cancelled = Failure::finish_worker::<String>(Err(Failure::storage_message("interrupted while paused".into())), accepted);
+        assert_eq!(cancelled, Err(DownloadFinishError::Cancelled));
+        state.apply(&Event::DownloadFinished { app_id: APP, result: cancelled });
+        assert!(!state.downloads.contains_key(&APP));
+
+        // A new attempt has its own counters and a fresh required cache
+        // readback. The older published ACF cannot substitute for this.
+        manifest.set(partial.as_str());
+        state.apply(&Event::DownloadQueue(vec![APP]));
+        let next = depot::Progress::default();
+        next.set_phase(depot::Phase::Finishing);
+        assert!(!cancel_transfer(&next));
+        state.apply(&Event::Download(last(tick(DownloadPhase::Done, 2, true), 21)));
+        assert_eq!(state.downloads[&APP].phase, DownloadPhase::Finishing);
+        assert_eq!((state.downloads[&APP].downloaded, state.downloads[&APP].reused), (2,21));
+        assert!(!state.downloads[&APP].paused);
+        let denied = publish_after_evidence(|| {
+            calls.borrow_mut().push("fresh-cache-failed");
+            Err::<(u32,u64),_>(Failure::storage_message("fresh cache unavailable".into()))
+        }, || panic!("an earlier receipt cannot authorize fresh ACF publication"));
+        completed(&mut state, denied, false);
+        assert_eq!(state.downloads[&APP].phase, DownloadPhase::Failed);
+        assert_eq!(state.downloads[&APP].error.as_deref(), Some("fresh cache unavailable"));
+        assert!(installed(manifest.get().as_bytes()).is_err());
+
+        // Even verified fresh bytes are not installation evidence until
+        // publication itself succeeds; the conflicting ACF is left unchanged.
+        state.apply(&Event::DownloadQueue(vec![APP]));
+        state.apply(&Event::Download(last(tick(DownloadPhase::Done, 0, false), 23)));
+        let conflict = publish_after_evidence(|| {
+            calls.borrow_mut().push("fresh-cache-readback"); Ok((DEPOT,GID))
+        }, || {
+            calls.borrow_mut().push("acf-conflict");
+            Err(Failure::from("ACF publication conflict"))
+        });
+        completed(&mut state, conflict, false);
+        assert_eq!(state.downloads[&APP].phase, DownloadPhase::Failed);
+        assert_eq!(state.downloads[&APP].error.as_deref(), Some("ACF publication conflict"));
+        assert!(installed(manifest.get().as_bytes()).is_err());
+
+        state.apply(&Event::DownloadQueue(vec![APP]));
+        state.apply(&Event::Download(last(tick(DownloadPhase::Done, 0, false), 23)));
+        assert_eq!(state.downloads[&APP].phase, DownloadPhase::Finishing);
+        completed(&mut state, publish_after_evidence(|| {
+            calls.borrow_mut().push("retry-cache-readback"); Ok((DEPOT,GID))
+        }, || {
+            calls.borrow_mut().push("retry-acf"); manifest.set(COMPLETE); Ok(())
+        }), false);
+        assert_eq!(state.downloads[&APP].phase, DownloadPhase::Done);
+        assert_eq!((state.downloads[&APP].downloaded, state.downloads[&APP].reused), (0,23));
+        assert!(state.downloads[&APP].error.is_none());
+        assert!(installed(manifest.get().as_bytes()).is_ok());
+        assert_eq!(*calls.borrow(), ["old-cache","old-acf","fresh-cache-failed",
+            "fresh-cache-readback","acf-conflict","retry-cache-readback","retry-acf"]);
+    }
+
     #[test]
     fn w53_m48y_exact_install_gate_rejects_ambiguous_state_and_depot_receipts() {
         const COMPLETE: &str = r#""AppState" {

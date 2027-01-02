@@ -467,8 +467,8 @@ impl Extension for Profile {
             }
         }
         if self.page_reads.bind(ctx.state) {
-            if let client::Event::ProfilePage { steam_id, .. } = event {
-                self.page_reads.received(*steam_id);
+            if let client::Event::ProfilePageReadFinished { read, .. } = event {
+                self.page_reads.received(*read, ctx.state.profile_page_receipt(*read).is_some());
             }
         }
         match event {
@@ -2141,14 +2141,19 @@ mod tests {
         state.apply(&client::Event::Link(client::Link::Online));
         // Even a populated but unattributed raw page is not a language receipt.
         state.profile_pages.insert(22, Ok(model::ProfilePage::default()));
+        let first;
         {
             let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
             assert!(matches!(profile.page_data(&mut ctx, 22), ProfilePageReadout::Waiting));
             assert!(matches!(profile.page_data(&mut ctx, 22), ProfilePageReadout::Waiting));
-            assert!(matches!(rx.try_recv(), Ok(client::Command::LoadProfilePage { steam_id:22, .. })));
+            first = match rx.try_recv() {
+                Ok(client::Command::LoadProfilePage { steam_id:22, read, .. }) => read,
+                other => panic!("expected page read: {other:?}"),
+            };
             assert!(rx.try_recv().is_err());
         }
-        let event = client::Event::ProfilePage { steam_id:22, result:Err("fixture error".into()) };
+        state.apply(&client::Event::ProfilePageReadStarted { read:first });
+        let event = client::Event::ProfilePageReadFinished { read:first, result:Err("fixture error".into()) };
         state.apply(&event);
         {
             let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
@@ -2157,13 +2162,18 @@ mod tests {
             assert!(rx.try_recv().is_err(), "no repeat after a current failure");
         }
         state.profile_pages.clear();
+        let second;
         {
             let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
             assert!(matches!(profile.page_data(&mut ctx, 22), ProfilePageReadout::Waiting));
-            assert!(matches!(rx.try_recv(), Ok(client::Command::LoadProfilePage { steam_id:22, .. })));
+            second = match rx.try_recv() {
+                Ok(client::Command::LoadProfilePage { steam_id:22, read, .. }) => read,
+                other => panic!("expected page retry: {other:?}"),
+            };
             assert!(rx.try_recv().is_err());
         }
-        let event = client::Event::ProfilePage { steam_id:22, result:Ok(model::ProfilePage::default()) };
+        state.apply(&client::Event::ProfilePageReadStarted { read:second });
+        let event = client::Event::ProfilePageReadFinished { read:second, result:Ok(model::ProfilePage::default()) };
         state.apply(&event);
         {
             let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);

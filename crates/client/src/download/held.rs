@@ -1223,6 +1223,14 @@ impl Queue {
         if matches!(action, Action::Review | Action::Confirm)
             && self.worker.as_ref().is_some_and(|w| w.app_id == self.rows[index].request.app_id)
         { return false; }
+        // A same-AppId persisted queue can retain both a stale failure and a
+        // separate manual pause. Confirming the former is not consent to bypass
+        // the latter. Permit an explicit review of the exact paused row, while
+        // requiring other independent held rows to stay inert.
+        let paused_sibling = self.rows.iter().enumerate().any(|(other, row)| {
+            other != index && row.request.app_id == self.rows[index].request.app_id
+                && matches!(row.reason, Reason::Paused | Reason::PausedFailure(_))
+        });
         let row = &mut self.rows[index];
         if row.prompt != visit {
             row.prompt = visit;
@@ -1248,7 +1256,7 @@ impl Queue {
                 }
             }
             (Action::Confirm, Step::Review(candidate)) => {
-                if !ready || queue.iter().any(|q| q.app_id == id) {
+                if !ready || paused_sibling || queue.iter().any(|q| q.app_id == id) {
                     row.manual_review_blocked(None);
                 } else if let Err(e) = check(candidate, id) {
                     row.manual_review_blocked(Some(e));
@@ -3513,4 +3521,134 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn m51f_old_failure_confirmation_cannot_bypass_same_app_manual_hold() {
+        use super::super::{LocalClockTime, ScheduleWindow, ThrottlePolicy, schedule};
+        let policy = ThrottlePolicy {
+            allowed_window: Some(ScheduleWindow::from_hours(22, 6)),
+            ..Default::default()
+        };
+        let fail = super::super::Failure::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        let game = app("public", 13);
+        for reverse in [false, true] {
+            for recovery_before_terminal in [false, true] {
+                let mut q = live();
+                let mut req = request("public");
+                assert!(q.dispatch(&mut req, &game));
+                let failed_worker = q.worker().unwrap();
+                q.disconnected(true);
+                q.complete(17, Some(&req), Err(&fail));
+                q.recovered();
+                let failed_key = q.rows[0].reconnect_ticket_for_job(failed_worker).unwrap();
+
+                // A persisted queue can contain an active user-paused request
+                // and an older transfer-only failure for the same title.
+                // The decoder must keep both identities, never elect a winner.
+                let mut same = req.clone();
+                same.language = "english".into();
+                q.hold(same.clone(), Reason::Paused);
+                if reverse { q.rows.reverse(); }
+                let mut q = restart(&q, &VecDeque::new());
+                q.catalog_ready = true;
+                let mut pending = VecDeque::new();
+                q.restore(&mut pending, |_| true);
+                assert!(pending.is_empty() && q.rows.len()==2);
+                let old_row = q.rows.iter().find(|r| matches!(r.reason,Reason::Transfer(_))).unwrap().row_id;
+                let pause_row = q.rows.iter().find(|r| matches!(r.reason,Reason::Paused)).unwrap().row_id;
+                let key = q.rows.iter().find(|r| r.row_id==old_row).unwrap().reconnect_ticket().unwrap();
+                assert_ne!(key, failed_key);
+                q.disconnected(true);
+                q.recovered();
+                let generation = q.reconnect_generation().unwrap();
+                assert!(!q.admits_reconnect(generation,key));
+                for clock in [Some(LocalClockTime::new(6,0)), Some(LocalClockTime::new(22,0))] {
+                    let visit=q.visit();
+                    assert!(!q.resolve_with_admission(key,visit,Action::Confirm,true,&mut pending,
+                        (|_| panic!("automatic recovery cannot review"),|_,_| panic!("automatic recovery cannot rebind")),
+                        || schedule::allows(&policy, || clock)));
+                    assert!(pending.is_empty());
+                }
+                // Selecting Retry on the obsolete failure is not explicit
+                // permission to resume the separately paused request.
+                let visit=q.visit();
+                let old_review=q.rows.iter().find(|r|r.row_id==old_row).unwrap().ticket;
+                assert!(q.resolve_with_storage(old_review,visit,Action::Review,true,&mut pending,
+                    (|r| Ok(r.target.as_ref().unwrap().clone()),|_,_|panic!("unexpected confirm"))));
+                let old_confirm=q.rows.iter().find(|r|r.row_id==old_row).unwrap().ticket;
+                let checked=std::cell::Cell::new(false);
+                assert!(!q.resolve_with_storage(old_confirm,visit,Action::Confirm,true,&mut pending,
+                    (|_|panic!("unexpected review"),|_,_| {checked.set(true); Ok(())})),
+                    "stale failure must not jump the manual hold for the same AppId");
+                assert!(!checked.get() && pending.is_empty());
+                assert!(q.rows.iter().any(|r|r.row_id==pause_row && matches!(r.reason,Reason::Paused)));
+                assert!(!q.admits_reconnect(generation,key));
+
+                // Only reviewing and confirming the exact paused row may put
+                // this title back in the pending queue, independently of the
+                // automatic clock. The other failure stays held; its old
+                // confirmation and retry ticket cannot be replayed.
+                let fresh=q.rows.iter().find(|r|r.row_id==pause_row).unwrap().ticket;
+                assert!(!q.resolve_with_storage(fresh,visit,Action::Review,true,&mut pending,
+                    (|r|{assert_eq!(r.language,"english");Ok(r.target.as_ref().unwrap().clone())},|_,_|panic!("unexpected confirm"))));
+                let confirm=q.rows.iter().find(|r|r.row_id==pause_row).unwrap().ticket;
+                assert!(q.resolve_with_admission(confirm,visit,Action::Confirm,true,&mut pending,
+                    (|_|panic!("unexpected review"),|_,id|{assert_eq!(id,17);Ok(())}),
+                    || panic!("manual consent must not use automatic schedule gate")));
+                assert_eq!(pending.len(),1);
+                let mut resumed=pending.pop_front().unwrap();
+                assert_eq!(resumed.language,"english");
+                assert!(q.dispatch(&mut resumed,&game));
+                let worker=q.worker().unwrap();
+                assert_ne!(worker,failed_worker);
+                assert!(!q.resolve(old_confirm,visit,Action::Confirm,true,&mut pending));
+                assert!(pending.is_empty());
+                q.manual_control(17,true);
+                q.disconnected(true);
+                if recovery_before_terminal { q.recovered(); }
+                q.complete(17,Some(&resumed),Err(&fail));
+                if !recovery_before_terminal { q.recovered(); }
+                assert!(!q.has_reconnect_wake());
+                assert_eq!(q.rows.len(),2);
+                assert!(q.rows.iter().any(|r|r.reason.is_paused_failure() && r.paused_failure_cause()==Some(PausedFailureCause::Transfer)));
+                assert!(q.rows.iter().all(|r|r.reconnect_ticket().is_none()));
+                assert!(pending.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn m51f_independent_paused_failure_cannot_be_resumed_by_other_duplicate_confirmation() {
+        let mut q=live();
+        let mut first=request("public");
+        let game=app("public",13);
+        q.pin(&mut first,Some(&game));
+        q.hold(first.clone(),Reason::PausedFailure(Some("typed paused failure fixture".into())));
+        q.hold(first.clone(),Reason::Saved);
+        let visit=q.visit();
+        let old=q.rows[1].ticket;
+        let mut pending=VecDeque::new();
+        assert!(!q.resolve_with_storage(old,visit,Action::Review,true,&mut pending,
+            (|r|Ok(r.target.as_ref().unwrap().clone()),|_,_|panic!("unexpected confirm"))));
+        let confirm=q.rows[1].ticket;
+        let hold_ticket=q.rows[0].ticket;
+        assert!(!q.resolve_with_storage(confirm,visit,Action::Confirm,true,&mut pending,
+            (|_|panic!("unexpected review"),|_,_|panic!("other paused row must fence storage confirmation"))));
+        assert!(pending.is_empty());
+        assert_eq!(q.rows[0].ticket,hold_ticket);
+        assert!(q.rows[0].reason.is_paused_failure());
+        assert_eq!(q.rows[0].reason.paused_failure_detail(),Some("typed paused failure fixture"));
+        assert_eq!(q.rows[0].paused_failure_cause(),Some(PausedFailureCause::Unknown));
+        // A different title is not affected by this title's manual hold.
+        let mut other=first;
+        other.app_id=42;
+        q.hold(other,Reason::Paused);
+        let select=q.rows[2].ticket;
+        assert!(!q.resolve_with_storage(select,visit,Action::Review,true,&mut pending,
+            (|r|Ok(r.target.as_ref().unwrap().clone()),|_,_|panic!("unexpected confirm"))));
+        assert!(q.resolve_with_storage(q.rows[2].ticket,visit,Action::Confirm,true,&mut pending,
+            (|_|panic!("unexpected review"),|_,id|{assert_eq!(id,42);Ok(())})));
+        assert_eq!(pending.len(),1);
+    }
+
 }

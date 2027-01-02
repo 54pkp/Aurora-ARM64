@@ -8209,6 +8209,84 @@ mod initial_saved_splash_tests {
             });
         }
 
+        // A terminal/challenge event rejected by the actual login reducer must
+        // not revoke the still-current readiness inspection. Both outcomes
+        // remain results of the original worker, not a new login authorization.
+        for ready in [true, false] {
+            with_boot_offline(English, 1.0, |mut f| {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                { f.app.boot_net = Some(odin_boot_net::Wait::expired_for_test("fixture", 7)); }
+                let (entered, release, calls) = f.block_inspection();
+                f.start();
+                entered.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+                assert!(matches!(f.take_commands().as_slice(), [Command::LoginSaved { .. }]));
+                f.feed.send((Event::ConnectingScoped { attempt: 17 }, None)).unwrap();
+                f.frame(false);
+                for stale in [
+                    Event::LoggedIn { steam_id: 8, account: "other".into() },
+                    Event::LoggedIn { steam_id: 8, account: "fixture".into() },
+                    Event::QrChallenge { url: "synthetic-retired-challenge".into() },
+                    Event::ConnectionErrorScoped { attempt: 16, account: "fixture".into(),
+                        message: "retired".into(), offline_ready: true },
+                ] {
+                    f.feed.send((stale, None)).unwrap();
+                    f.frame(false);
+                    assert!(f.app.startup_offline_probe.is_some());
+                    assert_eq!(f.app.login.signing_in.as_deref(), Some("fixture"));
+                    assert!(matches!(f.app.state.phase, Phase::Connecting));
+                    assert_eq!(f.app.state.steam_id, 0);
+                    assert!(!f.app.login.splash_offline_ready);
+                    assert!(f.take_commands().is_empty());
+                }
+                release.send(ready).unwrap();
+                let labels = f.finish_inspection();
+                assert_eq!(labels.iter().any(|label| label == i18n::tr_for_language(English, "Start in offline mode")), ready);
+                assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+                assert!(f.take_commands().is_empty());
+            });
+        }
+
+        // Adjacent Back/Cancel, acknowledgement, and a selected next owner
+        // are distinct visits even for the same numeric identity. Deliver the
+        // old worker result before the next post-paint validation, without
+        // exercising live account I/O.
+        for (owner, account, ready) in [(7, "fixture", true), (8, "other", false)] {
+            with_boot_offline(English, 1.0, |mut f| {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                { f.app.boot_net = Some(odin_boot_net::Wait::expired_for_test("fixture", 7)); }
+                let (entered, release, _) = f.block_inspection();
+                f.start();
+                entered.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+                f.take_commands();
+                f.frame(true);
+                assert!(matches!(f.take_commands().as_slice(), [Command::CancelLogin]));
+                // Cancel's real FIFO boundary: late success/failure before
+                // acknowledgement cannot publish authentication or a restart.
+                f.feed.send((Event::LoggedIn { steam_id: 7, account: "fixture".into() }, None)).unwrap();
+                f.feed.send((Event::LoginFailed("synthetic-old-failure".into()), None)).unwrap();
+                f.frame(false);
+                assert!(f.app.login.cancelling);
+                assert_eq!(f.app.state.steam_id, 0);
+                assert!(f.take_commands().is_empty());
+                f.feed.send((Event::LoginCancelled, None)).unwrap();
+                f.frame(false);
+                assert!(!f.app.login.cancelling);
+                assert!(f.app.login.enqueue_recovery(account.into(), owner, RecoveryIntent::Retry,
+                    |cmd| matches!(cmd, Command::LoginSaved { account: ref a } if a == account)));
+                // The old worker may have observed cancellation, or finish
+                // concurrently; either result must leave the new attempt intact.
+                let _ = release.send(ready);
+                f.frame(false);
+                assert!(f.app.startup_offline_probe.is_none());
+                assert_eq!(f.app.login.signing_in.as_deref(), Some(account));
+                assert_eq!(f.app.login.saved_focus, Some(owner));
+                assert!(!f.app.login.splash_offline_ready);
+                assert!(!f.app.login.loading_offline);
+                assert_eq!(f.app.state.steam_id, 0);
+                assert!(f.take_commands().is_empty());
+            });
+        }
+
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         covers_early_startup_offline_actor_failure();
         println!("{BOOT_OFFLINE_OK}");
@@ -8217,7 +8295,8 @@ mod initial_saved_splash_tests {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn covers_early_startup_offline_actor_failure() {
         use crate::odin_resume::recovery::CurrentState;
-        for case in ["ready", "corrupt", "back", "cancel", "owner", "retry", "replacement-actor"] {
+        for case in ["ready", "corrupt", "back", "cancel", "owner", "retry", "replacement-actor",
+            "stale-success-ready", "stale-failure-corrupt"] {
             with_boot_offline(i18n::Lang::English, 1.5, |mut f| {
                 let (entered, release, _) = f.block_inspection();
                 f.start();
@@ -8261,19 +8340,33 @@ mod initial_saved_splash_tests {
                     "replacement-actor" => {
                         f.feed.send((Event::ConnectingScoped { attempt: 18 }, None)).unwrap();
                     }
+                    "stale-success-ready" | "stale-failure-corrupt" => {
+                        let stale = if case == "stale-success-ready" {
+                            Event::LoggedIn { steam_id: 8, account: "other".into() }
+                        } else {
+                            Event::LoginFailed("retired-actor-failure".into())
+                        };
+                        f.feed.send((stale, None)).unwrap();
+                        f.frame(false);
+                        assert!(f.app.startup_offline_failure_pending());
+                        assert!(f.app.login.connection_error.as_ref().is_some_and(|card|
+                            card.message == "DNS error" && !card.offline_ready));
+                        assert_eq!(f.app.state.steam_id, 0);
+                        assert!(f.take_commands().is_empty());
+                    }
                     _ => {}
                 }
-                release.send(case != "corrupt").unwrap();
+                release.send(!matches!(case, "corrupt" | "stale-failure-corrupt")).unwrap();
                 f.finish_inspection();
                 assert!(f.take_commands().is_empty(), "{case}: worker must not replay LoginSaved");
                 assert_eq!(f.app.resume_recovery.deferred_account(),
-                    (case == "corrupt").then_some("fixture"));
+                    matches!(case, "corrupt" | "stale-failure-corrupt").then_some("fixture"));
                 match case {
                     // The fixture's transport cannot admit a real offline command.
                     // QueueRejected proves the original guarded one-time path was
                     // considered, without pretending to have opened an offline library.
-                    "ready" => assert_eq!(f.app.login.recovery_notice, Some(crate::login::RecoveryNotice::QueueRejected)),
-                    "corrupt" | "back" => assert!(f.app.login.connection_error.is_none()),
+                    "ready" | "stale-success-ready" => assert_eq!(f.app.login.recovery_notice, Some(crate::login::RecoveryNotice::QueueRejected)),
+                    "corrupt" | "stale-failure-corrupt" | "back" => assert!(f.app.login.connection_error.is_none()),
                     "replacement-actor" | "owner" => assert!(f.app.login.connection_error.as_ref()
                         .is_some_and(|card| !card.offline_ready)),
                     "cancel" => assert!(f.app.login.cancelling && f.app.login.connection_error.is_none()),
@@ -9510,7 +9603,7 @@ impl SteamApp {
             && self.login.splash_recovery_visit() == visit
     }
 
-    fn observe_startup_offline_event(&mut self, actual: &Event) {
+    fn observe_startup_offline_event(&mut self, actual: &Event, admitted: bool) {
         let Some(probe) = self.startup_offline_probe.as_mut() else { return; };
         let retire = match actual {
             Event::ConnectingScoped { attempt } => match &mut probe.visit {
@@ -9521,7 +9614,7 @@ impl SteamApp {
                 _ => true,
             },
             Event::LoggedIn { .. } | Event::LoggedOut { .. } | Event::LoginCancelled
-            | Event::LoginFailed(_) | Event::QrChallenge { .. } | Event::GuardRequired { .. } => true,
+            | Event::LoginFailed(_) | Event::QrChallenge { .. } | Event::GuardRequired { .. } => admitted,
             _ => false,
         };
         if retire {
@@ -9804,9 +9897,12 @@ impl SteamApp {
             let actual = login_source.as_ref().unwrap_or(&e);
             // A newer, reducer-admissible actor attempt revokes the old worker
             // even if the old card itself declines to display that new attempt.
-            self.observe_startup_offline_event(actual);
+            // Other receipts can retire it only if this login form admitted them:
+            // a stale success or QR event must not steal the current cache check.
             let cancelling = self.login.cancelling;
-            if !self.login.admit_event(&e) {
+            let admitted = self.login.admit_event(&e);
+            self.observe_startup_offline_event(actual, admitted);
+            if !admitted {
                 self.native_launcher_exit.clear();
                 continue;
             }

@@ -2184,7 +2184,7 @@ pub enum Command {
     /// A profile's showcases (favorite game, group, artwork…). `language` is Steam's name.
     LoadShowcases { steam_id: SteamId, language: String },
     /// Steam's profile page: right column, top friends, recent activity.
-    LoadProfilePage { steam_id: SteamId, language: String },
+    LoadProfilePage { steam_id: SteamId, language: String, read: model::ProfilePageRead },
     /// A profile's previous names.
     LoadAliases { steam_id: SteamId },
     /// The SteamID behind a custom profile URL (steamcommunity.com/id/<vanity>).
@@ -2787,7 +2787,7 @@ impl std::fmt::Debug for Command {
             Command::SaveSteamCollections { .. } => f.write_str("SaveSteamCollections"),
             Command::LoadComments { steam_id, start } => f.debug_struct("LoadComments").field("steam_id", steam_id).field("start", start).finish(),
             Command::LoadShowcases { steam_id, language } => f.debug_struct("LoadShowcases").field("steam_id", steam_id).field("language", language).finish(),
-            Command::LoadProfilePage { steam_id, language } => f.debug_struct("LoadProfilePage").field("steam_id", steam_id).field("language", language).finish(),
+            Command::LoadProfilePage { steam_id, language, read } => f.debug_struct("LoadProfilePage").field("steam_id", steam_id).field("language", language).field("read", read).finish(),
             Command::LoadAliases { steam_id } => f.debug_struct("LoadAliases").field("steam_id", steam_id).finish(),
             Command::ResolveProfileUrl { vanity } => f.debug_struct("ResolveProfileUrl").field("vanity", vanity).finish(),
             Command::ClearAliases => f.write_str("ClearAliases"),
@@ -3754,7 +3754,10 @@ pub enum Event {
     /// Comments on a profile, or why they can't be shown (private, turned off).
     Comments { steam_id: SteamId, result: Result<model::Comments, String> },
     Showcases { steam_id: SteamId, result: Result<Vec<model::Showcase>, String> },
+    // Legacy unattributed notifications are not a current page read receipt.
     ProfilePage { steam_id: SteamId, result: Result<model::ProfilePage, String> },
+    ProfilePageReadStarted { read: model::ProfilePageRead },
+    ProfilePageReadFinished { read: model::ProfilePageRead, result: Result<model::ProfilePage, String> },
     Aliases { steam_id: SteamId, result: Result<Vec<model::Alias>, String> },
     /// A custom profile URL's SteamID (`vanity` as asked, lowercase).
     ProfileUrlResolved { vanity: String, result: Result<SteamId, String> },

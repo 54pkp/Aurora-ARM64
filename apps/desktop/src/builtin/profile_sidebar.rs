@@ -7,7 +7,7 @@ use client::Command;
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Rect, Sense, Stroke, Ui, pos2, vec2};
 use extensions::Ctx;
 use i18n::t;
-use model::{PageFriend, Persona, PersonaState, ProfilePage, RecentGame, SteamId};
+use model::{PageFriend, Persona, PersonaState, ProfilePage, ProfilePageRead, RecentGame, SteamId};
 use ui::{Theme, icons, widgets as w};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -22,10 +22,11 @@ fn page_scope(state: &client::State) -> Option<(SteamId, u64)> {
 }
 
 struct PageRead {
-    // This is the actually issued language, not a guess from the returned
-    // HTML/current locale. Existing single producer sends ProfilePage by id.
+    // The actually issued language and current exact read, not an inferred
+    // language from an arriving response or from the current locale.
     language: &'static str,
-    outstanding: u8,
+    latest: ProfilePageRead,
+    outstanding: Vec<ProfilePageRead>,
     deadline: Instant,
     received: bool,
 }
@@ -51,53 +52,56 @@ impl ProfilePageReads {
         scope.is_some()
     }
 
-    // The client currently does not return message admission or a language
-    // tag. Count every attempted send as potentially in flight: if language
-    // changes, do not issue another language for this subject until every
-    // ambiguous attempt completed or the real transport retires.
+    // Retain the original cap on unresolved attempts per subject and
+    // do not stall other subjects while a request is queued or retrying.
     fn begin(&mut self, id: SteamId, lang: &'static str, cache_present: bool,
         retry: bool, now: Instant) -> bool
     {
-        if self.scope.is_none() || id == 0 { return false; }
-        if let Some(read) = self.reads.get_mut(&id) {
+        let Some((owner, epoch)) = self.scope else { return false; };
+        if id == 0 { return false; }
+        let can_insert = if let Some(read) = self.reads.get(&id) {
             if read.language != lang {
-                if read.outstanding != 0 { return false; }
+                read.outstanding.is_empty()
+            } else if retry {
+                read.outstanding.len() < usize::from(PROFILE_READ_OUTSTANDING_LIMIT)
+                    && (read.outstanding.is_empty() || now >= read.deadline)
             } else {
-                if !retry && (read.outstanding != 0 || read.received && cache_present) {
-                    return false;
-                }
-                if retry && (read.outstanding >= PROFILE_READ_OUTSTANDING_LIMIT
-                    || read.outstanding != 0 && now < read.deadline) {
-                    return false;
-                }
-                read.outstanding += 1;
-                read.deadline = now + PROFILE_READ_WINDOW;
-                read.received = false;
-                return true;
+                read.outstanding.is_empty() && !(read.received && cache_present)
             }
-        } else if self.reads.len() >= PROFILE_READ_LIMIT {
-            // Never evict an outstanding ambiguous read: it could authorize
-            // an old response under a new language. A settled entry is safe.
-            let Some(retired) = self.reads.iter().find_map(|(&id, r)| (r.outstanding == 0).then_some(id)) else {
+        } else { true };
+        if !can_insert { return false; }
+        if !self.reads.contains_key(&id) && self.reads.len() >= PROFILE_READ_LIMIT {
+            let Some(retired) = self.reads.iter().find_map(|(&id, r)| r.outstanding.is_empty().then_some(id)) else {
                 return false;
             };
             self.reads.remove(&retired);
         }
+        // Across view and transport replacement, never reuse the numeric
+        // identity. Exhaustion is fail-closed rather than wrapping.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let Ok(sequence) = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            else { return false; };
+        let ticket = ProfilePageRead { owner, epoch, subject: id, sequence };
+        let mut outstanding = self.reads.remove(&id).map_or_else(Vec::new, |r| r.outstanding);
+        outstanding.push(ticket);
         self.reads.insert(id, PageRead {
-            language: lang, outstanding: 1, deadline: now + PROFILE_READ_WINDOW, received: false,
+            language: lang, latest: ticket, outstanding, deadline: now + PROFILE_READ_WINDOW, received: false,
         });
         true
     }
 
-    pub(super) fn received(&mut self, id: SteamId) {
-        if let Some(read) = self.reads.get_mut(&id) {
-            if read.outstanding == 0 {
-                // Unsolicited/duplicate/unbound results have no language proof.
-                read.received = false;
-                return;
-            }
-            read.outstanding -= 1;
-            read.received = true;
+    pub(super) fn latest(&self, id: SteamId) -> Option<ProfilePageRead> {
+        self.reads.get(&id).map(|r| r.latest)
+    }
+
+    pub(super) fn received(&mut self, ticket: ProfilePageRead, accepted: bool) {
+        if let Some(read) = self.reads.get_mut(&ticket.subject) {
+            let Some(index) = read.outstanding.iter().position(|p| *p == ticket) else { return; };
+            read.outstanding.remove(index);
+            // The old reply may free its own budget but cannot certify or
+            // invalidate the latest attempt's accepted cache.
+            if read.latest == ticket { read.received = accepted; }
         }
     }
 
@@ -107,13 +111,13 @@ impl ProfilePageReads {
     }
 
     fn waiting(&self, id: SteamId, lang: &str, now: Instant) -> bool {
-        self.reads.get(&id).is_some_and(|r| r.language == lang && r.outstanding != 0 && now < r.deadline)
+        self.reads.get(&id).is_some_and(|r| r.language == lang && r.outstanding.contains(&r.latest) && now < r.deadline)
     }
 
     fn can_retry(&self, id: SteamId, lang: &str, now: Instant) -> bool {
         self.scope.is_some() && id != 0 && self.reads.get(&id).is_some_and(|r|
-            r.language == lang && r.outstanding < PROFILE_READ_OUTSTANDING_LIMIT
-                && (r.outstanding == 0 || now >= r.deadline))
+            r.language == lang && r.outstanding.len() < usize::from(PROFILE_READ_OUTSTANDING_LIMIT)
+                && (r.outstanding.is_empty() || now >= r.deadline))
     }
 }
 
@@ -225,8 +229,18 @@ impl Profile {
     pub(super) fn cached_profile_page<'a>(&self, state: &'a client::State, id: SteamId)
         -> Option<&'a Result<ProfilePage, String>>
     {
-        self.page_reads.owns_cache(state, id, i18n::language().steam_name())
-            .then(|| state.profile_pages.get(&id)).flatten()
+        if !self.page_reads.owns_cache(state, id, i18n::language().steam_name()) { return None; }
+        state.profile_page_receipt(self.page_reads.latest(id)?)
+    }
+
+    fn issue_page_read(&mut self, ctx: &mut Ctx, id: SteamId, lang: &'static str,
+        retry: bool, now: Instant)
+    {
+        if self.page_reads.begin(id, lang, ctx.state.profile_pages.contains_key(&id), retry, now)
+            && let Some(read) = self.page_reads.latest(id)
+        {
+            ctx.send(Command::LoadProfilePage { steam_id: id, language: lang.into(), read });
+        }
     }
 
     pub(super) fn page_data(&mut self, ctx: &mut Ctx, id: SteamId) -> ProfilePageReadout {
@@ -235,9 +249,7 @@ impl Profile {
         }
         let language = i18n::language().steam_name();
         let now = Instant::now();
-        if self.page_reads.begin(id, language, ctx.state.profile_pages.contains_key(&id), false, now) {
-            ctx.send(Command::LoadProfilePage { steam_id: id, language: language.into() });
-        }
+        self.issue_page_read(ctx, id, language, false, now);
         match self.cached_profile_page(ctx.state, id) {
             Some(Ok(page)) => ProfilePageReadout::Ready(page.clone()),
             Some(Err(error)) => ProfilePageReadout::Failed(error.clone()),
@@ -275,9 +287,8 @@ impl Profile {
         if self.page_reads.scope == page_scope(ctx.state)
             && self.page_reads.can_retry(id, lang, now)
             && w::button(ui, t, Some(icons::REFRESH), t!("Retry"), w::Kind::Secondary, w::Size::Sm).clicked()
-            && self.page_reads.begin(id, lang, ctx.state.profile_pages.contains_key(&id), true, now)
         {
-            ctx.send(Command::LoadProfilePage { steam_id: id, language: lang.into() });
+            self.issue_page_read(ctx, id, lang, true, now);
         }
     }
 
@@ -1025,7 +1036,8 @@ mod tests {
         let mut reads = ProfilePageReads::default();
         assert!(reads.bind(&state));
         assert!(!reads.owns_cache(&state, 22, "english"));
-        reads.received(22); // preexisting unbound raw cache/late event
+        let unbound = model::ProfilePageRead { owner: 11, epoch: 7, subject: 22, sequence: u64::MAX };
+        reads.received(unbound, false); // preexisting unbound raw cache/late event
         assert!(!reads.owns_cache(&state, 22, "english"));
         assert!(reads.begin(22, "english", true, false, now)); // unproven cache cannot suppress a read
         assert!(!reads.begin(22, "english", false, false, now));
@@ -1033,14 +1045,14 @@ mod tests {
         assert!(!reads.begin(22, "schinese", true, false, now));
         assert!(!reads.can_retry(22, "schinese", now + PROFILE_READ_WINDOW));
         assert!(!reads.owns_cache(&state, 22, "schinese"));
-        reads.received(22);
+        reads.received(reads.latest(22).unwrap(), true);
         assert!(reads.owns_cache(&state, 22, "english"));
         assert!(!reads.owns_cache(&state, 22, "schinese"));
         assert!(!reads.owns_cache(&state, 23, "english"));
         assert!(reads.begin(22, "schinese", true, false, now));
         assert!(!reads.owns_cache(&state, 22, "english")); // raw old language still cached
         assert!(!reads.owns_cache(&state, 22, "schinese"));
-        reads.received(22);
+        reads.received(reads.latest(22).unwrap(), true);
         assert!(reads.owns_cache(&state, 22, "schinese"));
         assert!(!reads.begin(22, "schinese", true, false, now));
         assert!(reads.begin(22, "schinese", false, false, now)); // actual cache eviction
@@ -1056,8 +1068,99 @@ mod tests {
         let replacement = profile_fixture(33, 8);
         assert!(reads.bind(&replacement));
         assert!(!reads.owns_cache(&replacement, 22, "schinese"));
-        reads.received(22);
+        reads.received(unbound, false);
         assert!(!reads.owns_cache(&replacement, 22, "schinese"));
+    }
+
+    #[test]
+    fn m51a_same_subject_receipt_rejects_late_prior_and_other_subject_still_reads() {
+        use super::{ProfilePageReads, PROFILE_READ_WINDOW};
+        let mut state = profile_fixture(11, 7);
+        let now = std::time::Instant::now();
+        let mut reads = ProfilePageReads::default();
+        assert!(reads.bind(&state));
+        assert!(reads.begin(22, "english", false, false, now));
+        let prior = reads.latest(22).unwrap();
+        state.apply(&client::Event::ProfilePageReadStarted { read: prior });
+        assert!(reads.begin(23, "english", false, false, now));
+        let other = reads.latest(23).unwrap();
+        state.apply(&client::Event::ProfilePageReadStarted { read: other });
+        let after = now + PROFILE_READ_WINDOW;
+        assert!(reads.can_retry(22, "english", after));
+        assert!(reads.begin(22, "english", false, true, after));
+        let current = reads.latest(22).unwrap();
+        state.apply(&client::Event::ProfilePageReadStarted { read: current });
+        let deliver = |state: &mut client::State, read: model::ProfilePageRead, value: &str| {
+            let result = Ok(model::ProfilePage { status_detail: value.into(), ..Default::default() });
+            state.apply(&client::Event::ProfilePageReadFinished { read, result });
+        };
+        deliver(&mut state, other, "other");
+        reads.received(other, state.profile_page_receipt(other).is_some());
+        assert!(reads.owns_cache(&state, 23, "english"));
+        assert_eq!(state.profile_page_receipt(other).unwrap().as_ref().unwrap().status_detail, "other");
+
+        deliver(&mut state, current, "retry-current");
+        reads.received(current, state.profile_page_receipt(current).is_some());
+        assert!(reads.owns_cache(&state, 22, "english"));
+        deliver(&mut state, prior, "prior-obsolete");
+        reads.received(prior, state.profile_page_receipt(prior).is_some());
+        assert!(reads.owns_cache(&state, 22, "english"));
+        assert_eq!(state.profile_page_receipt(current).unwrap().as_ref().unwrap().status_detail, "retry-current");
+        assert_eq!(state.profile_pages.get(&22).unwrap().as_ref().unwrap().status_detail, "retry-current");
+        assert_eq!(state.profile_pages.get(&23).unwrap().as_ref().unwrap().status_detail, "other");
+
+        // A duplicate, raw/unattributed and cross-epoch response must not
+        // overwrite the actual receipt. A reconnect cannot re-admit a result.
+        deliver(&mut state, current, "duplicate");
+        state.apply(&client::Event::ProfilePage { steam_id: 22, result: Err("legacy".into()) });
+        deliver(&mut state, model::ProfilePageRead { epoch: 6, ..current }, "old-session");
+        assert_eq!(state.profile_page_receipt(current).unwrap().as_ref().unwrap().status_detail, "retry-current");
+        state.apply(&client::Event::Link(client::Link::Reconnecting { attempt: 1, retry_in: 0 }));
+        assert!(!reads.bind(&state));
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.apply(&client::Event::ProfilePageReadStarted { read: current });
+        deliver(&mut state, current, "retired");
+        assert!(state.profile_page_receipt(current).is_none());
+        assert!(state.profile_pages.get(&22).is_none());
+    }
+
+    #[test]
+    fn m51a_pending_latest_rejects_older_and_current_failure_is_final() {
+        use super::{ProfilePageReads, PROFILE_READ_WINDOW};
+        let mut state = profile_fixture(11, 7);
+        let now = std::time::Instant::now();
+        let mut reads = ProfilePageReads::default();
+        assert!(reads.bind(&state));
+        assert!(reads.begin(22, "english", false, false, now));
+        let prior = reads.latest(22).unwrap();
+        assert!(reads.begin(23, "english", false, false, now));
+        let independent = reads.latest(23).unwrap();
+        // Admit a later-sequence unrelated profile first: unlike a global
+        // live highwater, the per-subject fence cannot suppress the other.
+        state.apply(&client::Event::ProfilePageReadStarted { read: independent });
+        state.apply(&client::Event::ProfilePageReadStarted { read: prior });
+        let after = now + PROFILE_READ_WINDOW;
+        assert!(reads.begin(22, "english", false, true, after));
+        let latest = reads.latest(22).unwrap();
+        state.apply(&client::Event::ProfilePageReadStarted { read: latest });
+        state.apply(&client::Event::ProfilePageReadFinished {
+            read: prior, result: Ok(model::ProfilePage::default()),
+        });
+        reads.received(prior, state.profile_page_receipt(prior).is_some());
+        assert!(!reads.owns_cache(&state, 22, "english"));
+        assert!(reads.waiting(22, "english", after));
+        assert!(state.profile_pages.get(&22).is_none());
+
+        state.apply(&client::Event::ProfilePageReadFinished {
+            read: latest, result: Err("fixture error".into()),
+        });
+        reads.received(latest, state.profile_page_receipt(latest).is_some());
+        assert!(reads.owns_cache(&state, 22, "english"));
+        assert_eq!(state.profile_page_receipt(latest).unwrap().as_ref().unwrap_err(), "fixture error");
+        state.apply(&client::Event::ProfilePageReadFinished { read: latest, result: Ok(model::ProfilePage::default()) });
+        assert_eq!(state.profile_page_receipt(latest).unwrap().as_ref().unwrap_err(), "fixture error");
+        state.apply(&client::Event::ProfilePageReadFinished { read: independent, result: Ok(model::ProfilePage::default()) });
+        assert!(state.profile_page_receipt(independent).unwrap().is_ok());
     }
 
     #[test]
@@ -1069,6 +1172,7 @@ mod tests {
         let mut reads = ProfilePageReads::default();
         assert!(reads.bind(&state));
         assert!(reads.begin(22, "english", false, false, now));
+        let first = reads.latest(22).unwrap();
         for i in 0..50 {
             assert!(!reads.begin(22, "english", false, false, now + std::time::Duration::from_secs(i)));
         }
@@ -1080,16 +1184,19 @@ mod tests {
         assert!(!reads.can_retry(22, "english", later)); // void send: two unresolved attempts
         assert!(!reads.begin(22, "english", false, true, later));
         assert!(!reads.begin(22, "schinese", false, false, later));
-        reads.received(22); // either of two same-language replies
+        let latest = reads.latest(22).unwrap();
+        reads.received(latest, true);
         assert!(reads.owns_cache(&state, 22, "english"));
         assert!(!reads.begin(22, "schinese", true, false, later));
-        reads.received(22); // now both actually settled, different-language request is safe
+        reads.received(first, false); // old response frees only the old attempt, not the latest.
+        assert!(reads.owns_cache(&state, 22, "english"));
         assert!(reads.begin(22, "schinese", true, false, later));
         assert!(!reads.owns_cache(&state, 22, "schinese"));
-        reads.received(22);
+        reads.received(reads.latest(22).unwrap(), true);
         assert!(reads.owns_cache(&state, 22, "schinese"));
-        reads.received(22); // unexpected extra event cannot bless a cache
-        assert!(!reads.owns_cache(&state, 22, "schinese"));
+        // Duplicates cannot replace a settled exact cache or bless a new one.
+        reads.received(reads.latest(22).unwrap(), false);
+        assert!(reads.owns_cache(&state, 22, "schinese"));
         let new_epoch = profile_fixture(11, 8);
         assert!(reads.bind(&new_epoch));
         assert!(!reads.owns_cache(&new_epoch, 22, "schinese"));

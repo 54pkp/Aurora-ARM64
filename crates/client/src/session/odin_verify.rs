@@ -514,7 +514,10 @@ mod tests {
                 }), None, tx.clone(), move |_| {
                     wait.recv().unwrap();
                     if failed { panic!("synthetic cancelled worker failure"); }
-                    VerifyReport { files: 1, missing: vec!["content".into()], ..Default::default() }
+                    let mut report = VerifyReport::default();
+                    report.files = 1;
+                    report.missing = vec!["content".into()];
+                    report
                 });
                 let sample = tokio::time::timeout(Duration::from_secs(3), event_rx.recv()).await.unwrap().unwrap();
                 assert_eq!(sample.app_id, 42);
@@ -524,7 +527,10 @@ mod tests {
                 start_worker(9, other.clone(), Arc::new(|_| {}), None, tx.clone(), |p| {
                     p.total_bytes.store(4, Ordering::Release);
                     p.done_bytes.store(4, Ordering::Release);
-                    VerifyReport { files: 1, ok: 1, ..Default::default() }
+                    let mut report = VerifyReport::default();
+                    report.files = 1;
+                    report.ok = 1;
+                    report
                 });
                 let (app, owner, report, _) = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
                 assert_eq!(app, 9);
@@ -546,7 +552,10 @@ mod tests {
                 start_worker(42, retry.clone(), Arc::new(|_| {}), None, tx, |p| {
                     p.total_bytes.store(8, Ordering::Release);
                     p.done_bytes.store(8, Ordering::Release);
-                    VerifyReport { files: 1, ok: 1, ..Default::default() }
+                    let mut report = VerifyReport::default();
+                    report.files = 1;
+                    report.ok = 1;
+                    report
                 });
                 let (app, owner, report, _) = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
                 assert_eq!(app, 42);

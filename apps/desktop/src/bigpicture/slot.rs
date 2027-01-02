@@ -194,6 +194,38 @@ fn row_activated(bp: &BigPicture, ui: &Ui, can_activate: bool, activated: bool) 
         && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
 }
 
+// Keep the logical focus/volume keys stable, but never lend their pointer
+// contact or warm-list receipt to a new page visit or login/viewport.
+fn picker_visit(owner: SteamId, app: AppId, login: u64, visit: u64, viewport: egui::ViewportId) -> Id {
+    Id::unique(("bp-slot-visit", owner, app, login, visit, viewport))
+}
+
+fn picker_row_pointer_current(ui: &Ui, owner: Id, rect: Rect, active: bool,
+    response: Option<&egui::Response>) -> bool {
+    let clicked = response.is_some_and(|r| r.clicked());
+    let primary = response.is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+    let down = response.is_some_and(|r| r.is_pointer_button_down_on());
+    // Even an inactive row must retire its contact. A replacement rect, a
+    // partially clipped row, a crossed/duplicated primary edge, or an old
+    // press from another visit is not permission to select a copy.
+    let (pointer_ok, _) = super::steam_ui::primitives::visible_selection_pointer(
+        ui, owner, rect, ui.clip_rect(), active, primary, down);
+    !clicked || pointer_ok
+}
+
+fn guarded_row_activated(bp: &BigPicture, ui: &Ui, owner: Id, rect: Rect,
+    allowed: bool, hit: &super::focus::Hit) -> bool {
+    let active = row_activated(bp, ui, allowed, true)
+        && ui.is_visible() && !ui.is_sizing_pass();
+    // compact_row's Steam skin keeps a 44pt minimum hit target. Observe
+    // that exact geometry, not its clipped Response or pre-adjusted height.
+    let rect = if super::steam_skin_switch::is_steam_skin_ctx(ui.ctx()) && rect.height() < 44.0 {
+        Rect::from_min_size(rect.min, vec2(rect.width(), 44.0))
+    } else { rect };
+    let pointer_current = picker_row_pointer_current(ui, owner, rect, active, hit.response.as_ref());
+    active && hit.activated && pointer_current
+}
+
 pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> Option<f32> {
     let id = match bp.page() {
         Page::Game(id)
@@ -223,6 +255,7 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
     }
     type Seen = (u64, u64, Option<LibraryId>);
     let frame = ui.ctx().cumulative_frame_nr();
+    let visit = picker_visit(owner, id, f.app.state.launch_epoch, bp.page_focus_epoch, ui.ctx().viewport_id());
     let key_for = |game: &InstalledGame| Id::unique(("bp-copy", owner, id, &game.library, &game.install_dir));
     let mut visible = Vec::new();
     for game in local::odin_verify::manual_targets(id, &f.app.local.installations) {
@@ -247,7 +280,7 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
     visible.sort_by(|a, b| a.0.library.cmp(&b.0.library));
     let keys: Vec<_> = visible.iter().map(|row| row.1).collect();
     let stable = ui.ctx().data_mut(|data| {
-        let stamp = Id::unique(("bp-copy-list", owner, id));
+        let stamp = visit.with("bp-copy-list");
         let old = data.get_temp::<(u64, u64, Vec<Id>)>(stamp);
         let first = copy_epoch(old.as_ref(), frame, &keys);
         data.insert_temp(stamp, (frame, first, keys));
@@ -277,17 +310,18 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
     let mut can_activate = can_activate(bp, ui, stable, f.app.exiting);
     let back = Id::unique(("slot-back", owner, id));
     bp.preferred = Some(back);
+    let back_rect = Rect::from_min_size(pos2(left, y), vec2(width, 58.0 * s));
     let hit = screens::compact_row(
         bp,
         ui,
         f,
         back,
-        Rect::from_min_size(pos2(left, y), vec2(width, 58.0 * s)),
+        back_rect,
         icons::X,
         t!("Back"),
         "",
     );
-    if row_activated(bp, ui, can_activate, hit.activated) {
+    if guarded_row_activated(bp, ui, visit.with(back), back_rect, can_activate, &hit) {
         bp.back(f.now);
         return Some(y - top + 80.0 * s);
     }
@@ -296,13 +330,14 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
         && f.app.local.steam_root.is_absolute() && client::store::preview_root().is_none()
     {
         let refresh_id = Id::unique(("slot-refresh", owner, id));
+        let refresh_rect = Rect::from_min_size(pos2(left, y), vec2(width, 58.0 * s));
         let refresh = screens::compact_row(
             bp, ui, f, refresh_id,
-            Rect::from_min_size(pos2(left, y), vec2(width, 58.0 * s)),
+            refresh_rect,
             icons::DRIVES, t!("Recheck storage"), "",
         );
         y += 76.0 * s;
-        if row_activated(bp, ui, can_activate, refresh.activated) {
+        if guarded_row_activated(bp, ui, visit.with(refresh_id), refresh_rect, can_activate, &refresh) {
             can_activate = false;
             ui.ctx().data_mut(|data| {
                 for game in local::odin_verify::manual_targets(id, &f.app.local.installations) {
@@ -346,18 +381,19 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
             format!("{label} · {location}")
         };
         let size = if game.size_on_disk == 0 { String::new() } else { ui::bytes(game.size_on_disk) };
+        let copy_rect = Rect::from_min_size(pos2(left, y), vec2(width, 58.0 * s));
         let hit = screens::compact_row(
             bp,
             ui,
             f,
             key,
-            Rect::from_min_size(pos2(left, y), vec2(width, 58.0 * s)),
+            copy_rect,
             icons::DRIVES,
             &label,
             &size,
         );
         y += 80.0 * s;
-        if row_activated(bp, ui, can_activate, hit.activated) && shown {
+        if guarded_row_activated(bp, ui, visit.with(key), copy_rect, can_activate && shown, &hit) {
             bp.focus.pause_frame();
             bp.focus.current = None;
             if volume.check_launch(&game.install_dir).is_ok() {
@@ -539,7 +575,8 @@ fn w53_slot_gate_fences_back_and_copy_activation_on_first_frame_and_under_guide_
                         if case == "discard" && ctx.current_pass_index() == 0 {
                             ctx.request_discard("w53 slot stale sizing pass");
                         }
-                        let active = row_activated(&bp, ui, admitted, hit.activated);
+                        let owner = picker_visit(7, 42, 3, 1, ctx.viewport_id()).with(key);
+                        let active = guarded_row_activated(&bp, ui, owner, row, admitted, &hit);
                         admissions.push((ctx.current_pass_index(), ctx.will_discard(), admitted, active));
                         bp.focus.end(&[key], key);
                     });
@@ -612,4 +649,78 @@ fn only_write_or_space_failures_allow_a_read_only_probe() {
     for error in [StorageError::Unavailable, StorageError::LibraryChanged, StorageError::UnsafeDirectory] {
         assert_eq!(play_identity::<u64>(Err(error), || panic!("do not replace")), None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn m50q_slot_pointer_press_never_crosses_geometry_visibility_or_visit() {
+    use egui::{Event, Modifiers, PointerButton, RawInput, Sense};
+    for (index, label) in ["Back", "Recheck storage", "Installed"].into_iter().enumerate() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let rect = Rect::from_min_size(pos2(30.0, 80.0), vec2(280.0, 58.0));
+        let moved = rect.translate(vec2(12.0, 0.0));
+        let point = rect.center();
+        let widget = Id::unique(("m50q-slot-row", index));
+        let visit = picker_visit(7, 42, 3, 10, egui::ViewportId::ROOT);
+        let next = picker_visit(7, 42, 3, 11, egui::ViewportId::ROOT);
+        let old_owner = visit.with(widget);
+        let new_owner = next.with(widget);
+        let button = |pressed| Event::PointerButton { pos: point,
+            button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let down = || vec![Event::PointerMoved(point), button(true)];
+        let up = || vec![button(false)];
+        let mut frame = |bounds: Rect, owner, active, events| {
+            let mut result = (false, false);
+            let mut out = ctx.run_ui(RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0))),
+                focused: true, events, ..Default::default()
+            }, |ui| {
+                let response = ui.interact(bounds, widget, Sense::click());
+                let clicked = response.clicked();
+                let current = picker_row_pointer_current(ui, owner, bounds, active, Some(&response));
+                result = (clicked, active && clicked && current);
+            });
+            textures.finish(&mut out);
+            result
+        };
+        frame(rect, old_owner, true, vec![]);
+        frame(rect, old_owner, true, down());
+        let reflow = frame(moved, old_owner, true, up());
+        assert!(reflow.0, "{label}: same logical widget actually clicked after reflow");
+        assert!(!reflow.1, "{label}: reflow cannot borrow old down");
+        frame(rect, old_owner, true, vec![]);
+        frame(rect, old_owner, true, down());
+        assert_eq!(frame(rect, old_owner, true, up()), (true, true), "{label}: fresh tap");
+        frame(rect, old_owner, true, down());
+        frame(rect, old_owner, false, vec![]); // guide/menu/launch cover
+        assert!(!frame(rect, old_owner, true, up()).1, "{label}: cover retired contact");
+        frame(rect, old_owner, true, vec![]);
+        frame(rect, old_owner, true, down());
+        assert!(!frame(rect, new_owner, true, up()).1, "{label}: route visit retired contact");
+        frame(rect, new_owner, true, vec![]);
+        frame(rect, new_owner, true, down());
+        assert_eq!(frame(rect, new_owner, true, up()), (true, true), "{label}: fresh visit tap");
+        frame(rect, new_owner, true, down());
+        assert!(!frame(rect, new_owner, true, vec![button(false), button(true), button(false)]).1,
+            "{label}: competing double contact cannot duplicate an action");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m50q_slot_visit_fences_list_warmth_even_when_copy_keys_unchanged() {
+    let ctx = egui::Context::default();
+    let a = picker_visit(7, 42, 3, 10, egui::ViewportId::ROOT).with("bp-copy-list");
+    let b = picker_visit(7, 42, 3, 11, egui::ViewportId::ROOT).with("bp-copy-list");
+    let login = picker_visit(7, 42, 4, 10, egui::ViewportId::ROOT).with("bp-copy-list");
+    let viewport = picker_visit(7, 42, 3, 10, egui::ViewportId::from_hash_of("new viewport")).with("bp-copy-list");
+    let keys = vec![Id::unique("same path and volume")];
+    ctx.data_mut(|data| data.insert_temp(a, (8u64, 7u64, keys.clone())));
+    for scope in [b, login, viewport] {
+        let old = ctx.data(|d| d.get_temp::<(u64,u64,Vec<Id>)>(scope));
+        assert_eq!(copy_epoch(old.as_ref(), 9, &keys), 9);
+    }
+    let old = ctx.data(|d| d.get_temp::<(u64,u64,Vec<Id>)>(a));
+    assert_eq!(copy_epoch(old.as_ref(), 9, &keys), 7);
 }

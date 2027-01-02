@@ -14973,10 +14973,19 @@ async fn online(
                     let result = crate::social::comments(web.as_deref().ok(), steam_id, start).await;
                     sink(Event::Comments { steam_id, result });
                 }),
-                Some(Command::LoadProfilePage { steam_id, language }) => st.with_web(chat_sink, move |web, sink| async move {
-                    let result = crate::profile_page::load(web.as_deref().ok(), steam_id, &language).await;
-                    sink(Event::ProfilePage { steam_id, result });
-                }),
+                Some(Command::LoadProfilePage { steam_id, language, read }) => {
+                    if read.subject == steam_id && read.current(st.me, st.launch_epoch)
+                        && st.live_social() && st.account != "demo"
+                    {
+                        // Admit synchronously before spawning the original independent
+                        // read. A newer same-subject retry supersedes the older completion.
+                        chat_sink(Event::ProfilePageReadStarted { read });
+                        st.with_web(chat_sink, move |web, sink| async move {
+                            let result = crate::profile_page::load(web.as_deref().ok(), steam_id, &language).await;
+                            sink(Event::ProfilePageReadFinished { read, result });
+                        });
+                    }
+                },
                 Some(Command::LoadAliases { steam_id }) => st.with_web(chat_sink, move |web, sink| async move {
                     let result = crate::social::aliases(web.as_deref().ok(), steam_id).await;
                     sink(Event::Aliases { steam_id, result });

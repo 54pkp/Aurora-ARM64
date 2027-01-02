@@ -1166,9 +1166,26 @@ pub enum ProfileSave {
 /// Profile comments shown per page.
 pub const COMMENTS_PER_PAGE: u32 = 6;
 
+/// Exact authenticated request for one rich profile page read. Never persisted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ProfilePageRead {
+    pub owner: SteamId,
+    pub epoch: u64,
+    pub subject: SteamId,
+    pub sequence: u64,
+}
+impl ProfilePageRead {
+    pub fn current(self, owner: SteamId, epoch: u64) -> bool {
+        self.owner == owner && self.epoch == epoch
+            && owner != 0 && epoch != 0 && self.subject != 0 && self.sequence != 0
+    }
+}
+
+
 /// What Steam's profile page shows besides the showcases: the right column
 /// (level, featured badge, status, badges, counts, groups, top friends) and
 /// recent activity. Texts are in the language the page was asked in.
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProfilePage {
     pub level: Option<u32>,
