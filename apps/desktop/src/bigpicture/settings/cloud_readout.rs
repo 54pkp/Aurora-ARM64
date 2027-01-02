@@ -1798,6 +1798,87 @@ mod tests {
         assert_eq!(Receipts::default().active_games(true, [73], |_| None).len(), 1);
     }
 
+
+    #[test]
+    fn m55x_cloud_display_multi_app_return_requires_new_quota_and_report() {
+        use crate::bigpicture::steam_ui::game_menus::PropertiesCloudReadout as Display;
+        use client::cloud::{PropertiesQuota as Q, PropertiesQuotaStatus::{Pending, Ready}};
+
+        let mut state = online_state(7, 20);
+        let (a, b) = (42, 43);
+        state.apps = Some([a, b].map(|app_id| (app_id, model::OwnedApp {
+            app_id, cloud: Some(model::CloudConfig { quota: 999, ..Default::default() }),
+            ..Default::default()
+        })).into());
+        let visit = (8, 91);
+        let ctx = egui::Context::default();
+        let mut actor = TransportObservation::new(true);
+        let mut connection = Arc::new(());
+        let mut receipts = Receipts::default();
+        let project = |state: &State, actor: TransportObservation, connection: &Arc<()>,
+                       receipts: &Receipts, app| {
+            Display::from_source(state.link, actor.current_actor_online().then_some(connection),
+                receipts.report_turns.get(&app).copied(), false)
+        };
+        let quota_a = Q { used: Some(17), limit: Some(95) };
+        let quota_b = Q { used: Some(0), limit: None };
+        receipts.report_turns.insert(a, 81);
+        let shown_a = project(&state, actor, &connection, &receipts, a);
+        shown_a.refresh_quota(&ctx, &mut state);
+        let ticket_a = state.begin_properties_quota(a, visit, false).unwrap();
+        state.apply(&Event::PropertiesQuotaResult { ticket: ticket_a.clone(), result: Some(quota_a) });
+        assert_eq!(state.properties_quota_status(a, visit), Some(Ready(quota_a)));
+        assert!(shown_a.admits_report(Some(81)));
+
+        // Same UI visit and same connection, but not the same game or read.
+        let shown_b = project(&state, actor, &connection, &receipts, b);
+        shown_b.refresh_quota(&ctx, &mut state);
+        let ticket_b = state.begin_properties_quota(b, visit, false).unwrap();
+        assert!(!shown_b.admits_report(Some(81)));
+        assert!(state.properties_quota_status(a, visit).is_none());
+        state.apply(&Event::PropertiesQuotaResult { ticket: ticket_a, result: Some(quota_a) });
+        assert_eq!(state.properties_quota_status(b, visit), Some(Pending));
+        state.apply(&Event::PropertiesQuotaResult { ticket: ticket_b.clone(), result: Some(quota_b) });
+        assert_eq!(state.properties_quota_status(b, visit), Some(Ready(quota_b)));
+        assert_eq!(quota_b.available(), None);
+
+        // An actor loss before Link invalidates both app views, even if the
+        // actor appears healthy again before the authoritative transition.
+        actor.observe(Link::Online, false, &mut connection, &mut receipts);
+        let unverified = project(&state, actor, &connection, &receipts, a);
+        unverified.refresh_quota(&ctx, &mut state);
+        assert_eq!(unverified.hold, Some(t!("Not yet verified")));
+        assert!(!unverified.admits_report(Some(81)));
+        assert!(state.properties_quota_status(b, visit).is_none());
+        actor.observe(Link::Online, true, &mut connection, &mut receipts);
+        assert!(!project(&state, actor, &connection, &receipts, a).admits_report(Some(81)));
+        state.apply(&Event::PropertiesQuotaResult { ticket: ticket_b, result: Some(quota_b) });
+        assert!(state.properties_quota_status(b, visit).is_none());
+
+        state.apply(&Event::Link(Link::Offline));
+        let offline = project(&state, actor, &connection, &receipts, a);
+        assert_eq!(offline.hold, Some(t!("Cloud files are unavailable offline.")));
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 21 });
+        actor = TransportObservation::new(true);
+        connection = Arc::new(());
+        let returned = project(&state, actor, &connection, &receipts, a);
+        returned.refresh_quota(&ctx, &mut state);
+        assert!(!returned.admits_report(Some(81)));
+        let fresh = state.begin_properties_quota(a, visit, false).unwrap();
+        assert_eq!(state.properties_quota_status(a, visit), Some(Pending));
+        let unknown = Q { used: None, limit: Some(95) };
+        state.apply(&Event::PropertiesQuotaResult { ticket: fresh, result: Some(unknown) });
+        assert_eq!(state.properties_quota_status(a, visit), Some(Ready(unknown)));
+        assert_eq!(unknown.available(), None);
+        assert!(state.properties_quota_status(b, visit).is_none());
+        receipts.report_turns.insert(a, 82);
+        let synced = project(&state, actor, &connection, &receipts, a);
+        assert!(synced.admits_report(Some(82)));
+        assert!(!synced.admits_report(Some(81)));
+        assert!(!project(&state, actor, &connection, &receipts, b).admits_report(Some(82)));
+    }
+
     #[test]
     fn m45s_properties_actor_loss_retires_quota_and_scoped_report_together() {
         // Native discovery is process-global. Run this exact test in a

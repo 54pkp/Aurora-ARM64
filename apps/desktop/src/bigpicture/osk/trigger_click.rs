@@ -560,3 +560,148 @@ fn m52t_crossed_triggers_candidate_emoji_map_never_borrow_old_side() {
         assert!(matches!(fresh[0].1,KeyOp::EmojiItem(item) if item==emoji));
     }
 }
+
+#[cfg(test)]
+#[test]
+fn m55x_cancelled_owner_same_frame_edges_cannot_follow_replacement_into_new_focus() {
+    use super::{RenderedCap, find_key_at, visible_trackpad_pos};
+    use egui::{Rect, pos2, vec2};
+
+    // Exercise both directions: whichever contact lifts can arrive in the same
+    // batch as the other trigger. Device retirement is a separate transition.
+    for lost in 0..2 {
+        let kept = 1 - lost;
+        let neutral = client::TouchpadFinger::default();
+        let mut contacts = [
+            client::TouchpadFinger {
+                down: true,
+                x: 0.25,
+                y: 0.5,
+                click: false,
+            },
+            client::TouchpadFinger {
+                down: true,
+                x: 0.75,
+                y: 0.5,
+                click: false,
+            },
+        ];
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let grid = Rect::from_min_size(pos2(18.0, 24.0), vec2(480.0, 168.0));
+        let mut gate = TriggerClick::default();
+        let mut draw = |gate: &mut TriggerClick, contacts, edges, key: (Id, KeyOp), expected| {
+            let point = grid.center();
+            let cap = RenderedCap {
+                id: key.0,
+                op: key.1,
+                rect: Rect::from_center_size(point, vec2(26.0, 30.0)),
+                secondary_op: None,
+                secondary_label: None,
+                extended_base: None,
+            };
+            let mut result = Vec::new();
+            let mut frame = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(grid.expand(18.0)),
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.painter()
+                        .rect_filled(cap.rect, 3.0, egui::Color32::DARK_GRAY);
+                    let stamp = (ui.ctx().viewport_id(), ui.ctx().cumulative_frame_nr());
+                    let (defer, eat) = gate.plan(stamp, true, edges, contacts);
+                    assert_eq!((defer, eat), expected);
+                    let targets = [0, 1].map(|side| {
+                        if !defer[side] {
+                            return None;
+                        }
+                        let pos = visible_trackpad_pos(grid, grid, side, contacts[side], 1.0)?;
+                        find_key_at(std::slice::from_ref(&cap), pos, true)
+                            .map(|live| (live.id, live.op))
+                    });
+                    result.extend(
+                        unique_targets(targets)
+                            .into_iter()
+                            .flatten()
+                            .map(|(id, _)| id),
+                    );
+                    assert_eq!(
+                        gate.plan(stamp, false, edges, contacts),
+                        ([false; 2], edges)
+                    );
+                },
+            );
+            textures.finish(&mut frame);
+            result
+        };
+
+        let first = (
+            Id::unique("m55x-old-focus-a"),
+            KeyOp::Action(OverlayAction::Char('a')),
+        );
+        let current = (
+            Id::unique("m55x-new-focus-b"),
+            KeyOp::Action(OverlayAction::Char('b')),
+        );
+        let overlap = [
+            client::TouchpadFinger {
+                x: 0.5 / 0.55,
+                ..contacts[0]
+            },
+            client::TouchpadFinger {
+                x: (0.5 - 0.45) / 0.55,
+                ..contacts[1]
+            },
+        ];
+        gate.observe(overlap, true);
+        assert_eq!(
+            draw(&mut gate, overlap, [true; 2], first, ([true; 2], [true; 2])),
+            [first.0]
+        );
+
+        contacts[lost].y = 0.68;
+        gate.observe(contacts, true); // The held cursor moved away.
+        gate.retire(contacts); // Losing the current key focus retires both held contacts.
+        gate.observe([neutral; 2], false); // The producer clears the disconnected owner.
+        gate.observe(overlap, true); // A new owner is already on the replacement cap.
+        assert!(
+            draw(
+                &mut gate,
+                overlap,
+                [true; 2],
+                current,
+                ([false; 2], [true; 2])
+            )
+            .is_empty()
+        );
+
+        // A clean lift of only one side drains its own trigger, not the other
+        // side's independent, fresh activation on the live cap.
+        let mut lift = overlap;
+        lift[lost] = neutral;
+        gate.observe(lift, true);
+        let mut only_kept = [false; 2];
+        only_kept[kept] = true;
+        assert_eq!(
+            draw(&mut gate, lift, [true; 2], current, (only_kept, [true; 2])),
+            [current.0],
+        );
+
+        // A later press (in a genuinely new batch) may activate either side;
+        // two stable reticles on the same cap still insert exactly once.
+        gate.observe(overlap, true);
+        assert_eq!(
+            draw(
+                &mut gate,
+                overlap,
+                [true; 2],
+                current,
+                ([true; 2], [true; 2])
+            ),
+            [current.0],
+        );
+    }
+}

@@ -77,9 +77,10 @@ fn save_scope() -> Option<SaveScope> {
 }
 
 /// A new file name like Steam's: `YYYYMMDDHHMMSS_N.jpg`.
+#[cfg(windows)]
 type Reserved = (PathBuf, std::fs::File, PathBuf, std::fs::File);
 
-fn reserve_file(dir: &Path) -> std::io::Result<Reserved> {
+fn screenshot_stamp() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
     // Civil date from days since 1970 (Howard Hinnant's algorithm), UTC.
@@ -92,10 +93,10 @@ fn reserve_file(dir: &Path) -> std::io::Result<Reserved> {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + (m <= 2) as i64;
-    let stamp = format!("{y:04}{m:02}{d:02}{:02}{:02}{:02}", rem / 3600, rem / 60 % 60, rem % 60);
-    reserve_pair(dir, &stamp)
+    format!("{y:04}{m:02}{d:02}{:02}{:02}{:02}", rem / 3600, rem / 60 % 60, rem % 60)
 }
 
+#[cfg(windows)]
 fn reserve_pair(dir: &Path, stamp: &str) -> std::io::Result<Reserved> {
     for n in 1..=4096 {
         let path = dir.join(format!("{stamp}_{n}.jpg"));
@@ -105,8 +106,8 @@ fn reserve_pair(dir: &Path, stamp: &str) -> std::io::Result<Reserved> {
                 match std::fs::OpenOptions::new().write(true).create_new(true).open(&thumb) {
                     Ok(tf) => return Ok((path, file, thumb, tf)),
                     Err(e) => {
+                        discard_reserved_file(&file, &path)?;
                         drop(file);
-                        std::fs::remove_file(&path)?;
                         if e.kind() != std::io::ErrorKind::AlreadyExists { return Err(e); }
                     }
                 }
@@ -136,9 +137,9 @@ fn save_rgb(scope: &SaveScope, rgb: Vec<u8>, width: u32, height: u32) -> Result<
     save_in(&scope.folder, rgb, width, height)
 }
 
-fn saved_file_matches(file: &std::fs::File, path: &Path) -> bool {
+fn reserved_file_matches(file: &std::fs::File, path: &Path, require_nonempty: bool) -> bool {
     let (Ok(open), Ok(named)) = (file.metadata(), std::fs::symlink_metadata(path)) else { return false };
-    if !open.is_file() || !named.is_file() || open.len() == 0 || open.len() != named.len()
+    if !open.is_file() || !named.is_file() || (require_nonempty && open.len() == 0) || open.len() != named.len()
         || open.modified().ok().is_none() || open.modified().ok() != named.modified().ok()
     {
         return false;
@@ -155,24 +156,141 @@ fn saved_file_matches(file: &std::fs::File, path: &Path) -> bool {
     }
 }
 
+fn saved_file_matches(file: &std::fs::File, path: &Path) -> bool {
+    reserved_file_matches(file, path, true)
+}
+
+/// Roll back only a still-owned reservation, including a zero-length file.
+/// Windows deletes by the extant file handle, never by resolving a name a
+/// second time after closing the original. A replacement must be left alone.
+#[cfg(windows)]
+fn discard_reserved_file(file: &std::fs::File, path: &Path) -> std::io::Result<()> {
+    if !reserved_file_matches(file, path, false) {
+        return Err(std::io::Error::other("screenshot reservation identity changed"));
+    }
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ReOpenFile(original: *mut c_void, access: u32, share: u32, flags: u32) -> *mut c_void;
+        fn SetFileInformationByHandle(handle: *mut c_void, class: i32, value: *mut c_void, len: u32) -> i32;
+    }
+    const DELETE: u32 = 0x0001_0000;
+    const SHARE_READ_WRITE_DELETE: u32 = 7;
+    const FILE_DISPOSITION_INFO: i32 = 4;
+    // Ask for DELETE only during rollback; don't add rights required for
+    // a successful capture. ReOpenFile refers to the original handle.
+    let handle = unsafe { ReOpenFile(file.as_raw_handle(), DELETE, SHARE_READ_WRITE_DELETE, 0) };
+    if handle as isize == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let rollback = unsafe { std::fs::File::from_raw_handle(handle) };
+    let mut delete = 1u8; // SDK FILE_DISPOSITION_INFO contains BOOLEAN.
+    if unsafe { SetFileInformationByHandle(rollback.as_raw_handle(), FILE_DISPOSITION_INFO,
+        (&mut delete as *mut u8).cast(), 1) } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn save_in(dir: &Path, rgb: Vec<u8>, width: u32, height: u32) -> Result<PathBuf, String> {
     if rgb_size(width, height) != Some(rgb.len()) { return Err("bad screenshot dimensions or RGB length".into()); }
     let img = image::RgbImage::from_raw(width, height, rgb).ok_or("bad image size")?;
     std::fs::create_dir_all(dir.join("thumbnails")).map_err(|e| e.to_string())?;
-    let (path, mut file, thumb_path, mut thumb_file) = reserve_file(dir).map_err(|e| e.to_string())?;
-    let result = img.write_to(&mut file, image::ImageFormat::Jpeg).and_then(|()| {
+    write_named_pair(dir, &screenshot_stamp(), |file, thumb_file| img.write_to(file, image::ImageFormat::Jpeg).and_then(|()| {
         let th = THUMB_WIDTH.min(width);
         let thumb = image::imageops::thumbnail(&img, th, (height as u64 * th as u64 / width as u64).max(1) as u32);
-        thumb.write_to(&mut thumb_file, image::ImageFormat::Jpeg)
-    });
+        thumb.write_to(thumb_file, image::ImageFormat::Jpeg)
+    }))
+}
+
+#[cfg(windows)]
+type ShotWriter = std::fs::File;
+#[cfg(not(windows))]
+type ShotWriter = std::io::Cursor<Vec<u8>>;
+
+fn write_named_pair(dir: &Path, stamp: &str,
+    write: impl FnOnce(&mut ShotWriter, &mut ShotWriter) -> image::ImageResult<()>) -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        let pair = reserve_pair(dir, stamp).map_err(|e| e.to_string())?;
+        write_reserved_pair(pair, write)
+    }
+    #[cfg(not(windows))]
+    {
+        write_staged_pair(dir, stamp, write)
+    }
+}
+
+// There is no portable, identity-conditional unlink. Encode both bounded images
+// privately; never delete or overwrite a public filename to roll back an error.
+#[cfg(any(not(windows), test))]
+fn write_staged_pair(dir: &Path, stamp: &str,
+    write: impl FnOnce(&mut std::io::Cursor<Vec<u8>>, &mut std::io::Cursor<Vec<u8>>) -> image::ImageResult<()>,
+) -> Result<PathBuf, String> {
+    use std::io::Cursor;
+
+    let (mut encoded, mut small) = (Cursor::new(Vec::new()), Cursor::new(Vec::new()));
+    write(&mut encoded, &mut small).map_err(|e| e.to_string())?;
+    if encoded.get_ref().is_empty() || small.get_ref().is_empty() {
+        return Err("screenshot encoder produced an empty output".into());
+    }
+    publish_staged_pair(dir, stamp, encoded.get_ref(), small.get_ref(), |p| {
+        std::fs::OpenOptions::new().write(true).create_new(true).open(p)
+    })
+}
+
+#[cfg(any(not(windows), test))]
+fn publish_staged_pair(dir: &Path, stamp: &str, encoded: &[u8], small: &[u8],
+    create_main: impl Fn(&Path) -> std::io::Result<std::fs::File>) -> Result<PathBuf, String> {
+    use std::io::{ErrorKind, Write};
+
+    for n in 1..=4096 {
+        let leaf = format!("{stamp}_{n}.jpg");
+        let path = dir.join(&leaf);
+        let thumb = dir.join("thumbnails").join(&leaf);
+        // Include dangling entries; create_new is still authoritative, even
+        // if an unrelated writer chooses this name after the preflight.
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        let mut tf = match std::fs::OpenOptions::new().write(true).create_new(true).open(&thumb) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        // Write and sync the thumbnail before exposing a main file. A final
+        // destination I/O or identity error is not success. Leave any public
+        // entries alone: neither unlink nor rename a possibly reused name.
+        tf.write_all(small).and_then(|()| tf.sync_all()).map_err(|e| e.to_string())?;
+        if !saved_file_matches(&tf, &thumb) {
+            return Err("screenshot thumbnail identity could not be confirmed".into());
+        }
+        let mut file = create_main(&path).map_err(|e| e.to_string())?;
+        file.write_all(encoded).and_then(|()| file.sync_all()).map_err(|e| e.to_string())?;
+        if saved_file_matches(&file, &path) && saved_file_matches(&tf, &thumb) {
+            return Ok(path);
+        }
+        return Err("screenshot output identity could not be confirmed".into());
+    }
+    Err("screenshot names exhausted for this second".into())
+}
+
+#[cfg(windows)]
+fn write_reserved_pair((path, mut file, thumb_path, mut thumb_file): Reserved,
+    write: impl FnOnce(&mut std::fs::File, &mut std::fs::File) -> image::ImageResult<()>) -> Result<PathBuf, String> {
+    let result = write(&mut file, &mut thumb_file);
     let committed = result.is_ok() && file.sync_all().is_ok() && thumb_file.sync_all().is_ok()
         && saved_file_matches(&file, &path) && saved_file_matches(&thumb_file, &thumb_path);
-    drop((file, thumb_file));
     if let Err(err) = result {
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(&thumb_path);
+        let _ = discard_reserved_file(&file, &path);
+        let _ = discard_reserved_file(&thumb_file, &thumb_path);
         return Err(err.to_string());
     }
+    drop((file, thumb_file));
     // Do not claim success for moved/replaced paths or an unsuccessful sync.
     // In that case leave the existing files alone, including a replacement.
     if !committed { return Err("screenshot output identity could not be confirmed".into()); }
@@ -473,13 +591,82 @@ mod tests {
         assert!(g.queue.is_empty());
     }
 
+    // Never acquire a previous run's directory. Cleanup is explicit and
+    // nonrecursive, so unexpected contents (including after a panic) survive.
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            Self::under(&std::env::temp_dir(), &format!("aurora-shots-{}", std::process::id())).unwrap()
+        }
+
+        fn under(parent: &Path, stem: &str) -> std::io::Result<Self> {
+            for n in 0..1024 {
+                let dir = parent.join(format!("{stem}-{n}"));
+                #[cfg(unix)]
+                let create = {
+                    use std::os::unix::fs::DirBuilderExt;
+                    std::fs::DirBuilder::new().mode(0o700).create(&dir)
+                };
+                #[cfg(not(unix))]
+                let create = std::fs::create_dir(&dir);
+                match create {
+                    Ok(()) => return Ok(Self(dir)),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no fresh screenshot fixture"))
+        }
+
+        fn thumbnails(&self) {
+            std::fs::create_dir(self.0.join("thumbnails")).unwrap();
+        }
+
+        // Callers pass only the files they created, not a directory listing.
+        fn clean(&self, files: &[PathBuf], thumbnails: bool) -> std::io::Result<()> {
+            let sub = self.0.join("thumbnails");
+            for file in files {
+                if file.parent() != Some(self.0.as_path()) && file.parent() != Some(sub.as_path()) {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a fixture child"));
+                }
+                std::fs::remove_file(file)?;
+            }
+            if thumbnails { std::fs::remove_dir(sub)?; }
+            std::fs::remove_dir(&self.0)
+        }
+    }
+
+    fn write_new(p: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        std::fs::File::create_new(p)?.write_all(bytes)
+    }
+
+    fn synthetic_pair(dir: &Path, stamp: &str) -> Result<PathBuf, String> {
+        use std::io::Write;
+        let path = write_named_pair(dir, stamp, |main, thumb| {
+            main.write_all(b"image")?;
+            thumb.write_all(b"thumbnail")?;
+            Ok(())
+        })?;
+        assert_eq!(std::fs::read(&path).unwrap(), b"image");
+        assert_eq!(std::fs::read(thumb_path(dir, &path)).unwrap(), b"thumbnail");
+        Ok(path)
+    }
+
+    fn thumb_path(dir: &Path, main: &Path) -> PathBuf {
+        dir.join("thumbnails").join(main.file_name().unwrap())
+    }
+
     #[test]
     fn concurrent_shots_in_one_second_reserve_distinct_main_and_thumbnail_pairs() {
-        let dir = std::env::temp_dir().join(format!("aurora-shot-burst-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("thumbnails")).unwrap();
+        let fx = Fixture::new();
+        let dir = &fx.0;
+        fx.thumbnails();
         let names = std::thread::scope(|scope| {
             let workers: Vec<_> = (0..8).map(|_| scope.spawn(|| {
-                let (main, _, thumb, _) = reserve_pair(&dir, "fixed").unwrap();
+                let main = synthetic_pair(dir, "fixed").unwrap();
+                let thumb = thumb_path(dir, &main);
                 assert_eq!(main.file_name(), thumb.file_name());
                 assert!(main.is_file() && thumb.is_file());
                 main
@@ -487,7 +674,8 @@ mod tests {
             workers.into_iter().map(|w| w.join().unwrap()).collect::<std::collections::HashSet<_>>()
         });
         assert_eq!(names.len(), 8);
-        std::fs::remove_dir_all(dir).unwrap();
+        let files: Vec<_> = names.into_iter().flat_map(|m| [thumb_path(dir, &m), m]).collect();
+        fx.clean(&files, true).unwrap();
     }
 
     #[test]
@@ -496,41 +684,199 @@ mod tests {
         for (w, h) in [(0, 10), (1, 0), (u32::MAX, u32::MAX), (16384, 16384)] {
             assert!(rgb_size(w, h).is_none());
         }
-        let dir = std::env::temp_dir().join(format!("aurora-bad-rgb-{}", std::process::id()));
+        let fx = Fixture::new();
+        let dir = fx.0.join("must-not-be-created");
         assert!(save_in(&dir, vec![0; 4], 1, 1).is_err());
         assert!(!dir.exists());
+        fx.clean(&[], false).unwrap();
     }
 
     #[test]
     fn paired_reservations_preserve_orphan_thumbnails_and_report_failure() {
-        let dir = std::env::temp_dir().join(format!("aurora-shot-pair-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("thumbnails")).unwrap();
+        let fx = Fixture::new();
+        let dir = &fx.0;
+        fx.thumbnails();
         let orphan = dir.join("thumbnails/same_1.jpg");
-        std::fs::write(&orphan, b"keep").unwrap();
-        let (main, f, thumb, t) = reserve_pair(&dir, "same").unwrap();
-        drop((f,t));
+        write_new(&orphan, b"keep").unwrap();
+        let main = synthetic_pair(dir, "same").unwrap();
+        let thumb = thumb_path(dir, &main);
         assert_eq!(main.file_name(), thumb.file_name());
         assert!(main.ends_with("same_2.jpg"));
-        assert_eq!(std::fs::read(orphan).unwrap(), b"keep");
+        assert_eq!(std::fs::read(&orphan).unwrap(), b"keep");
         assert!(!dir.join("same_1.jpg").exists());
         assert!(save_in(&main, vec![0; 3], 1, 1).is_err());
-        std::fs::remove_dir_all(dir).unwrap();
+        fx.clean(&[main, thumb, orphan], true).unwrap();
     }
 
     #[test]
     fn names_like_steam() {
-        let dir = std::env::temp_dir().join(format!("sir-shots-test-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("thumbnails")).unwrap();
-        let (n, _, _, _) = reserve_file(&dir).unwrap();
-        assert_ne!(reserve_file(&dir).unwrap().0, n);
+        let fx = Fixture::new();
+        let dir = &fx.0;
+        fx.thumbnails();
+        let n = synthetic_pair(dir, &screenshot_stamp()).unwrap();
+        let n2 = synthetic_pair(dir, &screenshot_stamp()).unwrap();
+        assert_ne!(n2, n);
         let name = n.file_name().unwrap().to_string_lossy().into_owned();
         assert!(name.ends_with("_1.jpg") && name.len() == "20261108142500_1.jpg".len(), "{name}");
         assert!(name.starts_with("20"));
-        let _ = std::fs::remove_dir_all(&dir);
-        let p = save_in(&dir, vec![200; 640 * 360 * 3], 640, 360).unwrap();
+        let p = save_in(dir, vec![200; 640 * 360 * 3], 640, 360).unwrap();
         assert_eq!(image::open(&p).unwrap().width(), 640);
-        let thumb = image::open(dir.join("thumbnails").join(p.file_name().unwrap())).unwrap();
+        let thumb = image::open(thumb_path(dir, &p)).unwrap();
         assert_eq!((thumb.width(), thumb.height()), (200, 112));
-        let _ = std::fs::remove_dir_all(&dir);
+        fx.clean(&[thumb_path(dir, &n), n, thumb_path(dir, &n2), n2, thumb_path(dir, &p), p], true).unwrap();
     }
+
+    #[test]
+    fn m55o_failed_second_write_only_discards_own_pair() {
+        use std::io::Write;
+        let fx = Fixture::new();
+        let dir = &fx.0;
+        fx.thumbnails();
+        let old = dir.join("same_1.jpg");
+        let old_thumb = thumb_path(dir, &old);
+        write_new(&old, b"old main").unwrap();
+        write_new(&old_thumb, b"old thumb").unwrap();
+        assert!(write_named_pair(dir, "same", |main, _thumb| {
+            #[cfg(windows)]
+            assert!(dir.join("same_2.jpg").is_file());
+            main.write_all(b"synthetic bytes")?;
+            Err(std::io::Error::other("injected second file write error").into())
+        }).is_err());
+        assert!(!dir.join("same_2.jpg").exists());
+        assert!(!dir.join("thumbnails/same_2.jpg").exists());
+        assert_eq!(std::fs::read(&old).unwrap(), b"old main");
+        assert_eq!(std::fs::read(&old_thumb).unwrap(), b"old thumb");
+        let recovered = synthetic_pair(dir, "same").unwrap();
+        assert!(recovered.ends_with("same_2.jpg"));
+        fx.clean(&[old, old_thumb, thumb_path(dir, &recovered), recovered], true).unwrap();
+    }
+
+    #[test]
+    fn m55o_failed_write_must_not_delete_replacement_pair() {
+        use std::io::Write;
+        let fx = Fixture::new();
+        let dir = &fx.0;
+        fx.thumbnails();
+        let main_path = dir.join("same_1.jpg");
+        let thumb_path = dir.join("thumbnails/same_1.jpg");
+        #[cfg(windows)]
+        let moved_main = dir.join("moved-main");
+        #[cfg(windows)]
+        let moved_thumb = dir.join("moved-thumb");
+        let result = write_named_pair(dir, "same", |main, _thumb| {
+            main.write_all(b"synthetic")?;
+            #[cfg(windows)]
+            std::fs::rename(&main_path, &moved_main)?;
+            #[cfg(windows)]
+            std::fs::rename(&thumb_path, &moved_thumb)?;
+            write_new(&main_path, b"replacement main")?;
+            write_new(&thumb_path, b"replacement thumb")?;
+            Err(std::io::Error::other("injected second write error").into())
+        });
+        assert!(result.is_err());
+        // A path-based rollback after closing the original handles loses both.
+        let actual_main = std::fs::read(&main_path).unwrap_or_default();
+        let actual_thumb = std::fs::read(&thumb_path).unwrap_or_default();
+        #[cfg(windows)]
+        fx.clean(&[main_path, thumb_path, moved_main, moved_thumb], true).unwrap();
+        #[cfg(not(windows))]
+        fx.clean(&[main_path, thumb_path], true).unwrap();
+        assert_eq!(actual_main, b"replacement main");
+        assert_eq!(actual_thumb, b"replacement thumb");
+    }
+
+    #[test]
+    fn m55o_empty_pair_cannot_report_success() {
+        let fx = Fixture::new();
+        let dir = &fx.0;
+        fx.thumbnails();
+        assert!(write_named_pair(dir, "same", |_main, _thumb| Ok(())).is_err());
+        #[cfg(windows)]
+        fx.clean(&[dir.join("same_1.jpg"), dir.join("thumbnails/same_1.jpg")], true).unwrap();
+        #[cfg(not(windows))]
+        fx.clean(&[], true).unwrap();
+    }
+
+    #[test]
+    fn m55o_second_reservation_error_and_recovery() {
+        let fx = Fixture::new();
+        let dir = &fx.0;
+        let old = dir.join("same_1.jpg");
+        write_new(&old, b"existing").unwrap();
+        assert!(synthetic_pair(dir, "same").is_err()); // thumbnails directory absent
+        assert!(!dir.join("same_2.jpg").exists());
+        assert_eq!(std::fs::read(&old).unwrap(), b"existing");
+        fx.thumbnails();
+        let main = synthetic_pair(dir, "same").unwrap();
+        let thumb = thumb_path(dir, &main);
+        assert!(main.ends_with("same_2.jpg"));
+        assert_eq!(main.file_name(), thumb.file_name());
+        fx.clean(&[old, main, thumb], true).unwrap();
+    }
+
+    #[test]
+    fn m55w_existing_fixture_and_unlisted_sentinel_survive() {
+        let outer = Fixture::new();
+        let previous = Fixture::under(&outer.0, "same").unwrap();
+        assert!(previous.0.ends_with("same-0"));
+        let retained = previous.0.join("sentinel");
+        write_new(&retained, b"previous run").unwrap();
+        let fresh = Fixture::under(&outer.0, "same").unwrap();
+        assert!(fresh.0.ends_with("same-1"));
+        let unexpected = fresh.0.join("unlisted");
+        write_new(&unexpected, b"not on cleanup list").unwrap();
+        assert!(fresh.clean(&[], false).is_err());
+        assert_eq!(std::fs::read(&unexpected).unwrap(), b"not on cleanup list");
+        fresh.clean(&[unexpected], false).unwrap();
+        assert_eq!(std::fs::read(&retained).unwrap(), b"previous run");
+        previous.clean(&[retained], false).unwrap();
+        outer.clean(&[], false).unwrap();
+    }
+
+    #[test]
+    fn m55w_private_encoding_precedes_publication_and_preserves_occupied_names() {
+        use std::io::Write;
+        let fx = Fixture::new();
+        let dir = &fx.0;
+        fx.thumbnails();
+        let existing = dir.join("thumbnails/same_1.jpg");
+        write_new(&existing, b"original").unwrap();
+        let absent = dir.join("same_1.jpg");
+        let ok_main = dir.join("same_2.jpg");
+        let ok_thumb = thumb_path(dir, &ok_main);
+        let err = write_staged_pair(dir, "same", |main, _| {
+            main.write_all(b"private bytes")?;
+            assert!(!absent.exists() && !ok_main.exists() && !ok_thumb.exists());
+            Err(std::io::Error::other("ordinary second encode failure").into())
+        });
+        assert!(err.is_err());
+        assert!(!absent.exists() && !ok_main.exists() && !ok_thumb.exists());
+        let output = write_staged_pair(dir, "same", |main, thumb| {
+            main.write_all(b"new main")?;
+            thumb.write_all(b"new thumb")?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(output, ok_main);
+        assert_eq!(std::fs::read(&output).unwrap(), b"new main");
+        assert_eq!(std::fs::read(&ok_thumb).unwrap(), b"new thumb");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"original");
+        fx.clean(&[existing, ok_main, ok_thumb], true).unwrap();
+    }
+    #[test]
+    fn m55w_publication_error_never_reclaims_a_public_name() {
+        let fx = Fixture::new();
+        let dir = &fx.0;
+        fx.thumbnails();
+        let main = dir.join("same_1.jpg");
+        let thumb = thumb_path(dir, &main);
+        let result = publish_staged_pair(dir, "same", b"main", b"finished thumb", |p| {
+            assert_eq!(p, main);
+            Err(std::io::Error::other("ordinary destination create failure"))
+        });
+        assert!(result.is_err());
+        assert!(!main.exists());
+        assert_eq!(std::fs::read(&thumb).unwrap(), b"finished thumb");
+        fx.clean(&[thumb], true).unwrap();
+    }
+
 }

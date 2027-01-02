@@ -982,4 +982,84 @@ mod tests {
         assert!(gate.stage(independent, retry_target(independent.view).unwrap()));
         assert_ne!(gate.confirmation.unwrap().visit.visit, current.visit.visit);
     }
+
+    #[test]
+    fn m55x_network_choice_return_keeps_unknown_and_confirmed_values_distinct() {
+        let known = NetworkShareView { mode: 2, published: true, ..Default::default() };
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese, i18n::Lang::French] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+            let mut gate = Gate::default();
+            let initial = visit(7, 8);
+            let returned = Visit { visit: initial.visit + 1, ..initial };
+            let mut offers = Vec::new();
+            for (owner, view, expected, selected) in [
+                (Some(initial), known, 2, Some(2)),
+                (None, known, u8::MAX, None),
+                (Some(returned), NetworkShareView { mode: 254, ..known }, u8::MAX, None),
+                (Some(returned), NetworkShareView { published: false, ..known }, u8::MAX, None),
+                (Some(returned), known, 2, Some(2)),
+                // The narrower request is not the selected value until readback.
+                (Some(returned), NetworkShareView { pending: Some(NEVER), ..known }, 2, None),
+                (Some(returned), NetworkShareView { mode: NEVER, ..known }, NEVER, Some(1)),
+            ] {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let shown = gate.present(owner, ui.ctx().cumulative_frame_nr(), view,
+                        false, false, true, false);
+                    let Some(shown) = shown else {
+                        assert!(matches!(unavailable_row(), Row::Info { .. }));
+                        return;
+                    };
+                    offers.push(shown.offer);
+                    let Row::Choice { value, step, .. } = picker_row(shown, lang) else {
+                        panic!("expected an explicit available choice");
+                    };
+                    let menu = step.menu.unwrap();
+                    assert_eq!(value, mode_label_for(expected, lang));
+                    assert_eq!(menu.selected, selected);
+                    if expected == u8::MAX {
+                        assert_eq!(menu.entries.len(), 1);
+                        assert_eq!(menu.entries[0].1, mode_label_for(NEVER, lang));
+                        assert_eq!(mode_pick(view, ChoiceChange::Pick(0)), Some(NEVER));
+                        assert_eq!(mode_pick(view, ChoiceChange::Pick(1)), None);
+                    }
+                });
+                crate::test_textures::finish_frame(&ctx, &mut output);
+            }
+            assert!(offers.windows(2).all(|w| w[0] != w[1]));
+        }
+    }
+
+    #[test]
+    fn m55x_network_choice_escape_and_return_drop_only_the_local_review() {
+        let live = NetworkShareView { mode: 0, published: true, ..Default::default() };
+        let v = visit(7, 8);
+        let mut gate = Gate::default();
+        gate.present(Some(v), 1, live, false, false, true, false);
+        let origin = gate.present(Some(v), 2, live, false, false, true, false).unwrap();
+        let desired = mode_pick(live, ChoiceChange::Pick(2)).unwrap();
+        assert_eq!(desired, 2);
+        assert!(gate.accept(origin, live, true) && gate.stage(origin, desired));
+        let review = gate.confirmation.unwrap();
+        assert_eq!(selected_mode(origin.view), Some(0));
+
+        let escaped = gate.present(Some(v), 3, live, false, false, true, true).unwrap();
+        assert!(gate.confirmation.is_none());
+        assert_eq!(gate.take_confirmed(escaped, review), None);
+        assert_eq!(selected_mode(escaped.view), Some(0));
+        assert!(!gate.accept(origin, live, true));
+
+        assert!(gate.present(None, 4, live, false, false, false, false).is_none());
+        let returned = Visit { visit: v.visit + 1, ..v };
+        let reentered = gate.present(Some(returned), 5, live, false, false, true, false).unwrap();
+        assert_ne!(origin.offer, reentered.offer);
+        assert_eq!(selected_mode(reentered.view), Some(0));
+        assert!(gate.confirmation.is_none());
+        assert!(!gate.accept(reentered, live, true));
+        let fresh = gate.present(Some(returned), 6, live, false, false, true, false).unwrap();
+        assert!(gate.accept(fresh, live, true));
+        assert!(gate.stage(fresh, desired));
+        assert!(gate.cancel(gate.confirmation.unwrap()));
+        assert_eq!(selected_mode(fresh.view), Some(0));
+    }
 }

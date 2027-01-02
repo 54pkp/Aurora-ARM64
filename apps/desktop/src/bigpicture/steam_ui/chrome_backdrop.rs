@@ -774,3 +774,99 @@ mod m32i_footer_tests {
         assert!(permits_footer_encoding(false, false, || panic!("unexpected attachment query")));
     }
 }
+
+#[test]
+fn m55q_home_material_switches_do_not_retain_prior_frame_or_duplicate_wash() {
+    use egui::{Color32, ColorImage, Pos2, RawInput, Shape, TextureOptions, pos2, vec2};
+    use super::super::footer_wash::paint_home_footer_wash;
+
+    let ctx = Context::default();
+    ctx.data_mut(|d| d.insert_temp(enabled_key(), true));
+    ctx.set_zoom_factor(1.5);
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let first = ctx.load_texture("synthetic-first-news", ColorImage::filled([3, 2], Color32::RED), TextureOptions::LINEAR);
+    let second = ctx.load_texture("synthetic-second-news", ColorImage::filled([2, 3], Color32::BLUE), TextureOptions::LINEAR);
+
+    // Follow the actual Home branch in paint_footer_chrome_with_text: sample
+    // only eligible current art, then fill, otherwise wash on uncovered Home.
+    // The parent owns route selection; here the inputs are synthetic.
+    for (lane, physical, home, art, faded, clip_left, native, wash) in [
+        ("home without news", [1013, 577], true, None, false, 0.0, false, true),
+        ("news A", [1013, 577], true, Some(&first), false, 0.0, true, false),
+        ("opaque cover with same news", [1013, 577], false, Some(&first), false, 0.0, false, false),
+        ("returned without news", [1013, 577], true, None, false, 0.0, false, true),
+        ("faded replacement news", [1013, 577], true, Some(&second), true, 0.0, false, true),
+        ("returned with news B and resize", [977, 603], true, Some(&second), false, 96.0, true, false),
+        ("covered again", [977, 603], false, Some(&second), false, 0.0, false, false),
+        ("returned after cover", [977, 603], true, None, false, 96.0, false, true),
+    ] {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(physical[0] as f32, physical[1] as f32));
+        let view = Rect::from_min_max(Pos2::ZERO, screen.max / 1.5);
+        let bar = Rect::from_min_max(pos2(0.0, (physical[1] - 59) as f32 / 1.5), view.max);
+        let clip = Rect::from_min_max(pos2(clip_left, 0.0), view.max);
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            if let Some(texture) = art {
+                let mut background = ui.painter().with_clip_rect(view);
+                if faded {
+                    background.set_opacity(0.5);
+                }
+                assert!(super::home_scene_paint::paint_news_art(&background, bar, texture.id(), vec2(3.0, 2.0)));
+            }
+            let p = ui.painter().with_clip_rect(clip);
+            let eligible = super::eligible_footer_backdrop(home, &p, bar);
+            if eligible {
+                paint(&p, bar);
+            }
+            let fill = if home { Color32::from_black_alpha(128) } else { Color32::BLACK };
+            p.rect_filled(bar, egui::CornerRadius::ZERO, fill);
+            if home && !eligible {
+                paint_home_footer_wash(&p, bar);
+            }
+        });
+        textures.finish(&mut out);
+
+        let mut callback = Vec::new();
+        let mut washes = Vec::new();
+        let mut backdrop = Vec::new();
+        let mut artwork = Vec::new();
+        for (i, item) in out.shapes.iter().enumerate() {
+            match &item.shape {
+                Shape::Callback(c) => callback.push((i, item.clip_rect, c)),
+                Shape::Mesh(m) if m.vertices.len() == 6 && m.texture_id == egui::TextureId::default() => washes.push((i, item.clip_rect, m)),
+                Shape::Mesh(m) if art.is_some_and(|t| t.id() == m.texture_id) => artwork.push(i),
+                Shape::Rect(r) if r.rect == bar => backdrop.push((i, r.fill)),
+                _ => (),
+            }
+        }
+        assert_eq!(callback.len(), usize::from(native), "{lane}: native material ownership");
+        assert_eq!(washes.len(), usize::from(wash), "{lane}: fallback wash ownership");
+        assert_eq!(backdrop.len(), 1, "{lane}: exactly one cover");
+        assert_eq!(artwork.len(), usize::from(art.is_some()), "{lane}: current artwork");
+        let (fill_index, fill) = backdrop[0];
+        assert_eq!(fill, if home { Color32::from_black_alpha(128) } else { Color32::BLACK });
+        if native {
+            let (i, actual_clip, cb) = callback[0];
+            assert!(artwork[0] < i && i < fill_index, "{lane}: art -> sampled material -> cover");
+            assert_eq!(cb.rect, bar);
+            assert_eq!(actual_clip, clip.intersect(bar));
+            let info = PaintCallbackInfo { viewport: cb.rect, clip_rect: actual_clip,
+                pixels_per_point: out.pixels_per_point, screen_size_px: physical };
+            let (radius, _) = footer_blur_kernel(out.pixels_per_point).unwrap();
+            assert!(Region::new(&info, radius).is_some(), "{lane}: full ROOT source");
+            let scissor = info.clip_rect_in_pixels();
+            assert_eq!(scissor.from_bottom_px, 0);
+            assert_eq!(scissor.height_px, 59);
+            assert_eq!(scissor.left_px, (clip_left * 1.5).round() as i32);
+            assert_eq!(scissor.width_px + scissor.left_px, physical[0] as i32);
+        }
+        if wash {
+            let (i, actual_clip, mesh) = washes[0];
+            assert!(fill_index < i, "{lane}: cover -> fallback reflection");
+            assert_eq!(actual_clip, clip);
+            assert_eq!(mesh.calc_bounds(), bar);
+            for j in [0, 2, 3, 5] {
+                assert_eq!(mesh.vertices[j].color, Color32::TRANSPARENT);
+            }
+        }
+    }
+}

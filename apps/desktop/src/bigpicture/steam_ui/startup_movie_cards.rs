@@ -323,7 +323,26 @@ impl Layout {
         // otherwise reachable card taller than the viewport. Bound the
         // painted text, not the row's full accessibility label or identity.
         let make_title = |rows| p.layout_job(card_text_job(label, title_font.clone(), geo.text_width, rows));
-        let make_note = |rows| p.layout_job(card_text_job(&note, note_font.clone(), geo.text_width, rows));
+        let make_note = |rows| {
+            let full = p.layout_job(card_text_job(&note, note_font.clone(), geo.text_width, rows));
+            // A truncated source caption must not hide the current playback
+            // failure. Keep the complete note for wider cards and for the
+            // caller's reader label; only compact paint drops the provenance.
+            if full.elided
+                && let Some((_, status)) = note.split_once(" · ")
+                && status == t!("Could not play startup movie.")
+            {
+                let mut job = card_text_job(status, note_font.clone(), geo.text_width, rows);
+                job.wrap.break_anywhere = true;
+                // One extra line is still bounded; for short viewports the
+                // existing one-row pass below remains the final limit.
+                if rows == CARD_NOTE_ROWS {
+                    job.wrap.max_rows += 1;
+                }
+                return p.layout_job(job);
+            }
+            full
+        };
         let content_height = |title: &egui::Galley, note: &egui::Galley| {
             title.size().y + 4.0 * geo.scale + note.size().y
         };
@@ -1257,4 +1276,50 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn m55q_compact_selected_movie_status_keeps_meaning_before_provenance() {
+        use crate::bigpicture::startup_movie::CardSourceStatus;
+        let title = "Synthetic bilingual long movie title and credits ".repeat(8);
+        let card = MovieCard::OwnedCached(7, CacheStatus::Downloaded, 91);
+        let fail = CardSourceStatus::RecentFailure(std::time::Duration::from_secs(2));
+        let full_note = card.note(fail);
+        let expected = full_note.split_once(" · ").unwrap().1;
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(840.0, 420.0));
+        for width in [220.0, 560.0, 220.0] {
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                let painter = ui.painter().with_clip_rect(screen);
+                let layout = Layout::new(&painter, width, 1.5, &title, full_note.clone(),
+                    FontId::proportional(24.0), FontId::proportional(18.0));
+                let origin = pos2(15.0, 19.25);
+                let inline = layout.inline_actions(&painter, width, FontId::proportional(24.0), None)
+                    .expect("original Preview action fits");
+                let row = Rect::from_min_size(origin, vec2(width, inline.height));
+                let primary = inline.primary(row);
+                assert!(primary.contains_rect(layout.geo.art(row)));
+                assert!(!primary.intersects(inline.button(row)));
+                let expected = if width <= 220.0 { expected } else { full_note.as_str() };
+                assert!(!layout.note.elided, "current playback status must be legible: width={width}, note={:?}", layout.note.job.text);
+                assert_eq!(layout.note.job.text, expected);
+                assert_eq!(layout.title.job.text, title);
+                assert_eq!(card.id(), Some(7));
+                layout.paint_with_primary(ui, &painter, row, primary, card, true, true, None);
+            });
+            textures.with_frame(&mut output, |_, frame| {
+                let visible = if width <= 220.0 { expected } else { full_note.as_str() };
+                assert!(frame.shapes.iter().any(|s| matches!(
+                    &s.shape, egui::Shape::Text(t) if t.galley.job.text == visible && !t.galley.elided
+                )), "current failure text must reach the real paint output");
+                assert_eq!(frame.shapes.iter().filter(|s| matches!(
+                    &s.shape, egui::Shape::Text(t) if t.galley.job.text == icons::CHECK
+                )).count(), 1);
+            });
+        }
+    }
+
 }

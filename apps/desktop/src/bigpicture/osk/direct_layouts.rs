@@ -244,6 +244,68 @@ mod tests {
     use OskInputLanguage::*;
 
 
+
+    #[test]
+    fn w53_m55x_weighted_right_key_preserves_native_primary_and_alternate() {
+        // A wide edge cap still has the same primary scalar in compact and
+        // overlay projection. Its secondary operation must keep the exact
+        // alternate even for keys where Shift is not a plain case change.
+        for (lang, expected) in [
+            (DeDeQwertz, [('#', '\''), ('\'', '#'), ('#', '\''), ('\'', '#')]),
+            (FrFrAzerty, [('*', '\u{00b5}'), ('\u{00b5}', '*'), ('*', '\u{00b5}'), ('\u{00b5}', '*')]),
+            (ItItQwerty, [('\u{00f9}', '\u{00a7}'), ('\u{00a7}', '\u{00f9}'), ('\u{00d9}', '\u{00a7}'), ('\u{00a7}', '\u{00d9}')]),
+            (EsEsQwerty, [('\u{00e7}', '\u{00c7}'), ('\u{00c7}', '\u{00e7}'), ('\u{00c7}', '\u{00e7}'), ('\u{00e7}', '\u{00c7}')]),
+            (UkUa, [('\u{0491}', '\u{0490}'), ('\u{0490}', '\u{0491}'), ('\u{0490}', '\u{0491}'), ('\u{0491}', '\u{0490}')]),
+        ] {
+            let m = matrix(lang).unwrap();
+            let (lo, hi, wide) = m.row1[12];
+            assert!(wide > m.row1[11].2 && wide.is_finite(), "{lang:?}");
+            for ((shift, caps), (tap, hold)) in
+                [(false, false), (true, false), (false, true), (true, true)]
+                    .into_iter().zip(expected)
+            {
+                let (primary, secondary) = legends(lo, hi, shift, caps);
+                assert_eq!(primary.chars().collect::<Vec<_>>(), [tap], "{lang:?}");
+                assert_eq!(secondary.chars().collect::<Vec<_>>(), [hold], "{lang:?}");
+                assert_eq!(m.compact_rows(shift, caps)[1].chars().nth(12), Some(tap));
+            }
+        }
+    }
+
+    #[test]
+    fn w53_m55x_greek_dialytika_tonos_is_exact_in_both_symbol_projections() {
+        // Precomposed dialytika + tonos is one scalar, not plain iota or
+        // upsilon. Compact and overlay have different widths but no reordering.
+        let italy_before = matrix(ItItQwerty).unwrap().compact_rows(false, true);
+        assert_eq!(italy_before[1].chars().last(), Some('\u{00d9}'));
+        let compact = compact_symbols(ElGr);
+        assert_eq!(compact[3].chars().next(), Some('\u{0390}'));
+        assert_eq!(compact[3].chars().nth(1), Some('\u{03b0}'));
+        assert_eq!(symbols(ElGr)[2][2..4], ['\u{0390}', '\u{03b0}']);
+        assert_eq!(
+            compact.concat().chars().collect::<Vec<_>>(),
+            symbols(ElGr).iter().flatten().copied().collect::<Vec<_>>()
+        );
+        assert_eq!(matrix(ItItQwerty).unwrap().compact_rows(false, true), italy_before);
+
+        for lang in [DeDeQwertz, FrFrAzerty, EsEsQwerty, ItItQwerty, DaDkQwerty,
+            NbNoQwerty, SvSeQwerty, FiFiQwerty, EnUsDvorak, EnUsColemak, UkUa, ElGr] {
+            let m = matrix(lang).unwrap();
+            for (lo, hi) in m.row0.into_iter().chain(m.row1.map(|(lo, hi, _)| (lo, hi)))
+                .chain(m.row2).chain(m.row3)
+            {
+                for (shift, caps) in [(false, false), (true, false), (false, true), (true, true)] {
+                    let (tap, hold) = legends(lo, hi, shift, caps);
+                    for face in [tap, hold] {
+                        assert_eq!(face.chars().count(), 1, "{lang:?}: {face:?}");
+                        assert!(!first_char(face).is_control(), "{lang:?}: {face:?}");
+                    }
+                }
+            }
+        }
+    }
+
+
     #[test]
     fn w53_m48v_runtime_layout_projection_recovers_across_field_and_catalog_changes() {
         use crate::bigpicture::osk_prefs::OskPreferences;

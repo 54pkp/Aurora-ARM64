@@ -2792,6 +2792,86 @@ mod tests {
     }
 
     #[test]
+    fn m55x_drawer_back_reconciles_shifted_rows_before_admitting_independent_repeat() {
+        use crate::bigpicture::{input, Press};
+        use egui::{Event, Key, Modifiers, pos2, vec2};
+
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 340.0));
+        let ids = ["first", "near", "opener", "tail", "footer", "child"].map(Id::new);
+        let row = |y| Rect::from_min_size(pos2(20.0, y), vec2(200.0, 30.0));
+        let key = |key, pressed, repeat| Event::Key {
+            key, physical_key: None, pressed, repeat, modifiers: Modifiers::NONE,
+        };
+        let mut parent = Focus { current: Some(ids[2]), ..Default::default() };
+        let mut child = Focus::default();
+        let original = [(ids[0], row(20.0), Place::Page), (ids[1], row(100.0), Place::Page),
+            (ids[2], row(150.0), Place::Page), (ids[3], row(240.0), Place::Page),
+            (ids[4], row(320.0), Place::Bar)];
+        // Async refresh removes the opener and packs the list. A surviving
+        // page row is closer to the saved opener than the scene default.
+        let refreshed = [(ids[0], row(20.0), Place::Page), (ids[1], row(130.0), Place::Page),
+            (ids[3], row(220.0), Place::Page), (ids[4], row(320.0), Place::Bar)];
+        let mut time = 0.0;
+        let mut paint = |focus: &mut Focus, rows: &[(Id, Rect, Place)], events: Vec<Event>,
+                         expected_back, repaint| {
+            time += 0.1;
+            let mut active = Vec::new();
+            let mut passes = 0;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), events, time: Some(time), ..Default::default()
+            }, |ui| {
+                let presses = input::keyboard(ui.ctx(), false);
+                assert_eq!(presses.contains(&Press::B), expected_back && passes == 0);
+                let dir = presses.iter().find_map(|p| if let Press::Move(d) = p { Some(*d) } else { None });
+                focus.begin_drawer(ui, dir, presses.contains(&Press::A), |id| id == ids[4], true);
+                for &(id, rect, place) in rows {
+                    if focus.item(ui, id, rect, screen, place).activated { active.push(id); }
+                }
+                focus.end(&[ids[0]], ids[4]);
+                assert!(!focus.take_press());
+                if repaint && passes == 0 { ui.ctx().request_discard("m55x-return-reflow"); }
+                passes += 1;
+            });
+            textures.finish(&mut out);
+            if repaint { assert!(passes >= 2); }
+            active
+        };
+        assert!(paint(&mut parent, &original, vec![], false, false).is_empty());
+        assert_eq!(paint(&mut parent, &original, vec![key(Key::Enter, true, false)], false, false), [ids[2]]);
+        parent.pause_frame();
+        // A real mapped direction is held in the child's owner. B is mapped
+        // from Escape; a simultaneous repeat is not an extra parent move.
+        let child_rows = [(ids[5], row(50.0), Place::Page)];
+        assert!(paint(&mut child, &child_rows, vec![
+            key(Key::Enter, false, false), key(Key::ArrowDown, true, false),
+            key(Key::S, true, false)], false, false).is_empty());
+        assert!(paint(&mut child, &child_rows, vec![
+            key(Key::Escape, true, false), key(Key::ArrowDown, true, true)], true, false).is_empty());
+        assert_eq!(parent.current, Some(ids[2]));
+        assert!(paint(&mut parent, &refreshed, vec![
+            key(Key::Escape, false, false), key(Key::ArrowDown, true, true)], false, true).is_empty());
+        assert_eq!(parent.current, Some(ids[1]));
+        // Two keys alias Down. Releasing the arrow alone is not directional
+        // neutral; the remaining S repeat must not leave the fallback.
+        assert!(paint(&mut parent, &refreshed, vec![key(Key::ArrowDown, false, false)], false, false).is_empty());
+        assert!(paint(&mut parent, &refreshed, vec![key(Key::S, true, true)], false, false).is_empty());
+        assert_eq!(parent.current, Some(ids[1]));
+        // Independently fresh Up is allowed, but still-held S stays retired.
+        assert!(paint(&mut parent, &refreshed, vec![key(Key::ArrowUp, true, false)], false, true).is_empty());
+        assert_eq!(parent.current, Some(ids[0]));
+        assert!(paint(&mut parent, &refreshed, vec![key(Key::S, true, true)], false, false).is_empty());
+        assert_eq!(parent.current, Some(ids[0]));
+        assert!(paint(&mut parent, &refreshed, vec![
+            key(Key::ArrowUp, false, false), key(Key::S, false, false)], false, false).is_empty());
+        assert!(paint(&mut parent, &refreshed, vec![key(Key::S, true, false)], false, true).is_empty());
+        assert_eq!(parent.current, Some(ids[1]));
+        assert_eq!(paint(&mut parent, &refreshed, vec![
+            key(Key::S, false, false), key(Key::Enter, true, false)], false, false), [ids[1]]);
+    }
+
+    #[test]
     fn m49c_keyboard_repeats_after_back_and_missing_row_need_independent_neutral() {
         use egui::{Event, Key, Modifiers, pos2, vec2};
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 280.0));

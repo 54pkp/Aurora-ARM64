@@ -886,4 +886,84 @@ mod tests {
         assert!(host.is_read_only_focus(reply_anchor));
         assert!(!host.is_read_only_focus(host.focus()));
     }
+
+    #[test]
+    fn m55q_local_restore_retires_old_board_and_ignores_late_receipt() {
+        use super::super::super::{Focus, Place, clipped_child};
+        use crate::bigpicture::focus::Dir;
+        use client::{Event, Link, hub::big_picture_topics::{ResponseEvidence, parse_response}};
+        use egui::{Context, Rect, pos2, vec2};
+        use ui::Theme;
+
+        let mut state = State::default();
+        state.apply(&Event::ConnectingScoped { attempt: 8 });
+        state.apply(&Event::LoggedIn { steam_id: 76_561_198_000_074_217, account: "synthetic".into() });
+        state.apply(&Event::LaunchEpoch { owner: state.steam_id, epoch: 3 });
+        state.apply(&Event::Link(Link::Online));
+        let visit = Visit { owner: Some((state.steam_id, 3)), transport: 3, drawer: 4, visit: 5,
+            page: 6, viewport: egui::ViewportId::ROOT, online: true };
+        let identity = Identity { visit, connection: state.connection_attempt_floor, wake: 0,
+            game: None, playing_revision: 0, game_instance: 0, pin_revision: 1,
+            language: Language::from_steam("english").unwrap() };
+        let scope = reader::Scope { visit, language: identity.language, authorization_epoch: 1 };
+        let clear = LocalAccess { normal_visible_entry: LocalGate::Clear, family: LocalGate::Clear,
+            pin: LocalGate::Clear, oobe: LocalGate::Clear, kiosk: LocalGate::Clear,
+            remote_lock: LocalGate::Clear };
+        let ctx = Context::default();
+        ui::install_fonts(&ctx);
+        let theme = Theme::daylight();
+        let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 800.0));
+        let opener = Position { focus: egui::Id::new("synthetic-help-return"), scroll: 18.0, manual: true };
+        let mut host = Host::default();
+        let mut focus = Focus::default();
+        host.open_scoped(opener, identity.entry());
+        host.identity = Some(identity);
+        host.access = Some(Access::Ready);
+        host.authorization_epoch = 1;
+        let landing = host.view.observe(Some(scope), Access::Ready, opener).unwrap();
+        focus.current = Some(landing.focus);
+        let mut ticket = None;
+        for (dir, neutral, press) in [(None, true, false), (Some(Dir::Down), false, false),
+            (None, true, false), (None, false, true)] {
+            let mut out = ctx.run_ui(egui::RawInput { focused: true, screen_rect: Some(clip),
+                ..Default::default() }, |ui| {
+                let body = clipped_child(ui, clip, clip);
+                focus.begin(&body, dir, press);
+                let mut rows = DrawerRows { ui: &body, theme: &theme, focus: &mut focus, clip,
+                    span: clip.x_range(), y: clip.top(), s: 1.0, active: true,
+                    place: Place::Page, open_style: true };
+                if let Some(Intent::Read { ticket: issued, .. }) = host.view.draw(&mut rows, None,
+                    FrameInput { scope, access: Access::Ready, foreground: true, neutral,
+                        back: false, scroll: 0.0 }, None) {
+                    ticket = Some(issued);
+                }
+                focus.end(&[landing.focus], landing.focus);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+        }
+        let ticket = ticket.expect("real explicit load gesture");
+        let board = GroupBoardVisit::new(&state, ticket.attempt(), clear).unwrap();
+        host.board = Some(Active { ticket, visit: board, delivered: false });
+        // A local Reveal does not change the current read; a Restore must
+        // retire it instead. No new transport request is involved.
+        let pos = Position { focus: landing.focus, scroll: 73.0, manual: true };
+        assert!(matches!(host.navigate(Intent::Reveal(pos)), Some(Navigation::Position(p)) if p == pos));
+        assert_eq!(host.board.as_ref().unwrap().ticket.attempt(), ticket.attempt());
+        assert!(matches!(host.navigate(Intent::Restore(pos)), Some(Navigation::Position(p)) if p == pos));
+        assert!(host.board.is_none(), "local return must drop the old board before another read");
+        assert!(host.is_open());
+        // The view's own genuine Back closes a root load; the original
+        // ticket's subsequently arriving receipt must not create a landing.
+        let intent = host.view.back().unwrap();
+        assert!(matches!(host.navigate(intent), Some(Navigation::Exit(p)) if p == opener));
+        let html = format!(r#"<div class="forum_breadcrumbs"><a href="{ROOT_URL}">Board</a></div>
+        <div class="forum_paging_summary"><span id="p_pagestart">1</span><span id="p_pageend">1</span><span id="p_pagetotal">1</span></div>
+        <div class="forum_topics"><div class="forum_topic" data-gidforumtopic="42"><a class="forum_topic_overlay" href="{ROOT_URL}42/"></a>
+        <div class="forum_topic_name">Synthetic topic</div><div class="forum_topic_op">Author</div>
+        <div class="forum_topic_reply_count">0</div></div></div>"#);
+        let page = parse_response(ticket.read(), ResponseEvidence { status: 200,
+            final_url: &ticket.read().url(), redirected: false }, &html).unwrap();
+        assert!(host.view.complete(ticket, Ok(&page)).is_none());
+        assert!(!host.is_open() && host.board.is_none());
+    }
 }

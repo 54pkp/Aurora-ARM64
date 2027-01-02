@@ -135,7 +135,6 @@ impl PadVoiceSource {
         Self { id: pad.id, fallback: pad.fallback_quicktest }
     }
 
-    #[cfg(all(target_os="linux",target_arch="aarch64"))]
     fn same_launcher_source(self, other: Self) -> bool {
         self.same_source(other, client::pads::FallbackQuickTestStamp::same_source)
     }
@@ -192,6 +191,19 @@ impl<Stamp: Copy> PadVoiceEdges<Stamp> {
         self.owner = self.neutral.then_some(source);
         self.neutral = false;
         self.owner.is_some()
+    }
+}
+
+// A modal transition retires the voice lease, not the physical hold that
+// was already consumed. Hide only that button from downstream navigation.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn mask_consumed_voice_buttons(consumed: &mut Vec<(PadVoiceSource, u16)>, pads: &mut [client::LauncherPadSample]) {
+    consumed.retain(|&(source, bit)| pads.iter().any(|pad| {
+        source.id == pad.id && pad.buttons & bit != 0
+            && (pad.fallback_quicktest.is_none() || source.same_launcher_source(PadVoiceSource::sample(pad)))
+    }));
+    for &(source, bit) in consumed.iter() {
+        if let Some(pad) = pads.iter_mut().find(|pad| pad.id == source.id) { pad.buttons &= !bit; }
     }
 }
 
@@ -253,16 +265,7 @@ mod pad_voice {
                 }
             }
         }
-        // Keep masked holds through a rebind or modal transition. An
-        // unproven sample cannot return a held button to navigation, but a
-        // proven replacement is rebaselined by the reader and owns no mask.
-        r.consumed.retain(|&(source, bit)| frame.pads.iter().any(|pad| {
-            source.id == pad.id && pad.buttons & bit != 0
-                && (pad.fallback_quicktest.is_none() || source.same_launcher_source(PadVoiceSource::sample(pad)))
-        }));
-        for &(source, bit) in &r.consumed {
-            if let Some(pad) = frame.pads.iter_mut().find(|pad| pad.id == source.id) { pad.buttons &= !bit; }
-        }
+        mask_consumed_voice_buttons(&mut r.consumed, &mut frame.pads);
         NEEDS_LEVELS.store(r.scope.is_some() || !r.consumed.is_empty(),Ordering::Release);
     }
 }
@@ -6999,6 +7002,41 @@ mod w12_pad_voice_tests {
         assert!(new_edges.update(&[p(7,bit)],1,bit));
         state.voice.call.as_mut().unwrap().muted = true;
         assert!(live_ptt_call(&state).is_none());
+    }
+
+    #[test]
+    fn m55q_consumed_hold_survives_focus_cut_but_not_disconnect_or_late_release() {
+        for bit in [BTN_LSTICK, BTN_RSTICK] {
+            let mut edges = PadVoiceEdges::default();
+            assert!(!edges.update(&[p(7, 0), p(9, 0)], 2, bit));
+            assert!(edges.update(&[p(7, bit), p(9, 0)], 2, bit));
+            let mut consumed = vec![(edges.owner.unwrap(), bit)];
+
+            // QAM and OSK do not own the voice route. Its retired edge
+            // state is distinct from the consumed button sent to navigation.
+            let mut reopened = PadVoiceEdges::default();
+            let mut qam = [p(7, bit | BTN_GUIDE), p(9, BTN_A)];
+            mask_consumed_voice_buttons(&mut consumed, &mut qam);
+            assert_eq!((qam[0].buttons, qam[1].buttons), (BTN_GUIDE, BTN_A));
+            let mut osk = [p(9, bit | BTN_B), p(7, bit)];
+            mask_consumed_voice_buttons(&mut consumed, &mut osk);
+            assert_eq!((osk[0].buttons, osk[1].buttons), (bit | BTN_B, 0));
+
+            let mut remaining = [p(9, BTN_A)];
+            mask_consumed_voice_buttons(&mut consumed, &mut remaining);
+            assert!(consumed.is_empty());
+            assert_eq!(remaining[0].buttons, BTN_A);
+            let mut later = [p(7, bit | BTN_B)];
+            mask_consumed_voice_buttons(&mut consumed, &mut later);
+            assert_eq!(later[0].buttons, bit | BTN_B, "no inherited mask on a new input");
+
+            // The producer's final up for the removed pad is not a new
+            // owner's neutral proof. Reusing its ID while held stays silent.
+            assert!(!reopened.update(&[p(7, 0)], 0, bit));
+            assert!(!reopened.update(&[p(7, bit)], 1, bit));
+            assert!(!reopened.update(&[p(7, 0)], 1, bit));
+            assert!(reopened.update(&[p(7, bit)], 1, bit));
+        }
     }
 
     #[test]

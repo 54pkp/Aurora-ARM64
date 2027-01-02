@@ -2965,3 +2965,165 @@ fn w14_settings_text_preview_does_not_publish_a_live_scale_or_survive_clearing()
     publish_settings_text_preview(&ctx, None);
     assert_eq!(settings_text_scale_pct(&ctx), 125);
 }
+
+#[cfg(test)]
+#[test]
+fn m55x_settings_tail_density_keeps_live_ink_and_focus_above_current_footer() {
+    let ctx = egui::Context::default();
+    let mut fonts = egui::FontDefinitions::empty();
+    fonts.font_data.insert(
+        "density-inter".into(),
+        egui::FontData::from_static(include_bytes!(
+            "../../../../../crates/ui/assets/fonts/Inter-Regular.ttf"
+        ))
+        .into(),
+    );
+    fonts
+        .families
+        .insert(egui::FontFamily::Proportional, vec!["density-inter".into()]);
+    ctx.set_fonts(fonts);
+    // The caller has already revealed the last row (scroll is owned by
+    // Settings navigation). Exercise the paint leaf against its current
+    // ROOT footer and compare actual highlight/icon/text shapes on reflow.
+    for (size, ppp, scale, pct, title, focused, elided) in [
+        (
+            vec2(1280.0, 720.0),
+            1.0,
+            1.25,
+            100,
+            "Accessibility",
+            true,
+            false,
+        ),
+        (
+            vec2(480.0, 340.0),
+            1.42,
+            1.5,
+            150,
+            "Paramètres d’accessibilité avancés",
+            true,
+            true,
+        ),
+        (
+            vec2(480.0, 340.0),
+            1.42,
+            1.5,
+            150,
+            "Accessibility",
+            false,
+            true,
+        ),
+        (
+            vec2(1280.0, 720.0),
+            1.0,
+            1.25,
+            100,
+            "Accessibility",
+            true,
+            false,
+        ),
+    ] {
+        let screen = Rect::from_min_size(Pos2::ZERO, size);
+        let footer = Rect::from_min_max(
+            pos2(screen.left(), screen.bottom() - 43.0 * scale),
+            screen.max,
+        );
+        let reserved = Rect::from_min_max(
+            pos2(screen.left(), screen.top() + 40.0 * scale),
+            pos2(screen.right(), footer.top()),
+        );
+        let mut raw = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        raw.viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(ppp);
+        let mut expected = None;
+        let mut out = ctx.run_ui(raw, |ui| {
+            let body =
+                calibrated_launcher_view_for_root(screen, reserved, scale, scale, Some(scale));
+            assert_eq!(
+                body.bottom(),
+                footer.top(),
+                "never expand a live footer reserve"
+            );
+            publish_native_text_scale(ui.ctx(), pct);
+            let (rail, pane) = columns(body, rail_width(body.width(), scale));
+            paint_settings_body_columns(ui.painter(), rail, pane);
+            let h = launcher_rail_row_height(scale, ppp, 44.0);
+            let row = rail_row(rail, rail.bottom() - h, h);
+            let p = ui.painter().with_clip_rect(row);
+            let border = CATEGORY_TRANSPARENT_BORDER * scale;
+            paint_category_highlight(&p, row, border, if focused { border } else { 0.0 });
+            // Selected rows keep their current title/icon geometry even if
+            // focus has moved to the settings body.
+            let content = launcher_category_content(row, body.width(), scale, true);
+            assert!(row.contains_rect(content.icon));
+            assert!(content.icon.right() < content.label.left());
+            assert!(paint_rail_icon_by_key(
+                &p.with_clip_rect(content.icon),
+                content.icon,
+                "Accessibility",
+                Color32::WHITE,
+                rail_icon_surface(true, focused),
+            ));
+            let galley = launcher_category_galley(
+                &p,
+                title,
+                FontId::proportional(16.0),
+                Color32::WHITE,
+                content.label.width(),
+                content.ink_scale,
+            );
+            let target =
+                Align2::LEFT_CENTER.anchor_size(content.label.left_center(), galley.size());
+            p.galley(
+                target.min - galley.rect.min.to_vec2(),
+                galley,
+                Color32::WHITE,
+            );
+            let (fr, fp) = settings_chrome_columns(ui.ctx(), footer, rail_width(body.width(), 1.0));
+            assert_eq!(fr.right(), rail.right());
+            paint_footer_columns(&ui.painter().with_clip_rect(footer), fr, fp);
+            expected = Some((row, content, target, border, h));
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        let (row, content, bounds, border, h) = expected.unwrap();
+        let caption = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == title => Some((s.clip_rect, t)),
+                _ => None,
+            })
+            .expect("the current language must emit actual caption ink");
+        assert_eq!(caption.0, row);
+        assert_eq!(caption.1.galley.elided, elided);
+        let format = &caption.1.galley.job.sections[0].format;
+        assert!(
+            (format.font_id.size - 16.0 * content.ink_scale * f32::from(pct) / 100.0).abs() < 0.01
+        );
+        assert!(h * ppp >= 44.0 - 0.01);
+        assert!(row.expand(0.01).contains_rect(bounds));
+        assert!(out.shapes.iter().any(|s| s.clip_rect == content.icon));
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Mesh(m) if s.clip_rect == row
+                && m.vertices[0].pos.x == row.left() + border
+                && m.vertices[0].color == if focused { SpPalette::ACTIVE_TAB_BLUE_40 } else { SpPalette::ACTIVE_TAB_BLUE_22 })));
+        let focus_count = out
+            .shapes
+            .iter()
+            .filter(|s| {
+                matches!(&s.shape,
+            egui::Shape::Rect(r) if r.fill == SpPalette::BLUE_8 && s.clip_rect == row
+                && r.rect.min == row.min && (r.rect.width() - border).abs() < 0.01)
+            })
+            .count();
+        assert_eq!(focus_count, usize::from(focused));
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Mesh(m) if s.clip_rect == footer
+                && m.vertices.iter().all(|v| footer.expand(0.01).contains(v.pos)))));
+    }
+}

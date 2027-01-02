@@ -562,4 +562,151 @@ mod tests {
         assert!(after_evict_empty, "post-eviction frame carries no leftover texture deltas");
         assert!(!after_evict.shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(_))));
     }
+
+    #[test]
+    fn m55q_adjacent_dense_cards_keep_status_ink_and_exact_art_handoff() {
+        use super::super::library_backplate_paint::{
+            DownloadRingBadge, RecentBadgeState, RecentCardDecor, LibraryDeckMark,
+            paint_library_card_decorations_with_download, try_paint_recent_card_art,
+        };
+        use egui::{Shape, TextureId, ViewportId};
+        // Actual shared live gallery painters: two columns versus dense six,
+        // with independent layout/font scales and native pixel ratios. The
+        // live renderer has a download ring, not a bottom installation bar.
+        for (columns, width) in [(2, 172.0_f32), (6, 96.0), (6, 64.0)] {
+            for unit in [1.0_f32, 1.25, 1.5] {
+                for dpr in [1.0_f32, 1.42, 2.0] {
+                    let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    let gap = 16.0;
+                    let screen = Rect::from_min_size(Pos2::ZERO,
+                        vec2(80.0 + columns as f32 * (width + gap), width * 1.5 + 140.0));
+                    let a = Rect::from_min_size(pos2(40.25, 40.75), vec2(width, width * 1.5));
+                    let b = a.translate(vec2(width + gap, 0.0));
+                    // First card held at the partially exposed body edge.
+                    let clip = Rect::from_min_max(pos2(a.left() + width * 0.095, 20.0), screen.right_bottom());
+                    let tex = |name, ink| ctx.load_texture(name,
+                        egui::ColorImage::filled([160, 240], ink), egui::TextureOptions::LINEAR);
+                    let old = tex("m55q-old", Color32::from_rgb(164, 49, 35));
+                    let neighbor = tex("m55q-neighbor", Color32::from_rgb(28, 147, 57));
+                    let fresh = tex("m55q-fresh", Color32::from_rgb(43, 106, 186));
+                    let missing = TextureId::Managed(55_550_001);
+                    for (id, opacity, expected_layers, progress, paused) in [
+                        (old.id(), 1.0, 2, Some(0.62), false),
+                        (missing, 1.0, 0, None, true),
+                        (fresh.id(), 0.5, 1, Some(0.21), false),
+                        (fresh.id(), 1.0, 2, Some(1.0), false),
+                    ] {
+                        let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                        input.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+                        let mut shown = Rect::NOTHING;
+                        let mut out = ctx.run_ui(input, |ui| {
+                            let p = ui.painter().with_clip_rect(clip);
+                            shown = focused_compositor_rect(a, p.pixels_per_point());
+                            let mut incoming = p.clone();
+                            incoming.multiply_opacity(opacity);
+                            assert_eq!(try_paint_recent_card_art(&incoming, a, id, [160, 240], true),
+                                id != missing);
+                            // Intervening same-pass ordinary neighbor must not
+                            // steal the focused backdrop, nor donate its art.
+                            assert!(try_paint_recent_card_art(&p, b, neighbor.id(), [160, 240], false));
+                            paint_library_card_decorations_with_download(&p, b, unit, RecentCardDecor {
+                                focused: false, rim: None, date: None, reserve_date_strip: false,
+                                badges: RecentBadgeState { controller_full: false,
+                                    steam_os_compatible: false, group_count: Some(2) },
+                            }, None, false, None, true);
+                            paint_library_card_decorations_with_download(&p, shown, unit, RecentCardDecor {
+                                focused: true, rim: None, date: Some("Long synthetic date"),
+                                reserve_date_strip: true,
+                                badges: RecentBadgeState { controller_full: true,
+                                    steam_os_compatible: true, group_count: Some(12) },
+                            }, Some(LibraryDeckMark::Unsupported), true,
+                                Some(DownloadRingBadge { progress, paused }), true);
+                        });
+                        textures.with_frame(&mut out, |cache, output| {
+                            let visible = shown.intersect(clip);
+                            assert!(!shown.intersects(b), "layout separates adjacent cards");
+                            assert!(visible.width() >= shown.width() * 0.75);
+                            let mut art_layers = 0;
+                            let mut neighbor_layers = 0;
+                            let mut ring = None;
+                            let mut count = None;
+                            let mut compat = Vec::new();
+                            let mut controller = Vec::new();
+                            let mut progress_paths = 0;
+                            let mut date_faces = Vec::new();
+                            let mut ribbon = false;
+                            for shape in &output.shapes {
+                                match &shape.shape {
+                                    Shape::Mesh(m) if [old.id(), fresh.id(), missing, neighbor.id()].contains(&m.texture_id) => {
+                                        if m.texture_id == neighbor.id() {
+                                            assert!(m.calc_bounds().intersect(a).area() <= 0.0);
+                                            neighbor_layers += 1;
+                                        } else {
+                                            assert_eq!(m.texture_id, id, "stale/neighbor texture borrowed");
+                                            assert_ne!(id, missing);
+                                            assert!(cache.image(id).is_some());
+                                            assert!(clip.contains_rect(shape.clip_rect));
+                                            art_layers += 1;
+                                        }
+                                    }
+                                    Shape::Mesh(m) if shape.clip_rect == visible && !m.vertices.is_empty() => {
+                                        if m.vertices.iter().all(|v| v.color.b() > v.color.r().saturating_add(20)) {
+                                            compat.push(m.calc_bounds());
+                                        } else if m.vertices.iter().all(|v| {
+                                            let c = v.color; c.a() > 0 && c.r().abs_diff(c.g()) <= 3
+                                                && c.g().abs_diff(c.b()) <= 3 && c.r() > c.a()/2
+                                        }) {
+                                            controller.push(m.calc_bounds());
+                                        }
+                                    }
+                                    Shape::Text(t) if t.galley.text() == "12" => {
+                                        assert_eq!(shape.clip_rect, visible);
+                                        assert!(visible.contains_rect(t.visual_bounding_rect()));
+                                        count = Some(t.visual_bounding_rect());
+                                    }
+                                    Shape::Circle(c) if shape.clip_rect == visible
+                                        && c.fill == Color32::from_black_alpha(179) => {
+                                        ring = Some(c.visual_bounding_rect());
+                                    }
+                                    Shape::Circle(c) if shape.clip_rect == visible
+                                        && [Color32::from_rgb(25,159,255), Color32::from_rgb(174,182,194)].contains(&c.stroke.color) => { progress_paths += 1; }
+                                    Shape::Path(path) if shape.clip_rect == visible
+                                        && [Color32::from_rgb(25,159,255), Color32::from_rgb(174,182,194)].iter().any(|ink| path.stroke.color == egui::epaint::ColorMode::Solid(*ink)) => {
+                                        progress_paths += 1;
+                                    }
+                                    Shape::Path(path) if path.fill == Color32::from_rgb(125,167,74) => {
+                                        assert!(visible.contains_rect(shape.clip_rect));
+                                        ribbon = true;
+                                    }
+                                    Shape::Rect(r) if r.fill == SpPalette::SURFACE_TRANSLUCENT_15 => { date_faces.push(r.rect); }
+                                    _ => {}
+                                }
+                            }
+                            assert_eq!(art_layers, expected_layers, "opaque same-card blur only; fading once");
+                            assert_eq!(neighbor_layers, 1);
+                            assert!(ribbon);
+                            let ring = ring.expect("download ring persisted");
+                            let count = count.expect("multi-copy count persisted");
+                            assert!(visible.expand(0.01).contains_rect(ring));
+                            assert!(!compat.is_empty() && !controller.is_empty(), "both controller and SteamOS proof painted");
+                            for badge in compat.iter().chain(controller.iter()) {
+                                assert!(visible.contains_rect(*badge));
+                                assert!(!badge.intersects(ring) && !badge.intersects(count));
+                            }
+                            for c in &compat {
+                                assert!(controller.iter().all(|g| g.right() < c.left()));
+                            }
+                            assert_eq!(progress_paths, usize::from(progress.is_some()));
+                            assert_eq!(date_faces.len(), 1);
+                            let date = date_faces[0];
+                            assert!(date.top() > shown.bottom(), "date strip is not an installation bar");
+                            assert!(date.top() > ring.bottom() && date.top() > count.bottom());
+                            assert!(compat.iter().chain(controller.iter()).all(|r| date.top() > r.bottom()));
+                        });
+                    }
+                }
+            }
+        }
+    }
 }

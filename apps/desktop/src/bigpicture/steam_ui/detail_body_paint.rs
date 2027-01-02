@@ -2398,3 +2398,65 @@ mod detail_material_tests {
         assert_eq!(changed[(y * w + 7) * 4 + 3], 255);
     }
 }
+
+#[cfg(test)]
+#[test]
+fn m55q_detail_long_link_reflow_keeps_action_and_successor_paint_disjoint() {
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    // 1.42x reference and 150% text scale composed into the incoming page scale.
+    let view = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 760.0));
+    for scale in [1.42_f32, 1.42*1.5] {
+        for width in [148.5_f32, 280.5, 540.5] {
+            let first = format!("Synthetic link https://example.invalid/{}", "verylongnonbreakingpath".repeat(20));
+            for crop in [false, true] {
+                let mut out = ctx.run_ui(egui::RawInput{screen_rect:Some(view),..Default::default()}, |ui| {
+                    let base=Rect::from_min_size(pos2(25.25,30.0),vec2(width,44.0*scale));
+                    let row=detail_news_label_layout(ui.painter(),base,&first,"Open",scale);
+                    let reading=row.reading.expect("long link must have a reading body");
+                    assert_eq!(row.title.text(),first.as_str());
+                    assert!(!row.title.elided && row.title.rows.len()>2);
+                    assert!(reading.expand(0.5).contains_rect(row.title.rect.translate(row.title_at.to_vec2())));
+                    assert_eq!(row.action.top(),reading.bottom());
+                    assert!(row.action.expand(0.5).contains_rect(row.hint.rect.translate(row.hint_at.to_vec2())));
+                    let next = detail_news_label_layout(ui.painter(),
+                        Rect::from_min_size(pos2(base.left(),row.card.bottom()+12.0*scale),vec2(width,44.0*scale)),
+                        "Next","Open",scale);
+                    assert!(next.card.top()>row.action.bottom());
+                    let clip=if crop { Rect::from_min_max(pos2(row.action.left(),row.action.top()+1.0),next.card.max) }
+                        else { Rect::from_min_max(pos2(row.action.left(),row.action.top()),next.card.max) };
+                    assert_eq!(detail_news_visible_hit(row.action,clip),!crop);
+                    assert!(detail_news_visible_hit(next.action,clip));
+                    // Move the same natural row sequence into the real visible
+                    // band, without recomputing/folding its reading height.
+                    let dy=100.0-row.action.top();
+                    let scrolled = detail_news_label_layout(ui.painter(),base.translate(vec2(0.0,dy)),&first,"Open",scale);
+                    let following=detail_news_label_layout(ui.painter(),
+                        Rect::from_min_size(pos2(base.left(),scrolled.card.bottom()+12.0*scale),vec2(width,44.0*scale)),
+                        "Next","Open",scale);
+                    let visible=Rect::from_min_max(pos2(scrolled.action.left()-1.0,scrolled.action.top()+if crop {1.0} else {-1.0}),following.card.max+vec2(1.0,1.0)).intersect(view);
+                    assert_eq!(detail_news_visible_hit(scrolled.action,visible),!crop);
+                    assert!(detail_news_visible_hit(following.action,visible));
+                    paint_detail_news_label_row(ui.painter(),&scrolled,visible,true,1.0);
+                    paint_detail_news_label_row(ui.painter(),&following,visible,false,0.0);
+                    assert!(!detail_news_visible_hit(scrolled.action,following.action));
+                    let dock=Rect::from_min_max(pos2(0.0,420.0),view.max);
+                    let (field, inner, heading)=activity_compose_rects(view,dock,scale,true).unwrap();
+                    assert!(view.contains_rect(field) && field.contains_rect(inner));
+                    assert!(!field.intersect(dock).is_positive());
+                    if let Some(label)=heading { assert!(label.bottom()<=inner.top()); }
+                });
+                textures.finish(&mut out);
+                let focus_faces: Vec<_> = out.shapes.iter().filter_map(|s| {
+                    match &s.shape {
+                        egui::Shape::Rect(r) if r.fill==SpPalette::FOCUS_BG => Some((r.rect,s.clip_rect)),
+                        _=>None,
+                    }
+                }).collect();
+                assert_eq!(focus_faces.len(),1,"only action is filled with focus ink; reading is passive");
+                if crop {assert!(!focus_faces[0].1.contains_rect(focus_faces[0].0));}
+                else {assert!(focus_faces[0].1.contains_rect(focus_faces[0].0));}
+            }
+        }
+    }
+}

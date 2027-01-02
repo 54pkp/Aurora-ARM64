@@ -379,3 +379,84 @@ fn m28e_properties_language_card_transitions_and_picker_scroll_focus_isolation()
     assert_eq!(step(&mut focus, sig_v2, &updated_options, None, true), SpDropdownOutcome::Open);
     assert_eq!(focus.current, Some(sig_v2.with(1_usize)));
 }
+
+// Use the actual General guarded card call pattern: raw compatibility cards
+// have a different pointer tolerance contract. Do not broaden their scope.
+#[test]
+fn m55q_properties_long_labels_keep_complete_right_control_and_hit() {
+    use super::{paint_properties_card_dropdown, paint_properties_card_toggle,guarded_complete_property_row};
+    use crate::bigpicture::{focus::Focus, paint,steam_skin::{SpPalette,SpMetrics}};
+    use egui::{Color32,Id,Event,PointerButton,Modifiers};
+    let label="Language and input selection";
+    let sub="Long translated explanation for the current game configuration";
+    let value="Português (Brasil) — Ctrl + Shift + Alt + F12";
+    for (width,scale) in [(350.0,1.42),(460.0,1.42),(350.0,2.13),(460.0,2.13)] {
+        let ctx=egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx,true);
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let screen=Rect::from_min_size(pos2(0.,0.),vec2(640.,480.));
+        let row=Rect::from_min_size(pos2(30.,30.),vec2(width,64.*scale));
+        let toggle=row.translate(vec2(0.,row.height()+8.));
+        let id=Id::unique("m55q-prop-dropdown");
+        let tid=Id::unique("m55q-prop-toggle");
+        let mut focus=Focus::default();
+        focus.current=Some(id);
+        let mut paint_frame=|focus:&mut Focus,events:Vec<Event>| {
+            let mut acts=(false,false);
+            let mut hits=(None,None);
+            let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),focused:true,events,..Default::default()},|ui|{
+                focus.begin(ui,None,false);
+                acts.0=guarded_complete_property_row(ui,focus,id,row,screen,Some(id.with("scope")),|ui,focus|paint_properties_card_dropdown(ui,focus,id,row,screen,label,Some(sub),value,scale));
+                acts.1=guarded_complete_property_row(ui,focus,tid,toggle,screen,Some(tid.with("scope")),|ui,focus|paint_properties_card_toggle(ui,focus,tid,toggle,screen,label,Some(sub),true,scale));
+                hits=(ui.ctx().read_response(id).map(|r|r.interact_rect),ui.ctx().read_response(tid).map(|r|r.interact_rect));
+            });
+            textures.finish(&mut out);
+            (out,hits,acts)
+        };
+        let (out,hits,acts)=paint_frame(&mut focus,vec![]);
+        assert_eq!(acts,(false,false));
+        assert_eq!(hits,(Some(row),Some(toggle)));
+        assert!(out.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Rect(r) if r.rect==row && r.fill==SpPalette::SETTINGS_FOCUS_END)));
+        let well=out.shapes.iter().find_map(|shape|match &shape.shape{
+            egui::Shape::Rect(r) if r.fill==SpPalette::FOCUS_BG && row.contains_rect(r.rect)=>Some(r.rect),
+            _=>None,
+        }).expect("focused dropdown well");
+        assert!(well.right()<=row.right() && well.left()>=row.center().x-1.);
+        let path=out.shapes.iter().find_map(|shape|match &shape.shape {
+            egui::Shape::Path(path) if path.points.len()==3 && path.points.iter().all(|p|row.contains(*p)) => Some(path),
+            _=>None,
+        }).expect("actual right-end dropdown glyph");
+        assert!(path.points.iter().all(|p|well.contains(*p)),"dropdown glyph must stay completely in the well: {width} {scale}");
+        let arrow_left=path.points.iter().map(|p|p.x).fold(f32::INFINITY,f32::min);
+        let mut value_paints=0;
+        for shape in &out.shapes {
+            if let egui::Shape::Text(t)=&shape.shape{
+                let bounds=t.galley.rect.translate(t.pos.to_vec2());
+                if row.contains(bounds.center()) {
+                    assert!(row.expand(1.).contains_rect(bounds),"row text clipped by row");
+                    if bounds.center().x>well.left(){
+                        value_paints+=1;
+                        assert!(bounds.right()<=arrow_left+1.,"selected value ink must not cover arrow");
+                    }else{
+                        assert!(bounds.right()<=well.left()+1.,"caption ink must not cover well");
+                    }
+                }
+            }
+        }
+        assert_eq!(value_paints,1);
+        let track=out.shapes.iter().find_map(|shape|match &shape.shape{
+            egui::Shape::Rect(r) if r.fill==SpPalette::BLUE_8 && toggle.contains_rect(r.rect)=>Some(r.rect),
+            _=>None,
+        }).expect("actual toggle rail");
+        assert!(toggle.contains_rect(track));
+        assert!((track.width()-SpMetrics::TOGGLE_WIDTH*scale).abs()<0.1);
+        assert!((track.height()-SpMetrics::TOGGLE_HEIGHT*scale).abs()<0.1);
+        let tap=|p,pressed|Event::PointerButton{pos:p,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+        for (p,expected) in [(well.center(),(true,false)),(track.center(),(false,true)),(pos2(row.right()+5.,row.center().y),(false,false))] {
+            let (_,_,down)=paint_frame(&mut focus,vec![Event::PointerMoved(p),tap(p,true)]);
+            assert_eq!(down,(false,false));
+            let (_,_,up)=paint_frame(&mut focus,vec![tap(p,false)]);
+            assert_eq!(up,expected,"complete operation region owns a fresh tap only");
+        }
+    }
+}

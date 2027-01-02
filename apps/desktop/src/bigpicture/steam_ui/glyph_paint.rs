@@ -820,8 +820,14 @@ pub(crate) fn paint_glyph(
         }
         SteamGlyph::QuickAccess => {
             p.rect_filled(rect, corner_radius(h * 0.5), fill);
-            let dot_r = (h * 0.115).max(1.5).min(w * 0.15).min(h * 0.30);
             let dx = (w * 0.25).min(h * 0.36);
+            // A compact footer cell can shrink the center spacing below the
+            // usual minimum dot diameter. Keep the three marks separated.
+            let dot_r = (h * 0.115)
+                .max(1.5)
+                .min(w * 0.15)
+                .min(h * 0.30)
+                .min(dx * 0.45);
             p.circle_filled(pos2(c.x - dx, c.y), dot_r, ink);
             p.circle_filled(c, dot_r, ink);
             p.circle_filled(pos2(c.x + dx, c.y), dot_r, ink);
@@ -1176,6 +1182,195 @@ mod m48j_controller_hint_tests {
                 assert!(ink.iter().all(|(_, rect, clip, elided)|
                     rect.is_positive() && clip.contains_rect(*rect) && !elided));
                 assert!(ink[0].1.right() < ink[1].1.left());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod m55q_touch_glyph_tests {
+    use super::*;
+
+    #[test]
+    fn compressed_quick_access_keeps_three_distinct_dots() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 220.0));
+        for dpr in [1.0, 1.42, 1.5] {
+            for scale in [1.0, 1.5] {
+                for style in [GlyphStyle::FooterLight, GlyphStyle::PressedFlash] {
+                    let sizes = [
+                        vec2(36.25, 25.0) * scale,
+                        vec2(36.25, 25.0) * scale * 0.20,
+                        vec2(36.25, 25.0) * scale * 0.14,
+                        vec2(7.0, 21.0),
+                        vec2(24.0, 5.0),
+                    ];
+                    let cells = std::array::from_fn::<_, 5, _>(|i| {
+                        Rect::from_center_size(pos2(52.0 + i as f32 * 95.0, 32.0), sizes[i])
+                    });
+                    let mut input = egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    };
+                    input
+                        .viewports
+                        .get_mut(&egui::ViewportId::ROOT)
+                        .unwrap()
+                        .native_pixels_per_point = Some(dpr);
+                    let mut out = ctx.run_ui(input, |ui| {
+                        for rect in cells {
+                            paint_glyph(
+                                ui.painter(),
+                                rect,
+                                SteamGlyph::QuickAccess,
+                                GlyphFamily::SteamDeck,
+                                style,
+                                scale,
+                            );
+                        }
+                    });
+                    textures.finish(&mut out);
+                    for (i, cell) in cells.iter().enumerate() {
+                        let dots: Vec<_> = out
+                            .shapes
+                            .iter()
+                            .filter_map(|shape| {
+                                if let Shape::Circle(dot) = &shape.shape {
+                                    cell.contains(dot.center).then_some(dot)
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        assert_eq!(dots.len(), 3);
+                        for dot in &dots {
+                            let bounds =
+                                Rect::from_center_size(dot.center, vec2(2.0, 2.0) * dot.radius);
+                            assert!(dot.radius > 0.0 && cell.expand(0.01).contains_rect(bounds));
+                        }
+                        if i == 0 {
+                            assert!(
+                                (dots[1].radius - cell.height() * 0.115).abs() < 0.01,
+                                "nominal badge radius changed"
+                            );
+                        }
+                        for pair in dots.windows(2) {
+                            let center_gap = pair[1].center.x - pair[0].center.x;
+                            assert!(
+                                center_gap > pair[0].radius + pair[1].radius,
+                                "dots overlap in cell {:?}: centers {}, radii {} + {}",
+                                cell.size(),
+                                center_gap,
+                                pair[0].radius,
+                                pair[1].radius
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn touch_then_accepted_pad_repaints_auxiliary_prompts_without_stale_keychord() {
+        use egui::{Event, TouchDeviceId, TouchId, TouchPhase};
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1350.0, 180.0));
+        let ctx = egui::Context::default();
+        crate::bigpicture::steam_ui::install_controller_test_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        // An actual touch event, then an accepted pad edge supplied by the caller.
+        let tap = Event::Touch {
+            device_id: TouchDeviceId(7),
+            id: TouchId(4),
+            phase: TouchPhase::Start,
+            pos: pos2(33.0, 90.0),
+            force: None,
+        };
+        let touch = HintInputContext::observe(&[tap], |_| false).unwrap();
+        assert_eq!(touch, HintInputContext::Touch);
+        let chord = SteamGlyph::key_chord("Ctrl+Alt+F10").expect("ASCII chord");
+        let label = "Maintenir pour ouvrir les commandes supplémentaires";
+        for (mode, connected, dpr, scale) in
+            [(touch, 0, 1.42, 1.0), (HintInputContext::Pad, 1, 1.42, 1.5)]
+        {
+            let pad = effective_steam_pad_mode_for_input(
+                ButtonHintMode::Auto,
+                false,
+                connected,
+                Device::Keyboard,
+                false,
+                mode,
+            );
+            assert_eq!(pad, connected > 0);
+            let live =
+                PromptPresentation::capture(pad, true, || (Some(GlyphFamily::SteamDeck), false));
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(dpr);
+            let mut occupied = Vec::new();
+            let mut out = ctx.run_ui(input, |ui| {
+                let p = ui.painter();
+                let mut x = 24.0;
+                for (press, caption, style) in [
+                    (Press::Guide, label, GlyphStyle::PressedFlash),
+                    (Press::Start, "", GlyphStyle::FooterLight),
+                    (Press::Select, "", GlyphStyle::FooterLight),
+                    (Press::QuickAccess, "", GlyphStyle::FooterLight),
+                ] {
+                    let glyph = if press == Press::Guide && !pad {
+                        chord
+                    } else {
+                        live.glyph(press)
+                    };
+                    let rect = paint_prompt_item(
+                        p,
+                        pos2(x, 48.0),
+                        glyph,
+                        caption,
+                        live.family,
+                        style,
+                        scale,
+                    );
+                    assert!(
+                        (measure_prompt_item(p, glyph, caption, live.family, scale) - rect.width())
+                            .abs()
+                            < 0.02
+                    );
+                    x = rect.right() + 3.0;
+                    occupied.push(rect);
+                }
+            });
+            textures.finish(&mut out);
+            assert_eq!(occupied.len(), 4);
+            assert!(occupied.windows(2).all(|p| p[0].right() < p[1].left()));
+            let mut texts = Vec::new();
+            for clipped in &out.shapes {
+                if let Shape::Text(text) = &clipped.shape {
+                    texts.push(text.galley.job.text.clone());
+                    let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                    assert!(
+                        occupied
+                            .iter()
+                            .any(|rect| rect.expand(0.04).contains_rect(ink))
+                    );
+                }
+            }
+            assert!(texts.contains(&label.to_uppercase()));
+            assert_eq!(texts.iter().any(|s| s == "Ctrl+Alt+F10"), !pad);
+            assert_eq!(texts.iter().any(|s| s == "STEAM"), pad);
+            if pad {
+                assert_eq!(
+                    [Press::Start, Press::Select, Press::QuickAccess]
+                        .map(|press| live.glyph(press)),
+                    [SteamGlyph::Menu, SteamGlyph::View, SteamGlyph::QuickAccess]
+                );
             }
         }
     }

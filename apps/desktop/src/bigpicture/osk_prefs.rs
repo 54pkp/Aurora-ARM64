@@ -2033,3 +2033,78 @@ fn m46u_legacy_layout_edit_keeps_current_and_unavailable_rows() {
         "the checklist only owns known rows; a downgrade must not delete unavailable rows"
     );
 }
+
+#[cfg(test)]
+#[test]
+fn m55q_readded_raw_layout_does_not_steal_current_after_reopen() {
+    use OskInputLanguage::{DeDeQwertz as De, EnUsColemak as Co, EnUsQwerty as En,
+        FrFrAzerty as Fr};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(OSK_PREFS_FILENAME);
+    let original = r#"{"enabled_languages":["DeDeQwertz","FutureLayout","EnUsQwerty"],"current_layout":"EnUsColemak","other":{"keep":1}}"#;
+    std::fs::write(&path, original).unwrap();
+
+    let before = OskPreferences::load_for_settings_at(&path).unwrap();
+    assert_eq!(before.current_layout, Some(De));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    let mut edited = before.clone();
+    assert!(edited.toggle_language(Co));
+    assert!(edited.toggle_language(Fr));
+    OskPreferences::save_layout_set_confirmed_at(&path, &before, &edited).unwrap();
+    let reopened = OskPreferences::load_from_path(&path);
+    assert_eq!(reopened, edited);
+    assert_eq!(reopened.selected_layout_for_field(true), Some(De));
+
+    let lang = i18n::Lang::English;
+    let mut previous = reopened;
+    for wanted in [En, Co, Fr, De] {
+        let cycle = previous.languages_for_field(true);
+        let current = previous.selected_layout_for_field(true).unwrap();
+        let from = cycle.iter().position(|&layout| layout == current).unwrap();
+        assert_eq!(cycle[(from + 1) % cycle.len()], wanted);
+        let confirmed = OskPreferences::save_globe_layout_confirmed_at(
+            &path, &previous, wanted,
+        ).unwrap();
+        previous = OskPreferences::load_from_path(&path);
+        assert_eq!(previous, confirmed);
+        assert_eq!(previous.settings_current_layout(lang, Some(Co)), Some(wanted));
+        assert_eq!(previous.selected_layout_for_field(true), Some(wanted));
+    }
+
+    let mut removed = previous.clone();
+    assert!(removed.toggle_language(De));
+    OskPreferences::save_layout_set_confirmed_at(&path, &previous, &removed).unwrap();
+    let reopened = OskPreferences::load_from_path(&path);
+    assert_eq!(reopened.selected_layout_for_field(true), Some(En));
+    assert_eq!(reopened.settings_current_layout(lang, Some(De)), Some(En));
+    let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(stored["current_layout"], "EnUsQwerty");
+    assert_eq!(stored["enabled_languages"],
+        serde_json::json!(["FutureLayout", "EnUsQwerty", "EnUsColemak", "FrFrAzerty"]));
+    assert_eq!(stored["other"], serde_json::json!({"keep":1}));
+}
+
+#[cfg(test)]
+#[test]
+fn m55q_empty_disk_list_keeps_runtime_input_but_is_not_a_reviewed_settings_record() {
+    use OskInputLanguage::{EnUsQwerty as En, FrFrAzerty as Fr, ZhCnPinyin as Zh};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(OSK_PREFS_FILENAME);
+    let raw = r#"{"enabled_languages":[],"current_layout":"FrFrAzerty","opacity_pct":86}"#;
+    std::fs::write(&path, raw).unwrap();
+
+    let runtime = OskPreferences::load_from_path(&path);
+    assert_eq!(runtime.opacity_pct, 86);
+    assert_eq!(runtime.selected_layout_for_field(true), Some(Zh));
+    assert_eq!(runtime.languages_for_field(true), [Zh, En]);
+    assert_eq!(runtime.languages_for_field(false), [En]);
+    assert_eq!(runtime.selected_layout_for_field(false), Some(En));
+    assert_eq!(OskPreferences::load_for_settings_at(&path).unwrap_err().kind(),
+        io::ErrorKind::InvalidData);
+
+    let mut edited = runtime.clone();
+    assert!(edited.toggle_language(Fr));
+    assert_eq!(OskPreferences::save_layout_set_confirmed_at(&path, &runtime, &edited)
+        .unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+}
