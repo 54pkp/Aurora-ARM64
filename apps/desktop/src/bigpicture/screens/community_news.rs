@@ -2882,6 +2882,107 @@ mod tests {
 
 
     #[test]
+    fn m54l_news_switch_same_gid_keeps_own_cache_focus_and_reflow() {
+        use client::hub::{Cache, Request, Response};
+
+        let (owner, a, b, gid, login) = (7, 42, 43, 31, 8);
+        let lang = "english";
+        let mut cache = Cache::default();
+        let title_a = format!("{}A tail", "公告 Actualización mise à jour ".repeat(12));
+        let post = |title: &str, text: &str| News {
+            id: gid.to_string(), title: title.into(), contents: text.into(),
+            time: 123, feed: "same synthetic feed".into(), ..Default::default()
+        };
+        let Request::ScopedNews(first) = cache.request_news(owner, a, lang, NEWS_LIST, false).unwrap() else {
+            panic!("expected a scoped request");
+        };
+        cache.apply(&Response::ScopedNews { ticket: first, result: Ok(vec![post(&title_a, "A initial body")]) });
+        let first_a = cache.news_read(owner, a, lang, NEWS_LIST, false);
+        let scope = cache.news_scope();
+        let article_a = View::article(a, gid, current_article(first_a.result.as_deref()
+            .unwrap().as_ref().unwrap(), gid).unwrap(), login, scope, lang);
+        let Request::ScopedNews(late_a) = cache.request_news(owner, a, lang, NEWS_LIST, true).unwrap() else {
+            panic!("expected a scoped refresh");
+        };
+        let Request::ScopedNews(first_b) = cache.request_news(owner, b, lang, NEWS_LIST, false).unwrap() else {
+            panic!("expected a scoped request");
+        };
+        let mut session = NewsSession { owner, online: true, ..Default::default() };
+        session.start_request(owner, a);
+        session.sync_active_app(owner, Some(b));
+        assert!(!session.allows_wait(owner, a));
+        session.start_request(owner, b);
+        cache.apply(&Response::ScopedNews { ticket: late_a, result: Ok(vec![post("A refreshed", "A newer body")]) });
+        session.finish_request(owner, a);
+        assert_eq!(session.in_flight, Some((owner, b)));
+        let loading_b = cache.news_read(owner, b, lang, NEWS_LIST, false);
+        assert!(loading_b.wait.is_some() && headline_rows(&loading_b).is_empty());
+        cache.apply(&Response::ScopedNews { ticket: first_b, result: Ok(vec![post("B only", "B only body")]) });
+        session.finish_request(owner, b);
+        session.observe(owner, false);
+        let cached_b = cache.news_read(owner, b, lang, NEWS_LIST, false);
+        assert_eq!(headline_rows(&cached_b)[0].1.title, "B only");
+        let cached_a = cache.news_read(owner, a, lang, NEWS_LIST, false);
+        assert_eq!(headline_rows(&cached_a)[0].1.title, "A refreshed");
+        let View::Article { app, title, text, .. } = &article_a else { panic!("not an article"); };
+        assert_eq!((*app, title.as_ref(), text.as_ref()), (a, title_a.as_str(), "A initial body"));
+        let article_b = View::article(b, gid, headline_rows(&cached_b)[0].1, login, scope, lang);
+        assert!(matches!(article_b, View::Article { app, title, .. } if app == b && title.as_ref() == "B only"));
+
+        let a_id = post_row_id(owner, a, gid);
+        let b_id = post_row_id(owner, b, gid);
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 180.0));
+        let row = Rect::from_min_size(pos2(12.0, 52.0), vec2(296.0, 44.0));
+        assert_ne!(a_id, b_id);
+        let route = |app, visit| article_route(owner, app, gid, login, scope, visit, egui::ViewportId::ROOT);
+        let old = route(a, 6);
+        let other = route(b, 7);
+        let reopened = route(a, 8);
+        let mut pressed = ReaderRowsPaint::new(old, 1);
+        pressed.rows.push((a_id, row));
+        pressed.contact = Some((a_id, row));
+        let mut b_rows = ReaderRowsPaint::new(other, 2);
+        assert_eq!(b_rows.record(Some(&pressed), b_id, row, None, false, true), (false, false));
+
+        // The same numeric GID cannot spend the other game's saved opener or gap.
+        session.post_anchor = Some((owner, a, gid, [None, None]));
+        session.remember_post_position(owner, a, gid, 52.0);
+        session.retain_post_return(owner, b, 7, Some(b_id), false, true);
+        assert_eq!(session.take_visible_return(owner, b, 7, &[gid], false, view), None);
+        session.remember_post_position(owner, a, gid, 52.0);
+        session.retain_post_return(owner, a, 8, Some(a_id), false, true);
+        assert_eq!(session.take_visible_return(owner, a, 8, &[gid], false, view), Some((a_id, Some(52.0))));
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&ctx);
+        let mut checked = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            let wrapped = reader_galley(ui.painter(), title, egui::FontId::proportional(27.0),
+                Color32::WHITE, 164.0);
+            let measured = (wrapped.text().to_owned(), wrapped.elided, wrapped.rows.len(), wrapped.size().x);
+            let picture = Id::unique("same synthetic media payload");
+            let mut prior = ArticleFlow::new(old, 20);
+            prior.image_extent(picture, 20.0, 120.0);
+            let mut late_image = ArticleFlow::new(old, 21);
+            late_image.image_extent(picture, 20.0, 220.0);
+            let mut b_flow = ArticleFlow::new(other, 21);
+            b_flow.image_extent(picture, 20.0, 220.0);
+            let mut new_a = ArticleFlow::new(reopened, 22);
+            new_a.image_extent(picture, 20.0, 220.0);
+            checked = Some((measured, late_image.reflow_scroll(&prior, 45.0, 70.0),
+                b_flow.reflow_scroll(&prior, 45.0, 70.0), new_a.reflow_scroll(&prior, 45.0, 70.0)));
+        });
+        textures.finish(&mut out);
+        let ((drawn, elided, lines, width), live, switched, returned) = checked.unwrap();
+        assert_eq!(drawn, title_a);
+        assert!(!elided && lines > 2 && width <= 165.0);
+        assert_eq!(live, Some((70.0, 120.0)));
+        assert_eq!(switched, None);
+        assert_eq!(returned, None);
+    }
+
+    #[test]
     fn community_news_reader_keeps_tail_and_hides_spoilers_and_targets() {
         let text =
             |s: &str, spoiler| rich::Span { text: s.into(), style: rich::Style { spoiler, ..Default::default() } };

@@ -1220,6 +1220,21 @@ fn refresh_active_read(bp: &mut BigPicture, ctx: &Context) -> bool {
     { let _ = (bp, ctx); true }
 }
 
+// Project the current frame's device sample only after the read can replace
+// the snapshot. A failed/retired read must not paint any device information.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn refresh_then_project_device(
+    bp: &mut BigPicture,
+    ctx: &Context,
+    refresh: impl FnOnce(&mut BigPicture, &Context) -> bool,
+    project: impl FnOnce(&mut BigPicture),
+) -> bool {
+    if !refresh(bp, ctx) { return false; }
+    project(bp);
+    true
+}
+
+#[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
 fn draw_active(
     bp: &mut BigPicture, ui: &Ui, origin: Option<&ViewOrigin>, choice: &BindingChoice,
     left: f32, top: f32, width: f32, scale: f32,
@@ -1371,7 +1386,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, game: AppI
     let origin = live_origin(bp, ui, f, game);
     let saved = client::app_binding(game);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let device_witness = if bp.settings.layout_view.active.as_ref().is_some_and(|view| view.devices.is_some()) {
+    let (device_witness, device_sample) = if bp.settings.layout_view.active.as_ref().is_some_and(|view| view.devices.is_some()) {
         // Use one passive sample for both the visit witness and local button projection.
         let observed = client::poll_controllers();
         let current = ViewDevices::from_snapshot(&observed);
@@ -1392,20 +1407,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, game: AppI
         ) else {
             return Some(0.0);
         };
-        let view = bp.settings.layout_view.active.as_ref()?;
-        // A transient proof gap permits only a device-neutral sheet, never a layout or Browse.
-        let same_scope = witness == DeviceWitness::Current && origin.as_ref() == Some(&view.origin)
-            && saved == view.choice && owner_is_foreground(bp) && handoff::focused(ui.ctx()) && ui.is_enabled()
-            && read_revision_current(&view.origin, &view.choice);
-        let local = (same_scope && view.read == Some(ReadState::Missing) && view.choice == BindingChoice::Auto)
-            .then(|| native_local_layout(&observed, &current, selected.as_ref())).flatten();
-        let name = same_scope.then(|| current_view_pad(&observed, &current, selected.as_ref()))
-            .flatten().map(|pad| pad.name.as_str());
-        let snapshot = &mut bp.settings.layout_view.active.as_mut()?.snapshot;
-        snapshot.set_local_buttons(local);
-        snapshot.set_observed_device(name);
-        witness
-    } else { DeviceWitness::Current };
+        (witness, Some((observed, current, selected)))
+    } else { (DeviceWitness::Current, None) };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let browse_available = device_witness == DeviceWitness::Current
         && super::controller_layout::view_browse_available(bp,ui,f,game);
@@ -1473,6 +1476,27 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, game: AppI
         view.snapshot.set_rear_status(view.read,rear_status);
         view.snapshot.set_saved_commands(commands);
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let height=draw_active_with(
+        bp, ui, origin.as_ref(), &saved, f.view.left()+f.pad, top, f.view.width()-2.0*f.pad, f.s,
+        |bp, ctx| refresh_then_project_device(bp, ctx, refresh_active_read, |bp| {
+            let Some((observed, current, selected)) = device_sample.as_ref() else { return; };
+            let Some(view) = bp.settings.layout_view.active.as_ref() else { return; };
+            // An empty-only witness never lends a name or a mapping.
+            let same_scope = device_witness == DeviceWitness::Current && origin.as_ref() == Some(&view.origin)
+                && saved == view.choice && owner_is_foreground(bp) && handoff::focused(ctx) && ui.is_enabled()
+                && read_revision_current(&view.origin, &view.choice);
+            let local = (same_scope && view.read == Some(ReadState::Missing) && view.choice == BindingChoice::Auto)
+                .then(|| native_local_layout(observed, current, selected.as_ref())).flatten();
+            let name = same_scope.then(|| current_view_pad(observed, current, selected.as_ref()))
+                .flatten().map(|pad| pad.name.as_str());
+            if let Some(view) = bp.settings.layout_view.active.as_mut() {
+                view.snapshot.set_local_buttons(local);
+                view.snapshot.set_observed_device(name);
+            }
+        }),
+    );
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let height=draw_active(bp,ui,origin.as_ref(),&saved,f.view.left()+f.pad,top,f.view.width()-2.0*f.pad,f.s);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if let Some((key,selection,frame))=bp.settings.layout_view.browse_pending.take() {
@@ -3188,6 +3212,68 @@ mod tests {
         }
 
         assert_eq!(doc.write(), original);
+    }
+
+
+    #[test]
+    fn m54l_current_device_caption_survives_first_missing_read_paint() {
+        let ctx = Context::default();
+        ui::install_fonts(&ctx);
+        let (mut bp, origin) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
+        let choice = BindingChoice::Auto;
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let paint_input = || RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(372.0, 780.0))),
+            ..RawInput::default()
+        };
+        let mut started = false;
+        let mut opening = ctx.run_ui(paint_input(), |ui| {
+            started = begin(&mut bp, ui.ctx(), origin.clone(), &choice, "Fixture", None);
+            if let Some(view) = bp.settings.layout_view.active.as_mut() {
+                view.read = Some(ReadState::Checking);
+            }
+        });
+        textures.finish(&mut opening);
+        assert!(started);
+        let key = bp.settings.layout_view.active.as_ref().unwrap().read_key();
+        let back = bp.settings.layout_view.active.as_ref().unwrap().scope.back_id();
+        let mut result = None;
+        let mut out = ctx.run_ui(paint_input(), |ui| {
+            bp.focus.begin(ui, None, false);
+            let height = draw_active_with(
+                &mut bp, ui, Some(&origin), &choice, 10.0, 12.0, 352.0, 1.5,
+                |bp, ctx| refresh_then_project_device(
+                    bp, ctx,
+                    |bp, ctx| publish_read(&mut bp.settings.layout_view, &key, synthetic_payload(Ok(None)), ctx),
+                    |bp| if let Some(view) = bp.settings.layout_view.active.as_mut() {
+                        view.snapshot.set_observed_device(Some("Current test controller"));
+                    },
+                ),
+            );
+            result = Some((height, bp.focus.exists(back), bp.settings.layout_view.active.as_ref().and_then(|v| v.read)));
+        });
+        textures.finish(&mut out);
+        let (height, registered, state) = result.expect("painted frame");
+        assert!(height.unwrap_or(0.0) > 0.0 && registered);
+        assert_eq!(state, Some(ReadState::Missing));
+        assert!(out.shapes.iter().any(|shape| contains(&shape.shape, "Current test controller")));
+
+        let mut back_visible = false;
+        let mut out = ctx.run_ui(paint_input(), |ui| {
+            bp.focus.begin(ui, None, false);
+            draw_active_with(
+                &mut bp, ui, Some(&origin), &choice, 10.0, 12.0, 352.0, 1.5,
+                |bp, ctx| refresh_then_project_device(bp, ctx, |_, _| true, |bp| {
+                    if let Some(view) = bp.settings.layout_view.active.as_mut() {
+                        view.snapshot.set_observed_device(None);
+                    }
+                }),
+            );
+            back_visible = bp.focus.exists(back);
+        });
+        textures.finish(&mut out);
+        assert!(back_visible);
+        assert!(!out.shapes.iter().any(|shape| contains(&shape.shape, "Current test controller")));
     }
 
 }

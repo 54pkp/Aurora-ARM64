@@ -2169,4 +2169,147 @@ mod tests {
         assert!(hit.2.is_some());
         assert!(!banner.card.expect("actual dropdown card").intersects(banner.bounds));
     }
+
+    #[test]
+    fn m54l_delete_pure_draft_then_reopen_same_source_never_inherits_its_timings() {
+        use NativeActivator as A;
+        use NativeTarget as T;
+        use Row::*;
+        let selected = |d: &Draft| d.options().1[d.options().2].0;
+        let step = |d: &mut Draft, row| {
+            assert!(d.options().1.iter().any(|(r,_)|*r == row), "missing row {row:?}");
+            assert_eq!(d.choose(row), Decision::Continue);
+        };
+        for fallback in [None, Some(T::Unbound)] {
+            let mut draft = Draft::new(fallback, None).unwrap();
+            step(&mut draft, AddMain);
+            step(&mut draft, ChooseTarget(T::X));
+            step(&mut draft, EditActivator(1));
+            step(&mut draft, ChooseActivator(A::LongPress {hold_ms:500}));
+            step(&mut draft, EditTiming(1));
+            step(&mut draft, ChooseTiming(750));
+            step(&mut draft, EditActivator(1));
+            step(&mut draft, ChooseActivator(A::DoublePress {window_ms:300}));
+            step(&mut draft, EditTiming(1));
+            step(&mut draft, ChooseTiming(400));
+            step(&mut draft, EditActivator(1));
+            step(&mut draft, ChooseActivator(A::Press));
+            step(&mut draft, EditActivator(1));
+            step(&mut draft, ChooseActivator(A::LongPress {hold_ms:500}));
+            assert_eq!(draft.command(1).unwrap().activator, A::LongPress {hold_ms:750});
+            step(&mut draft, AddSub(1));
+            step(&mut draft, ChooseTarget(T::Y));
+            step(&mut draft, OpenSub(1,0));
+            step(&mut draft, EditTarget(Slot::Sub(1,0)));
+            assert!(draft.back());
+            assert_eq!(selected(&draft), EditTarget(Slot::Sub(1,0)));
+            step(&mut draft, RemoveSub(1,0));
+            assert_eq!(selected(&draft), AddSub(1));
+            step(&mut draft, RemoveMain(1));
+            assert_eq!(selected(&draft), AddMain);
+            assert!(!draft.changed(), "no explicit save after deleting the entire pure draft");
+            assert_eq!(draft.choose(Save), Decision::Unchanged);
+            assert!(draft.remembered_timings.is_empty(), "deleted draft cannot retain hidden activation history");
+            step(&mut draft, AddMain);
+            step(&mut draft, ChooseTarget(T::X));
+            assert!(draft.command(1).is_none(), "a stale row must not impersonate a fresh command");
+            assert_eq!(draft.choose(RemoveMain(1)), Decision::Continue);
+            assert_eq!(draft.command(2).unwrap().activator, A::Press);
+            step(&mut draft, EditActivator(2));
+            step(&mut draft, ChooseActivator(A::DoublePress {window_ms:300}));
+            assert_eq!(draft.command(2).unwrap().activator, A::DoublePress {window_ms:300});
+            step(&mut draft, EditActivator(2));
+            step(&mut draft, ChooseActivator(A::LongPress {hold_ms:500}));
+            assert_eq!(draft.command(2).unwrap().activator, A::LongPress {hold_ms:500});
+            assert!(draft.back());
+            assert!(draft.back());
+            assert_eq!(selected(&draft), Back);
+            assert!(draft.back());
+            assert_eq!(selected(&draft), Main(2));
+            assert_eq!(draft.choose(Cancel), Decision::Cancel);
+            let mut reopened = Draft::new(fallback,None).unwrap();
+            assert_eq!(reopened.choose(Save), Decision::Unchanged);
+            assert_eq!(reopened.commands().len(),0);
+        }
+    }
+
+    #[test]
+    fn m54l_dirty_nested_picker_scope_replacement_drains_back_and_preserves_exact_binding() {
+        use NativeActivator as A;
+        use NativeTarget as T;
+        use Row::*;
+        use egui::Event;
+        const UP:(u16,u16)=(0,0);
+        const B:(u16,u16)=(0,0x2000);
+        let original = NativeCommandProgram { commands: vec![
+            NativeCommand{id:17,target:T::X,activator:A::LongPress{hold_ms:647},subcommands:vec![T::Y,T::B]},
+            NativeCommand{id:29,target:T::X,activator:A::DoublePress{window_ms:357},subcommands:vec![T::A]},
+        ]};
+        let replacement = NativeCommandProgram { commands: vec![
+            NativeCommand{id:17,target:T::X,activator:A::DoublePress{window_ms:517},subcommands:vec![T::B,T::Y]},
+            NativeCommand{id:29,target:T::X,activator:A::LongPress{hold_ms:937},subcommands:vec![T::A]},
+        ]};
+        let step = |d: &mut Draft,row| {
+            assert!(d.options().1.iter().any(|(r,_)|*r == row));
+            assert_eq!(d.choose(row),Decision::Continue);
+        };
+        let selected = |d:&Draft| d.options().1[d.options().2].0;
+        let mut old=Draft::new(None,Some(&original)).unwrap();
+        step(&mut old,Main(17));
+        step(&mut old,EditActivator(17));
+        step(&mut old,ChooseActivator(A::Press));
+        step(&mut old,EditActivator(17));
+        step(&mut old,ChooseActivator(A::DoublePress{window_ms:300}));
+        step(&mut old,EditTiming(17));
+        step(&mut old,ChooseTiming(400));
+        step(&mut old,EditActivator(17));
+        step(&mut old,ChooseActivator(A::LongPress{hold_ms:500}));
+        assert_eq!(old.command(17).unwrap().activator,A::LongPress{hold_ms:647});
+        step(&mut old,EditActivator(17));
+        step(&mut old,ChooseActivator(A::DoublePress{window_ms:300}));
+        assert_eq!(old.command(17).unwrap().activator,A::DoublePress{window_ms:400});
+        step(&mut old,OpenSub(17,0));
+        step(&mut old,EditTarget(Slot::Sub(17,0)));
+        let mut frames=CancelFrames::new();
+        assert!(!frames.frame(&mut old,true,UP,vec![]).0);
+        assert!(frames.frame(&mut old,true,B,vec![]).1);
+        assert_eq!(selected(&old),EditTarget(Slot::Sub(17,0)));
+        assert!(old.changed());
+        assert_eq!(old.command(29).unwrap(),&original.commands[1]);
+        // Same captions, command IDs and physical source ordinal are not scope proof.
+        let source=("walk",0,17);
+        let other_set=("drive",0,17);
+        let endpoint=("fixture-pad",7);
+        let other_endpoint=("fixture-pad",8);
+        assert!(exact_return_scope((&source,&endpoint),(Some(&source),Some(&endpoint))));
+        assert!(!exact_return_scope((&source,&endpoint),(Some(&other_set),Some(&endpoint))));
+        assert!(!exact_return_scope((&source,&endpoint),(Some(&source),Some(&other_endpoint))));
+        assert!(!exact_return_scope((&source,&endpoint),(None,Some(&endpoint))));
+        assert!(!frames.frame(&mut old,false,B,vec![Event::WindowFocused(false)]).0);
+        // Drop on retired scope, never choose Save in old or replacement.
+        drop(old);
+        let mut new=Draft::new(None,Some(&replacement)).unwrap();
+        step(&mut new,Main(17));
+        step(&mut new,OpenSub(17,0));
+        step(&mut new,EditTarget(Slot::Sub(17,0)));
+        assert_eq!(selected(&new),ChooseTarget(T::B));
+        assert!(!frames.frame(&mut new,true,B,vec![Event::WindowFocused(true)]).0);
+        assert!(!frames.frame(&mut new,true,B,vec![]).1);
+        assert_eq!(selected(&new),ChooseTarget(T::B),"held B cannot dismiss the replacement popup");
+        assert!(!frames.frame(&mut new,true,UP,vec![]).0);
+        assert!(frames.frame(&mut new,true,B,vec![]).1);
+        assert_eq!(selected(&new),EditTarget(Slot::Sub(17,0)));
+        assert!(!frames.frame(&mut new,true,B,vec![]).1);
+        assert!(!frames.frame(&mut new,true,UP,vec![]).0);
+        assert!(frames.frame(&mut new,true,B,vec![]).1);
+        assert_eq!(selected(&new),OpenSub(17,0));
+        assert!(!frames.frame(&mut new,true,UP,vec![]).0);
+        assert!(frames.frame(&mut new,true,B,vec![]).1);
+        assert_eq!(selected(&new),Main(17));
+        assert_eq!(new.choose(Save),Decision::Unchanged);
+        assert_eq!(new.commands(),replacement.commands.as_slice());
+        assert_eq!(original.commands[0].activator,A::LongPress{hold_ms:647});
+        assert_eq!(original.commands[0].subcommands,[T::Y,T::B]);
+    }
+
 }

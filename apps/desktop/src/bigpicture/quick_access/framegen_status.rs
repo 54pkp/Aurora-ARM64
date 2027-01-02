@@ -2102,6 +2102,71 @@ pub(super) fn format_scanout_hint(snapshot: &FrameGenSnapshot, direct: bool, vir
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn m54m_native_hud_levels_and_readbacks_survive_close_and_app_aba_without_old_measurements() {
+        use super::super::{
+            ManagedHudSession, NativeQamPaintScope, SteamRailTab,
+            hud_state::{CoveredHudVisit, preview_level},
+        };
+        use crate::overlay::PerfOverlayLevel::{DetailVertical, FpsOnly, FullVertical, HorizontalBar, Off};
+        use std::time::{Duration, Instant, UNIX_EPOCH};
+
+        let wall = UNIX_EPOCH + Duration::from_secs(100);
+        let mono = Instant::now();
+        let ms = Duration::from_millis;
+        let a = ManagedHudSession {
+            owner: 7, launch_epoch: 8, login: 9, app: 42, playing_revision: 10,
+            game_instance: 11, wake: 12,
+        };
+        let b = ManagedHudSession { app: 43, game_instance: 12, ..a };
+        let a_relaunch = ManagedHudSession { playing_revision: 13, game_instance: 14, ..a };
+        let cover = |session, visit, frame| CoveredHudVisit::new(session, NativeQamPaintScope {
+            viewport: egui::ViewportId::ROOT, pass: frame, instance: 2, visit, page: 4,
+            tab: SteamRailTab::Performance,
+        }, Some(6), frame);
+        let measure = |key: Launch, tick, fields: &str| {
+            let stamp = wall + ms(tick);
+            let data = format!(r#"{{"app_id":"{}","launch_revision":{},{fields}}}"#, key.0, key.1);
+            let report = parse_layer_report(data.as_bytes(), key).unwrap()
+                .seal_sample(stamp, stamp, mono + ms(tick)).unwrap();
+            FrameGenSnapshot { launch: Some(key), report: Some((stamp, report)), ..Default::default() }
+        };
+        let read = |snap: &mut FrameGenSnapshot, key, since, tick| {
+            let report = snap.take_qam_readout_at(key, wall + ms(since), wall + ms(tick), mono + ms(tick));
+            layer_readouts(report.map(|(_, report)| report))
+        };
+        let missing = t!("Not measured");
+        let unknown = [missing; 3];
+
+        let first = cover(a, 3, 10);
+        assert_eq!(preview_level(first, first, Some(FpsOnly)), Some(FpsOnly));
+        let a_key = (42, 10);
+        let mut a_native = measure(a_key, 2, r#""fg_active":false,"native_fps":57.0,"output_fps":199.0,"actual_gen_frames":999"#);
+        assert_eq!(read(&mut a_native, a_key, 1, 2), ["57.0", missing, missing]);
+        let bar = cover(a, 3, 11);
+        assert_eq!(preview_level(bar, bar, Some(HorizontalBar)), Some(HorizontalBar));
+
+        assert_eq!(preview_level(None, bar, Some(HorizontalBar)), None, "closed drawer");
+        let b_visit = cover(b, 4, 12);
+        assert_eq!(preview_level(b_visit, bar, Some(DetailVertical)), None, "old game witness");
+        let mut unrelated = a_native.clone();
+        assert_eq!(read(&mut unrelated, (43, 10), 1, 3), unknown);
+        assert!(unrelated.report.is_none());
+        assert_eq!(preview_level(b_visit, b_visit, Some(DetailVertical)), Some(DetailVertical));
+
+        let a_again = cover(a_relaunch, 5, 13);
+        assert_eq!(preview_level(a_again, bar, Some(FullVertical)), None, "same AppID, new launch");
+        assert_eq!(read(&mut a_native, (42, 13), 1, 4), unknown);
+        assert!(a_native.report.is_none(), "a denied report cannot come back after A→B→A");
+        assert_eq!(preview_level(a_again, a_again, Some(FullVertical)), Some(FullVertical));
+        let mut at_open = measure((42, 13), 5, r#""native_fps":93.0"#);
+        assert_eq!(read(&mut at_open, (42, 13), 5, 6), unknown, "same stamp as opening is not fresh");
+        let mut recovered = measure((42, 13), 6, r#""native_fps":61.0"#);
+        assert_eq!(read(&mut recovered, (42, 13), 5, 6), ["61.0", missing, missing]);
+        assert_eq!(preview_level(a_again, a_again, Some(Off)), None);
+    }
+
     use super::*;
 
     #[test]

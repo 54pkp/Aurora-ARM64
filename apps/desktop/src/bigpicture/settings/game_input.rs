@@ -2810,4 +2810,60 @@ mod tests {
         state.items.push(Item { choice: other, title: "Listed".into(), kind: "Xbox".into() });
         assert!(!state.restoring_uncataloged_preview(&item));
     }
+
+    #[test]
+    fn m54m_refreshed_layout_same_choice_cannot_use_repeated_confirm_or_old_visit() {
+        let app = Visit { owner: 51, game: 42, opened: 12 };
+        let other = Visit { game: 43, opened: 13, ..app };
+        let saved = BindingChoice::Auto;
+        let choice = BindingChoice::Community(81);
+        let first = Item { choice: choice.clone(), title: "Same layout".into(), kind: "pad-a".into() };
+        let updated = Item { kind: "pad-b".into(), ..first.clone() };
+        let off = FamilyToggles { xbox:false, playstation:false, switch_pro:false, generic:false };
+        let on = FamilyToggles { xbox:true, ..off.clone() };
+        let mut state = Selection::default();
+        assert!(state.bind(app,&saved));
+        state.items = vec![first.clone()];
+        assert!(state.select(0));
+        assert!(state.describe_choice(&choice).ends_with("pad-a"));
+        assert_eq!(InputModeState::resolve(1,&off),InputModeState::ConflictAllFamiliesOff);
+        assert!(describe(&saved,1,&off).contains(InputModeState::ConflictAllFamiliesOff.layout_inactive_note().unwrap()));
+
+        // Same ordinal, choice ID and visible title, but a newly presented
+        // controller kind. Repeated confirmation of the old review cannot
+        // commit even when no permission or saved-value change occurred.
+        state.items = vec![updated.clone()];
+        assert!(state.describe_choice(&choice).ends_with("pad-b"));
+        for _ in 0..3 {
+            assert!(!state.commit(app,&saved,|_| panic!("old catalog review wrote")));
+        }
+        assert_eq!(state.saved,saved);
+        assert!(state.undo.is_none());
+        assert_eq!(state.preview.as_ref().map(|i| i.kind.as_str()),Some("pad-a"));
+        assert!(state.bind(other,&saved));
+        assert!(state.items.is_empty() && state.preview.is_none());
+        assert!(!state.commit(other,&saved,|_| panic!("retired game review wrote")));
+        assert!(state.bind(Visit {opened:14,..app},&saved));
+        let reopened = Visit {opened:14,..app};
+        state.items=vec![updated];
+        assert!(state.select(0));
+        assert!(!state.commit(app,&saved,|_| panic!("old visit wrote")));
+        // A separately reselected live option remains usable, not a newly
+        // permanent disabled item. Count actual synthetic writer invocations.
+        assert_eq!(InputModeState::resolve(1,&on),InputModeState::SteamInputActive);
+        assert!(InputModeState::resolve(1,&on).layout_inactive_note().is_none());
+        let writes=std::cell::Cell::new(0);
+        assert!(state.commit(reopened,&saved,|desired| {
+            assert_eq!(desired,&choice);
+            writes.set(writes.get()+1);
+            true
+        }));
+        assert!(!state.commit(reopened,&choice,|_| panic!("duplicate confirm wrote")));
+        assert_eq!(writes.get(),1);
+        assert!(state.select_previous());
+        assert!(state.commit(reopened,&choice,|desired| *desired==saved));
+        assert!(!state.select_previous());
+        assert_eq!(state.saved,saved);
+    }
+
 }

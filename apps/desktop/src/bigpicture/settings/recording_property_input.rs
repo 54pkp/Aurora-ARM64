@@ -2849,6 +2849,123 @@ mod tests {
     }
 
     #[test]
+    fn m54l_recording_dual_chord_conflict_and_exit_keep_confirmed_pair() {
+        use crate::app::ScreenshotUiScope;
+        use crate::bigpicture::input::menu_chords::{
+            draft, modal_fenced, queue_draft_pad, retain_draft, store_draft, take_draft_edge,
+            Draft, DraftEdge, EditScope, MenuChords, Which,
+        };
+        use egui::{Context, Event, Key, Modifiers, RawInput, ViewportId};
+
+        let mods = Modifiers { shift: true, ctrl: true, command: true, ..Modifiers::NONE };
+        let key = |key, pressed, modifiers| Event::Key {
+            key, physical_key: Some(key), pressed, repeat: false, modifiers,
+        };
+        let chord = |key| serde_json::from_value(serde_json::json!({
+            "key": key, "shift": true, "ctrl": true, "alt": false,
+        })).unwrap();
+        let mut committed = MenuChords::default();
+        committed.set(Which::Manual, Some(chord("R")));
+        committed.set(Which::Recent, Some(chord("K")));
+        for (first, other, collision, back) in [
+            (Which::Manual, Which::Recent, Key::K, true),
+            (Which::Recent, Which::Manual, Key::R, false),
+        ] {
+            let ctx = Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let scope = EditScope {
+                owner: ScreenshotUiScope::synthetic(11, 12, Some(13)),
+                visit: 14, opened: 15, viewport: ViewportId::ROOT,
+            };
+            let reopened = EditScope { visit: 16, opened: 17, ..scope };
+            let mut frame = |events: Vec<Event>, callback: &mut dyn FnMut(&Context)| {
+                let mut out = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
+                    let ctx = ui.ctx();
+                    if ctx.current_pass_index() == 0 && !ctx.will_discard() {
+                        callback(ctx);
+                    }
+                });
+                textures.finish(&mut out);
+            };
+
+            frame(vec![], &mut |ctx| {
+                store_draft(ctx, Some(Draft::new(
+                    scope, first, committed.clone(), ctx.cumulative_frame_nr(),
+                )));
+            });
+            let mut captured = None;
+            frame(vec![Event::ModifiersChanged(mods), key(collision, true, mods)], &mut |ctx| {
+                if let Some(mut active) = draft(ctx) {
+                    let edge = take_draft_edge(ctx, &mut active);
+                    captured = Some((edge, active.conflict, active.replacement(), modal_fenced(ctx)));
+                    store_draft(ctx, Some(active));
+                }
+            });
+            assert_eq!(captured, Some((DraftEdge::None, true, None, true)));
+            let mut blocked = false;
+            frame(vec![key(collision, false, mods), Event::ModifiersChanged(Modifiers::NONE)], &mut |ctx| {
+                if draft(ctx).is_some() {
+                    queue_draft_pad(ctx, DraftEdge::Confirm);
+                    if let Some(mut queued) = draft(ctx) {
+                        let edge = take_draft_edge(ctx, &mut queued);
+                        blocked = edge == DraftEdge::Confirm && queued.replacement().is_none();
+                        store_draft(ctx, Some(queued));
+                    }
+                }
+            });
+            assert!(blocked, "a conflict cannot produce a replacement even on Confirm");
+
+            // The same key is a real recording shortcut in the committed pair.
+            // B and a side-rail scope change both drain it without dispatch.
+            let mut exit = None;
+            frame(vec![Event::ModifiersChanged(mods), key(collision, true, mods)], &mut |ctx| {
+                let retained = retain_draft(ctx, back.then_some(scope));
+                let mut edge = DraftEdge::None;
+                if retained && back {
+                    queue_draft_pad(ctx, DraftEdge::Cancel);
+                    if let Some(mut active) = draft(ctx) {
+                        edge = take_draft_edge(ctx, &mut active);
+                        if edge == DraftEdge::Cancel {
+                            store_draft(ctx, None);
+                        }
+                    }
+                }
+                let drained = !ctx.input(|i| i.events.iter().any(|event| matches!(event, Event::Key { .. })));
+                exit = Some((retained, edge, drained, modal_fenced(ctx)));
+            });
+            assert_eq!(exit, Some((back, if back { DraftEdge::Cancel } else { DraftEdge::None }, true, true)));
+            assert!(draft(&ctx).is_none());
+            assert_eq!(committed.matches_recording(Key::R, mods), Some(Which::Manual));
+            assert_eq!(committed.matches_recording(Key::K, mods), Some(Which::Recent));
+
+            let mut original = None;
+            frame(vec![key(collision, false, mods), Event::ModifiersChanged(Modifiers::NONE)], &mut |ctx| {
+                let fresh = Draft::new(reopened, other, committed.clone(), ctx.cumulative_frame_nr());
+                original = fresh.replacement();
+                store_draft(ctx, Some(fresh));
+            });
+            assert_eq!(original.as_ref(), Some(&committed));
+            let mut changed = None;
+            frame(vec![Event::ModifiersChanged(mods), key(Key::L, true, mods)], &mut |ctx| {
+                if let Some(mut active) = draft(ctx) {
+                    let edge = take_draft_edge(ctx, &mut active);
+                    changed = Some((edge, active.replacement()));
+                    store_draft(ctx, Some(active));
+                }
+            });
+            let (edge, replacement) = changed.unwrap();
+            assert_eq!(edge, DraftEdge::None, "capture alone is not confirmation");
+            let replacement = replacement.unwrap();
+            assert_eq!(replacement.matches_recording(Key::L, mods), Some(other));
+            assert_eq!(replacement.get(first), committed.get(first));
+            assert_eq!(replacement.get(Which::Guide), committed.get(Which::Guide));
+            assert_eq!(replacement.get(Which::Quick), committed.get(Which::Quick));
+            let default = MenuChords::default();
+            assert!(default.get(Which::Manual).is_none() && default.get(Which::Recent).is_none());
+        }
+    }
+
+    #[test]
     fn w52_recording_properties_reject_discarded_and_replayed_input_passes() {
         use super::recording_property_input_pass as accepts;
         let ctx = egui::Context::default();

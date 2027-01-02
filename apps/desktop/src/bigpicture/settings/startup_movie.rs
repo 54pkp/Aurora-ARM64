@@ -3296,4 +3296,92 @@ mod tests {
             "a longer current note must never be measured smaller"
         );
     }
+
+    #[test]
+    fn m54m_movie_fallback_does_not_replace_saved_choice_or_reuse_old_source() {
+        let scope = Scope { owner: 11, epoch: 2, visit: 5, since: 0 };
+        let a = entry(9, 42, "items/42/first_movie.mp4");
+        let b = entry(18, 42, "items/42/second_movie.mp4");
+        let unavailable = entry(27, 42, "");
+        let original = Catalog::from_inventory(Some(&[a.clone(), b.clone(), unavailable.clone()]));
+        let wanted = original.identity(9).unwrap().clone();
+        let other = original.identity(18).unwrap().clone();
+        let default = Selection { owner: 11, ..Selection::default() };
+        let selected = default.next(scope.owner, &original, &Change::Choose(Some(wanted.clone()))).unwrap();
+        let saved = selected.next(scope.owner, &original, &Change::Resume(true)).unwrap();
+        assert_eq!(saved, Selection { owner: 11, id: 9, shuffle: false, resume: true });
+        let opener = original.rows[0].key(scope, "preview");
+
+        // A runtime readback saying all automatic sources just failed is
+        // not evidence that the user selected Default. Show fallback,
+        // retain the remembered check and leave the manual Preview distinct.
+        let project = |catalog: &Catalog, selected: Selection, online, retry_wait| {
+            let statuses = if online {
+                HashMap::from([(9, CacheStatus::Failed), (18, CacheStatus::Downloaded)])
+            } else {
+                HashMap::new()
+            };
+            let mut rows = Vec::new();
+            append_online_movie_rows(
+                &mut rows, "Synthetic startup movie".into(), scope, catalog, catalog.stamp(),
+                LoadGate::default(), selected, 1.0, retry_wait, false, online, &statuses,
+            );
+            let checked = rows.iter().filter_map(|row| match row {
+                Row::Button { checked: true, key, .. } => Some(key.clone()),
+                _ => None,
+            }).collect::<Vec<_>>();
+            let buttons = rows.iter().filter_map(|row| match row {
+                Row::Button { key, .. } => Some(key.clone()),
+                _ => None,
+            }).collect::<Vec<_>>();
+            let fallback = rows.iter().filter(|row| matches!(row, Row::Info { value, .. }
+                if value == t!("Your saved startup movie is unavailable. Using the default for now."))).count();
+            let wake_on = matches!(&rows[2], Row::Toggle { on: true, enabled: true, .. });
+            (checked, buttons, fallback, wake_on)
+        };
+        for online in [true, false] {
+            let (checked, buttons, fallback, wake_on) =
+                project(&original, saved, online, Some(std::time::Duration::from_secs(3)));
+            assert_eq!(checked, vec![original.rows[0].key(scope, "select")]);
+            assert!(buttons.contains(&opener) && wake_on);
+            assert_eq!(fallback, 1);
+            assert!(!buttons.contains(&original.rows[2].key(scope, "preview")));
+            assert_eq!(project(&original, saved, online, None).2, 0);
+        }
+
+        // The source can disappear while preview is returning. Preserve the
+        // saved id/wake but do not carry the old admission or focus to sibling.
+        let missing = Catalog::from_inventory(Some(&[b.clone(), unavailable.clone()]));
+        assert_eq!(saved.launch_mode(saved.effective(scope.owner, &missing), true), LaunchMode::Fallback);
+        assert!(!preview_admitted(saved, saved, &missing, &wanted));
+        assert_eq!(saved.next(scope.owner, &missing, &Change::Choose(Some(wanted.clone()))), None);
+        let (checked, buttons, fallback, wake_on) = project(&missing, saved, false, None);
+        assert!(checked.is_empty() && !buttons.contains(&opener) && wake_on);
+        assert_eq!(fallback, 1);
+        assert!(buttons.contains(&missing.rows[0].key(scope, "preview")));
+
+        // Explicit selection of a different valid source recovers the fixed
+        // intent, then a returning original cannot steal that choice.
+        let switched = saved.next(scope.owner, &missing, &Change::Choose(Some(other.clone()))).unwrap();
+        assert_eq!(switched, Selection { id: 18, ..saved });
+        let mut replacement = a;
+        replacement.movie = "items/42/replaced_movie.mp4".into();
+        let returned = Catalog::from_inventory(Some(&[replacement, b, unavailable]));
+        assert_ne!(returned.rows[0].key(scope, "preview"), opener);
+        assert!(!preview_admitted(saved, switched, &returned, &wanted));
+        assert!(!preview_admitted(switched, switched, &returned, &wanted));
+        assert!(preview_admitted(switched, switched, &returned, &other));
+        assert_eq!(project(&returned, switched, true, None).0,
+            vec![returned.rows[1].key(scope, "select")]);
+        assert_eq!(project(&returned, switched, true, None).2, 0);
+
+        // Default remains an explicit preference action, independent of
+        // unavailable sources, not an implicit effect of fallback or preview.
+        let reset = switched.next(scope.owner, &returned, &Change::Choose(None)).unwrap();
+        assert_eq!(reset, default);
+        assert_eq!(project(&returned, reset, true, None).0,
+            vec![fixed_movie_control_key(scope, "default")]);
+        assert!(!preview_admitted(switched, reset, &returned, &other));
+    }
+
 }
