@@ -2447,6 +2447,127 @@ mod tests {
 
 
     #[test]
+    fn m53p_child_return_old_contact_and_fresh_activation() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1060.0));
+        for scale in [1.0_f32, 1.42, 1.50] {
+            for change in 0..3 {
+                let ctx = egui::Context::default();
+                let mut textures = FrameTextures::default();
+                paint::set_reduced_motion_ctx(&ctx, true);
+                let old_scope = MainMenuScope {owner: 1, login: 2, playing_revision: 7, page: 4, account: None};
+                let new_scope = MainMenuScope {playing_revision: if change == 2 {7} else {8}, page: if change == 2 {5} else {4}, ..old_scope};
+                let make = |app: Option<AppId>, in_game| MainMenuModel {
+                    running_game: app.map(|app_id| MainMenuRunningGame {
+                        app_id, name: "A very long indistinguishable synthetic game title ".repeat(12),
+                        icon_uri: None, in_game, can_resume: in_game, closing: false,
+                        controls_available: true, guides: Ok(None), achievement_notice: None,
+                        notes_available: true, recording_available: true, recording: None, can_switch_windows: false,
+                    }), ..sample_idle_model(MainMenuRoute::Library)
+                };
+                let old = make(Some(42),true);
+                let new = make(match change {0=>Some(43),1=>None,_=>Some(42)},change!=2);
+                let opener = running_game_item_id();
+                let library = main_menu_item_id("library");
+                let mut selection = MainMenuSelection::default();
+                let mut focus = Focus::default();
+                let mut scroll = Scroller::default();
+                let mut time = 0.0;
+                let mut frame = |focus: &mut Focus, selection: &mut MainMenuSelection, scroll: &mut Scroller,
+                    model: &MainMenuModel, scope, in_game, right, active, press, dir, events:Vec<Event>| {
+                    time+=1.0/30.0;
+                    let mut result=(None,false);
+                    let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(time),events,..Default::default()}, |ui|{
+                        focus.begin_drawer(ui, dir, press, |_| false, true);
+                        result=draw(focus,scroll,selection,scope,ui,screen,scale,1.0,0.0,false,active,in_game,right,model,None);
+                    });
+                    textures.finish(&mut output);
+                    result
+                };
+                // Navigate onto the running-card opener and request the child.
+                focus.current=Some(opener);
+                assert_eq!(frame(&mut focus,&mut selection,&mut scroll,&old,old_scope,true,false,true,false,None,vec![]),(None,false));
+                assert_eq!(frame(&mut focus,&mut selection,&mut scroll,&old,old_scope,true,false,true,true,None,vec![]).0,Some(MainMenuTarget::OpenRunningGame(42)));
+                selection.clear(); focus=Focus::default(); scroll=Scroller::default();
+                focus.current=Some(main_menu_item_id("resume-game"));
+                frame(&mut focus,&mut selection,&mut scroll,&old,old_scope,true,true,true,false,None,vec![]);
+                frame(&mut focus,&mut selection,&mut scroll,&old,old_scope,true,true,true,false,None,vec![]);
+                let old_pos=selection.previous.iter().find(|r|r.id==main_menu_item_id("running-notes")).expect("visible child row").rect.center();
+                let event=|pos, id, pressed| vec![Event::PointerMoved(pos), Event::Touch {
+                    device_id:TouchDeviceId(1),id:TouchId(id),phase:if pressed {TouchPhase::Start}else{TouchPhase::End},pos,force:None
+                },Event::PointerButton {pos,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE}];
+                assert_eq!(frame(&mut focus,&mut selection,&mut scroll,&old,old_scope,true,true,true,false,None,event(old_pos,1,true)),(None,false));
+                // Host Back sets view, resets row receipts, and fences the returning draw.
+                selection.clear(); focus=Focus::default(); scroll=Scroller::default();
+                focus.current=Some(opener);
+                let in_game=change!=2;
+                assert_eq!(frame(&mut focus,&mut selection,&mut scroll,&new,new_scope,in_game,false,false,true,None,vec![]),(None,false));
+                assert_eq!(frame(&mut focus,&mut selection,&mut scroll,&new,new_scope,in_game,false,false,true,None,event(old_pos,1,false)),(None,false));
+                assert_eq!(frame(&mut focus,&mut selection,&mut scroll,&new,new_scope,in_game,false,true,false,None,vec![]),(None,false));
+                assert_eq!(focus.current,Some(if change==2 {opener}else{library}),"return only restores current owner");
+                // Fresh explicit down and release are accepted, not a permanent debounce.
+                let pos=selection.previous.iter().find(|r|r.id==library).expect("live root Library row").rect.center();
+                assert_eq!(frame(&mut focus,&mut selection,&mut scroll,&new,new_scope,in_game,false,true,false,None,event(pos,2,true)),(None,false));
+                assert_eq!(frame(&mut focus,&mut selection,&mut scroll,&new,new_scope,in_game,false,true,false,None,event(pos,2,false)).0,Some(MainMenuTarget::Tab(Tab::Library)));
+                assert_eq!(focus.current,Some(library));
+                // Separate direction and confirm remain live.
+                frame(&mut focus,&mut selection,&mut scroll,&new,new_scope,in_game,false,true,false,Some(Dir::Down),vec![]);
+                assert_eq!(focus.current,Some(main_menu_item_id("store")));
+                frame(&mut focus,&mut selection,&mut scroll,&new,new_scope,in_game,false,true,false,None,vec![]);
+                assert_eq!(frame(&mut focus,&mut selection,&mut scroll,&new,new_scope,in_game,false,true,true,None,vec![]).0,Some(MainMenuTarget::Tab(Tab::Store)));
+            }
+        }
+    }
+
+    #[test]
+    fn m53p_same_launch_child_back_rejects_same_rect_touch_and_accepts_fresh_contact() {
+        use egui::{Event,Modifiers,PointerButton,TouchDeviceId,TouchId,TouchPhase};
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1600.0,1060.0));
+        for scale in [1.0_f32,1.42,1.50] {
+            let ctx=egui::Context::default();
+            let mut textures=FrameTextures::default();
+            paint::set_reduced_motion_ctx(&ctx,true);
+            let scope=MainMenuScope{owner:1,login:2,playing_revision:7,page:4,account:None};
+            let model=MainMenuModel{running_game:Some(MainMenuRunningGame{
+                app_id:42,name:"Very long synthetic game title ".repeat(24), icon_uri:None,
+                in_game:true,can_resume:true,closing:false,controls_available:true,guides:Ok(None),
+                achievement_notice:None,notes_available:true,recording_available:true,recording:None,can_switch_windows:false,
+            }),..sample_idle_model(MainMenuRoute::Library)};
+            let notes=main_menu_item_id("running-notes");
+            let mut selection=MainMenuSelection::default();
+            let mut focus=Focus::default();focus.current=Some(notes);
+            let mut scroll=Scroller::default();let mut time=0.0;
+            let mut frame=|focus:&mut Focus,selection:&mut MainMenuSelection,scroll:&mut Scroller,active,press,events:Vec<Event>|{
+                time+=1.0/30.0;
+                let mut result=(None,false);
+                let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(time),events,..Default::default()},|ui|{
+                    focus.begin_drawer(ui,None,press, |_| false,true);
+                    result=draw(focus,scroll,selection,scope,ui,screen,scale,1.0,0.0,false,active,true,true,&model,None);
+                }); textures.finish(&mut output);result
+            };
+            frame(&mut focus,&mut selection,&mut scroll,true,false,vec![]);
+            assert_eq!(frame(&mut focus,&mut selection,&mut scroll,true,true,vec![]).0,Some(MainMenuTarget::Notes(42)));
+            let rect=selection.previous.iter().find(|r|r.id==notes).expect("exact opener").rect;
+            let pos=rect.center();
+            let contact=|id,pressed|vec![Event::PointerMoved(pos), Event::Touch{device_id:TouchDeviceId(1),id:TouchId(id),phase:if pressed{TouchPhase::Start}else{TouchPhase::End},pos,force:None},Event::PointerButton{pos,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE}];
+            // Open then Back; the old touch arrives while the prior presentation
+            // still exists in egui, but the host has reset the menu receipts.
+            assert_eq!(frame(&mut focus,&mut selection,&mut scroll,true,false,contact(1,true)),(None,false));
+            selection.clear(); focus=Focus::default();focus.current=Some(notes);scroll=Scroller::default();
+            assert_eq!(frame(&mut focus,&mut selection,&mut scroll,false,true,vec![]),(None,false));
+            assert_eq!(frame(&mut focus,&mut selection,&mut scroll,true,false,vec![]),(None,false));
+            assert_eq!(frame(&mut focus,&mut selection,&mut scroll,true,false,contact(1,false)),(None,false));
+            assert_eq!(frame(&mut focus,&mut selection,&mut scroll,true,false,vec![]),(None,false));
+            assert_eq!(focus.current,Some(notes));
+            assert_eq!(selection.previous.iter().find(|r|r.id==notes).unwrap().rect,rect,"identical owner, command and painted rectangle");
+            assert_eq!(frame(&mut focus,&mut selection,&mut scroll,true,false,contact(2,true)),(None,false));
+            assert_eq!(frame(&mut focus,&mut selection,&mut scroll,true,false,contact(2,false)).0,Some(MainMenuTarget::Notes(42)));
+            frame(&mut focus,&mut selection,&mut scroll,true,false,vec![]);
+            assert_eq!(frame(&mut focus,&mut selection,&mut scroll,true,true,vec![]).0,Some(MainMenuTarget::Notes(42)));
+        }
+    }
+
+    #[test]
     fn w52_game_exit_keeps_the_clipped_aperture_and_requires_new_bottom_input() {
         use egui::{Event, Modifiers, PointerButton};
 

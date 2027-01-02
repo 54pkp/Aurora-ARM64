@@ -246,14 +246,24 @@ pub fn content_platform(app: &OwnedApp, installed: &[(u32,u64)], recorded: Optio
     observed.next().is_none().then_some(one)
 }
 
-// pt/es aliases may include a script before the region.
-fn locale_region<'a>(mut parts: impl Iterator<Item = &'a str>) -> Option<&'a str> {
-    let first = parts.next()?;
-    if first.len() == 4 && first.bytes().all(|b| b.is_ascii_alphabetic()) {
-        parts.next()
+// Only an admitted locale shape may identify content. Unrecognized
+// regions, scripts, extra variants/extensions and private suffixes remain
+// opaque tokens; they must not become a neighboring Steam language.
+fn locale_parts<'a>(
+    mut parts: impl Iterator<Item = &'a str>,
+    scripts: &[&str],
+    regions: &[&str],
+) -> Option<(Option<&'a str>, Option<&'a str>)> {
+    let first = parts.next();
+    let (script, region) = if first.is_some_and(|s| scripts.contains(&s)) {
+        (first, parts.next())
     } else {
-        Some(first)
+        (None, first)
+    };
+    if parts.next().is_some() || region.is_some_and(|r| !regions.contains(&r)) {
+        return None;
     }
+    Some((script, region))
 }
 
 fn fallbacks(lang: &str) -> &'static [&'static str] {
@@ -275,31 +285,26 @@ fn fallbacks(lang: &str) -> &'static [&'static str] {
             }
             let mut parts = lang.split(['-', '_']);
             match parts.next().unwrap_or("") {
-                "zh" => {
-                    let (mut hant, mut hans, mut trad) = (false, false, false);
-                    for sub in parts {
-                        match sub {
-                            "hant" => hant = true,
-                            "hans" => hans = true,
-                            "tw" | "hk" | "mo" => trad = true,
-                            _ => {}
-                        }
-                    }
-                    if hant || (!hans && trad) {
-                        &["tchinese", "schinese"]
-                    } else {
-                        &["schinese", "tchinese"]
-                    }
-                }
-                "pt" => match locale_region(parts) {
-                    Some("br") => &["brazilian", "portuguese"],
-                    _ => &["portuguese", "brazilian"],
+                "zh" => match locale_parts(parts, &["hans", "hant"], &["cn", "sg", "tw", "hk", "mo"]) {
+                    Some((Some("hant"), _)) | Some((None, Some("tw" | "hk" | "mo"))) => &["tchinese", "schinese"],
+                    Some(_) => &["schinese", "tchinese"],
+                    None => &[],
                 },
-                "es" => match locale_region(parts) {
-                    Some("419" | "mx" | "ar" | "cl" | "co" | "pe" | "latam") => &["latam", "spanish"],
-                    _ => &["spanish", "latam"],
+                "pt" => match locale_parts(parts, &["latn"], &["br", "pt"]) {
+                    Some((_, Some("br"))) => &["brazilian", "portuguese"],
+                    Some(_) => &["portuguese", "brazilian"],
+                    None => &[],
                 },
-                "ko" => &["koreana"],
+                "es" => match locale_parts(parts, &["latn"], &["es", "419", "mx", "ar", "cl", "co", "pe", "latam",
+                    "bo", "cr", "cu", "do", "ec", "gt", "hn", "ni", "pa", "pr", "py", "sv", "uy", "ve"]) {
+                    Some((_, Some("es") | None)) => &["spanish", "latam"],
+                    Some(_) => &["latam", "spanish"],
+                    None => &[],
+                },
+                "ko" => match locale_parts(parts, &["kore", "hang"], &["kr", "kp"]) {
+                    Some(_) => &["koreana"],
+                    None => &[],
+                },
                 _ => &[],
             }
         }
@@ -1022,6 +1027,45 @@ mod tests {
         assert_eq!(for_runtime(Some(&app), Some("fr"), Some("ja-JP")).current, "japanese");
         assert_eq!(resolve(Some(&app), "", None, Some("zh-HK")).current, "tchinese");
         assert_eq!(resolve(Some(&app), "", None, Some("zh-Hans-TW")).current, "schinese");
+    }
+
+    #[test]
+    fn m53w_regional_content_aliases_never_reinterpret_opaque_suffixes() {
+        let mut app = title(&["english", "schinese", "tchinese", "spanish", "latam", "portuguese", "brazilian", "koreana"]);
+        app.app_id = 42;
+        let keys = choices(&app);
+        app.depots = std::iter::once(model::DepotInfo {
+            id: 1, os: "windows".into(), manifests: vec![("public".into(), 11, 1)], ..Default::default()
+        }).chain(keys.iter().enumerate().map(|(i, code)| model::DepotInfo {
+            id: 2 + i as u32, os: "windows".into(), language: code.clone(),
+            manifests: vec![("public".into(), 22 + i as u64, 1)], ..Default::default()
+        })).collect();
+        let mounted = content_target(&app, "windows", "public", "tchinese").unwrap();
+        for raw in ["zh-Hant-TW-x-synthetic", "zh-Hans-Hant", "zh-XX", "zh-TW-Hant",
+            "pt-Latn-BR-x-synthetic", "pt-Latn-XX", "pt-Cyrl-BR",
+            "es-ES-x-synthetic", "es-XX", "es-Latn-MX-extra", "ko-KR-extra", "ko-XX"] {
+            let opaque = raw.to_ascii_lowercase();
+            assert!(content_target(&app, "windows", "public", raw).is_none(), "opaque tag authorized a real content target: {raw}");
+            assert_eq!(canonical_token(raw).as_deref(), Some(opaque.as_str()), "{raw}");
+            assert_eq!(resolve(Some(&app), raw, Some("tchinese"), Some("english")).current, opaque);
+            assert_eq!(resolve(Some(&app), "", None, Some(raw)).current, "english");
+            assert!(!mounted_content_proven(&app, "windows", "public", raw, &mounted));
+        }
+        for (raw, key) in [("zh-Hant-TW", "tchinese"), ("zh-Hans-TW", "schinese"),
+            ("pt-Latn-BR", "brazilian"), ("pt-Latn-PT", "portuguese"),
+            ("es-ES", "spanish"), ("es-Latn-MX", "latam"), ("es-UY", "latam"),
+            ("es-Latn-419", "latam"), ("ko-KR", "koreana")] {
+            assert_eq!(canonical_token(raw).as_deref(), Some(key), "{raw}");
+            let target = content_target(&app, "windows", "public", raw).unwrap();
+            assert_eq!(Some(&target), content_target(&app, "windows", "public", key).as_ref());
+            assert_eq!(content_proven(&target, &mounted), key == "tchinese");
+            assert_eq!(resolve(Some(&app), raw, Some("tchinese"), Some("english")).current, key);
+            // A catalog reorder must not reinterpret the same chosen token.
+            let mut refreshed = app.clone();
+            refreshed.supported_languages.reverse();
+            assert_eq!(content_target(&refreshed, "windows", "public", raw), Some(target));
+        }
+        assert!(mounted_content_proven(&app, "windows", "public", "zh-Hant-TW", &mounted));
     }
 
     #[test]

@@ -1595,6 +1595,32 @@ fn checkbox_height(p: &Painter, viewport: Rect, row_h: f32, units: impl Into<Fil
     row_h.max(row_text_height(p, layout.label.width(), &row.label, 14.0 * t, 6.0 * scale))
 }
 
+/// The centered sheet owns the exact global Steam-facet draft for every
+/// Steam view, not just the older W08 ordinary-grid Ready mirror. Favorites
+/// and compatibility views already filter by this same predicate in the host.
+fn centered_filter_values(tab: LibraryTab, draft: &FilterDraft) -> FilterValues {
+    FilterValues {
+        deck: draft.deck_filter, steamos: draft.steamos_filter,
+        controller_full: draft.controller_full_only, install: draft.install_scope,
+        categories: draft.gap16_facets.categories.iter().copied().collect(),
+        played: draft.gap16_facets.played, language: draft.gap16_facets.language.clone(),
+        tags: draft.selected_tags.clone(), ready: uses_steam_facets(tab).then_some(draft.ready_only),
+    }
+}
+
+/// Exact Play state caption from the native FilterElement_ReadyToPlay
+/// control. Keep the older catalog-backed ready_filter_label intact for the
+/// other Ready surfaces; the centered status uses this five-locale context.
+fn centered_ready_status_label(lang: i18n::Lang) -> &'static str {
+    match lang {
+        i18n::Lang::English => "Ready to play",
+        i18n::Lang::SimplifiedChinese => "\u{51c6}\u{5907}\u{5c31}\u{7eea}",
+        i18n::Lang::French => "Pr\u{ea}ts \u{e0} \u{ea}tre lanc\u{e9}s",
+        i18n::Lang::Spanish => "Listo para jugar",
+        i18n::Lang::Russian => "\u{413}\u{43e}\u{442}\u{43e}\u{432}\u{44b}\u{435} \u{43a} \u{437}\u{430}\u{43f}\u{443}\u{441}\u{43a}\u{443}",
+    }
+}
+
 fn centered_groups(m: &LibraryModel, selection: &FilterValues, lang: i18n::Lang)
     -> Vec<(Group, Vec<Choice>)>
 {
@@ -1604,6 +1630,9 @@ fn centered_groups(m: &LibraryModel, selection: &FilterValues, lang: i18n::Lang)
             !matches!(&row.action, Some(LibraryAction::ToggleCategory(44))) || row.checked
         ).collect::<Vec<_>>();
         if group == Group::Status {
+            if let Some(ready) = rows.iter_mut().find(|row| row.action == Some(LibraryAction::ToggleReady)) {
+                ready.label = centered_ready_status_label(lang).into();
+            }
             // The top tick is a read-only summary. The actual installed facet
             // lives here, immediately after the one and only Ready checkbox.
             let index = usize::from(selection.ready.is_some());
@@ -1850,13 +1879,7 @@ fn draw_centered_live_for_language(state: &mut LibraryFilterDrawerState, ui: &mu
     }
     let live=state.w08_controls.then(|| w08_live_view(ui,m)).flatten();
     let Some(draft) = state.draft_for_live(m, live) else { return state.finish_filter_live(ui,live,false); };
-    let selection=FilterValues {
-        deck: draft.deck_filter, steamos: draft.steamos_filter,
-        controller_full: draft.controller_full_only, install: draft.install_scope,
-        categories: draft.gap16_facets.categories.iter().copied().collect(),
-        played: draft.gap16_facets.played, language: draft.gap16_facets.language.clone(),
-        tags: draft.selected_tags.clone(), ready: state.draft_ready(),
-    };
+    let selection=centered_filter_values(m.active_tab, &draft);
     let units = FilterUnits::for_sheet(ui, scale);
     let FilterUnits { css: s, text: t } = units;
     let bounds=Rect::from_min_max(pos2(screen.left(),(screen.top()+chrome::header_height(screen,s)).min(screen.bottom())),screen.max).intersect(ui.clip_rect());
@@ -2411,7 +2434,11 @@ mod w40_library_filter_tests {
         assert_eq!(modes[3].label, local);
         let ready = &groups[1].1[0];
         assert_eq!(ready.action, Some(LibraryAction::ToggleReady));
-        assert_eq!(ready.label, ready_filter_label(i18n::language()));
+        assert_eq!(ready.label, centered_ready_status_label(i18n::language()));
+        // The previous contextual catalog remains intact for the other
+        // surfaces and must still resolve the original localized caption.
+        assert_eq!(choices(Group::Status, &m, &selected)[0].label,
+            ready_filter_label(i18n::language()));
         assert!(!ready.checked);
         assert_eq!(player_filter_labels(i18n::Lang::English),
             ["Single-player games", "Local multiplayer (shared or split screen)"]);
@@ -2654,7 +2681,7 @@ mod w40_library_filter_tests {
                     for width in [188.0_f32, 300.0, 581.5] {
                         let view = Rect::from_min_size(Pos2::ZERO, vec2(width, 800.0));
                         let minimum = (29.0 * scale).max(paint::MIN_HIT_TARGET_PX);
-                        for label in [single, local, ready_filter_label(lang)] {
+                        for label in [single, local, ready_filter_label(lang), centered_ready_status_label(lang)] {
                             let choice = Choice { id: Id::NULL, label: label.into(), checked: false, action: None };
                             let h = checkbox_height(p, view, minimum, scale, &choice);
                             let layout = FacetCheckboxLayout::new(view, 0.0, h, scale);
@@ -2916,6 +2943,99 @@ mod w40_library_filter_tests {
         assert_eq!(m.sort_mode,LibrarySortMode::Recent);
     }
 
+    #[test]
+    fn m53p_centered_status_projects_real_ready_and_only_truthful_install_scope() {
+        let locales = [
+            (i18n::Lang::English, "Ready to play"),
+            (i18n::Lang::SimplifiedChinese, "\u{51c6}\u{5907}\u{5c31}\u{7eea}"),
+            (i18n::Lang::French, "Pr\u{ea}ts \u{e0} \u{ea}tre lanc\u{e9}s"),
+            (i18n::Lang::Spanish, "Listo para jugar"),
+            (i18n::Lang::Russian, "\u{413}\u{43e}\u{442}\u{43e}\u{432}\u{44b}\u{435} \u{43a} \u{437}\u{430}\u{43f}\u{443}\u{441}\u{43a}\u{443}"),
+        ];
+        for tab in LibraryTab::ALL {
+            let m = model(tab, "fixture-collection");
+            for ready in [false, true] {
+                let mut draft = FilterDraft::from_model(&m);
+                draft.ready_only = ready;
+                let selection = centered_filter_values(tab, &draft);
+                assert_eq!(selection.ready, (tab != LibraryTab::NonSteam).then_some(ready));
+                for (lang, expected) in locales {
+                    let groups = centered_groups(&m, &selection, lang);
+                    let rows = &groups.iter().find(|(group, _)| *group == Group::Status).unwrap().1;
+                    if tab != LibraryTab::NonSteam {
+                        assert_eq!(rows[0].action, Some(LibraryAction::ToggleReady));
+                        assert_eq!(rows[0].checked, ready);
+                        assert_eq!(rows[0].label, expected);
+                        assert_eq!(rows.iter().filter(|r| r.action == Some(LibraryAction::ToggleReady)).count(), 1);
+                    } else {
+                        assert!(rows.iter().all(|r| r.action != Some(LibraryAction::ToggleReady)));
+                    }
+                    let local = rows.iter().find(|r| r.id == drawer_scope_id(InstallScope::InstalledLocal)).unwrap();
+                    let implicit = tab == LibraryTab::Installed;
+                    assert_eq!((local.checked, local.action.is_none()), (implicit, implicit));
+                    assert_eq!(scope_hint_for(tab, selection.install), implicit.then_some(InstallScope::InstalledLocal));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m53p_favorites_ready_draft_cancel_apply_switch_keeps_global_scope() {
+        let mut fav = model(LibraryTab::Favorites, "");
+        let ready_action = |m: &LibraryModel, d: &FilterDraft| {
+            let selection = centered_filter_values(m.active_tab, d);
+            let groups = centered_groups(m, &selection, i18n::Lang::English);
+            groups.into_iter().find(|(g,_)|*g==Group::Status).unwrap().1
+                .into_iter().next().unwrap().action.unwrap()
+        };
+        let open = |m: &LibraryModel| {
+            let mut drawer = LibraryFilterDrawerState::new(1.0);
+            drawer.bind_scope(m.filter_scope.unwrap());
+            let draft = drawer.draft_for_live(m, None).unwrap();
+            (drawer, draft)
+        };
+        let (mut cancelled, initial) = open(&fav);
+        assert_eq!(ready_action(&fav, &initial), LibraryAction::ToggleReady);
+        cancelled.stage_filter(ready_action(&fav, &initial));
+        let edited = cancelled.draft_for_live(&fav, None).unwrap();
+        assert!(edited.ready_only && cancelled.draft_dirty());
+        assert_eq!(pending_facet_count(&edited, fav.sort_mode), 1);
+        assert!(!filter_for_draft(&edited, fav.sort_mode).allows_ready(false));
+        assert!(filter_for_draft(&edited, fav.sort_mode).allows_ready(true));
+        assert_eq!(cancelled.finish_filter(false), (None, true));
+        assert!(!fav.ready_only);
+
+        let (mut applying, initial) = open(&fav);
+        applying.stage_filter(ready_action(&fav, &initial));
+        let (Some(LibraryAction::ApplyFilters(committed)), true) = applying.finish_filter(true) else {
+            panic!("one exact applied draft");
+        };
+        assert!(committed.ready_only);
+        assert_eq!(committed.install_scope, InstallScope::All);
+        assert_eq!(applying.finish_filter(true), (None, true));
+        fav.ready_only = committed.ready_only;
+        let (_, retained) = open(&fav);
+        assert_eq!(centered_filter_values(fav.active_tab,&retained).ready, Some(true));
+
+        let mut installed = fav.clone();
+        installed.active_tab = LibraryTab::Installed;
+        let (mut retiring, retained) = open(&fav);
+        retiring.stage_filter(ready_action(&fav, &retained));
+        assert!(retiring.draft_for_live(&installed, None).is_none(), "tab switch retires an unfinished draft");
+        assert_eq!(retiring.finish_filter(true), (None, true));
+        let (_, new_tab) = open(&installed);
+        assert!(new_tab.ready_only);
+        assert_eq!(scope_hint_for(installed.active_tab, new_tab.install_scope), Some(InstallScope::InstalledLocal));
+        // The installed tab's implicit filter is not stored or counted.
+        assert_eq!(pending_facet_count(&new_tab, installed.sort_mode), 1);
+        assert_eq!(scope_hint_for(fav.active_tab, retained.install_scope), None);
+
+        let (mut remove, retained) = open(&fav);
+        remove.stage_filter(ready_action(&fav,&retained));
+        let (Some(LibraryAction::ApplyFilters(cleared)), true) = remove.finish_filter(true) else {panic!("remove exact ready");};
+        assert!(!cleared.ready_only && filter_for_draft(&cleared, fav.sort_mode).allows_ready(false));
+        assert_eq!(pending_facet_count(&cleared, fav.sort_mode), 0);
+    }
     #[test]
     fn w49_centered_filter_status_has_one_ready_and_real_installed_toggle() {
         let mut m=model(LibraryTab::AllGames,"");

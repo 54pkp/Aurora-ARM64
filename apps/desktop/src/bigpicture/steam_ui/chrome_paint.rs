@@ -217,6 +217,8 @@ impl HeaderRecording {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HeaderBluetooth {
     Hidden,
+    // Current evidence is withdrawn or missing, not a powered/off claim.
+    Unknown,
     Powered,
     Connected,
 }
@@ -228,6 +230,17 @@ impl HeaderBluetooth {
             (true, true) => Self::Connected,
             (true, false) => Self::Powered,
             _ => Self::Hidden,
+        }
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn from_observation(power: Option<bool>, unavailable: bool, connected: bool) -> Self {
+        // Unsupported/confirmed unavailable and an explicit Off still remove
+        // the lane. Unknown is a current, neutral readout, not cached On.
+        if unavailable { return Self::Hidden; }
+        match power {
+            Some(powered) => Self::from_probe(powered, connected),
+            None => Self::Unknown,
         }
     }
 
@@ -1513,6 +1526,7 @@ fn paint_top_bar_with_radio_and_full(
         );
         let ink = match state.bluetooth {
             HeaderBluetooth::Connected => SpPalette::HIGH_EMPHASIS,
+            HeaderBluetooth::Unknown => WIFI_UNLIT_INK,
             _ => SpPalette::FIELD_LABEL,
         };
         paint_bluetooth_icon(&p.with_clip_rect(bt_rect), icon, native_unit, ink);

@@ -1538,6 +1538,76 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn m53h_same_comment_identity_in_distinct_activity_visits_keeps_local_draft_scroll_and_back() {
+        let ctx = Context::default();
+        let owner = origin();
+        let target = DetailActivityTarget { actor: model::account_to_steam_id(8), event: Id::new("synthetic discussion A") };
+        let a = Origin { nav: owner, target, login: 12, snapshot: 21, opened: 1 };
+        let b = Origin { target: DetailActivityTarget { event: Id::new("synthetic discussion B"), ..target }, ..a };
+        let draft_a = "local detail A \u{4e2d}";
+        let draft_b = "local detail B";
+        let cursor_a = crate::bigpicture::osk::ActivityCursor::capture(draft_a, 5, Some(1), false);
+        let cursor_b = crate::bigpicture::osk::ActivityCursor::capture(draft_b, 3, None, false);
+        put_parked(&ctx, ParkedReply { origin:a, family:31, text:draft_a.into(), cursor:Some(cursor_a),
+            pos:240.0, target:256.0, scale:1.0 });
+        put_parked(&ctx, ParkedReply { origin:b, family:31, text:draft_b.into(), cursor:Some(cursor_b),
+            pos:60.0, target:64.0, scale:1.0 });
+        let reopened_b = Origin { opened:2, ..b };
+        let reopened_a = Origin { opened:3, ..a };
+        let wrong_snapshot = Origin { snapshot:22, ..reopened_b };
+        assert!(take_parked(&ctx, wrong_snapshot, Some(31)).is_none());
+        let recovered_b = take_parked(&ctx, reopened_b, Some(31)).unwrap();
+        let recovered_a = take_parked(&ctx, reopened_a, Some(31)).unwrap();
+        assert_eq!((&*recovered_b.text, recovered_b.cursor, recovered_b.pos, recovered_b.target),
+            (draft_b, Some(cursor_b), 60.0, 64.0));
+        assert_eq!((&*recovered_a.text, recovered_a.cursor, recovered_a.pos, recovered_a.target),
+            (draft_a, Some(cursor_a), 240.0, 256.0));
+        assert!(take_parked(&ctx, reopened_a, Some(31)).is_none());
+        assert!(take_parked(&ctx, reopened_b, Some(31)).is_none());
+        let mut scroll = Scroller::default();
+        scroll.pos = recovered_a.pos; scroll.target = recovered_a.target;
+        let resized = restored_scroll(scroll, recovered_a.scale, Some(1.5));
+        assert_eq!((resized.pos,resized.target), (360.0,384.0));
+
+        // A stable comment number is useful only in the exact reader scope.
+        // The shared Home painter's history control must not restore a
+        // different row/visit, including when both receipts list the same ID.
+        let old = [FriendThreadComment { id:42,author:target.actor,timestamp:7,text:"synthetic".into() }];
+        for other in [b, reopened_a, wrong_snapshot] {
+            assert_ne!(a.screen(), other.screen());
+            let focus_a = painter::history_receipt_focus(a.screen(),Stage::LoadingOlder,0,Stage::Ready,&old,true).unwrap();
+            let focus_b = painter::history_receipt_focus(other.screen(),Stage::LoadingOlder,0,Stage::Ready,&old,true).unwrap();
+            assert_ne!(focus_a, focus_b);
+            assert!(painter::history_receipt_focus(other.screen(),Stage::LoadingOlder,0,Stage::Ready,&old,false).is_none());
+        }
+
+        // A repeated Escape paired with a late IME commit is not a new B.
+        // The raw gate must not expose RT in that retired batch, whereas
+        // a genuinely independent pad B still routes to the current editor.
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut seed=ctx.run_ui(RawInput { events:vec![egui::Event::Key {
+            key:egui::Key::Escape,physical_key:None,pressed:true,repeat:false,
+            modifiers:egui::Modifiers::NONE }],..Default::default() }, |_| {});
+        textures.finish(&mut seed);
+        for pad in [false,true] {
+            let events = vec![egui::Event::Key { key:egui::Key::Escape,physical_key:None,
+                pressed:true,repeat:true,modifiers:egui::Modifiers::NONE },
+                egui::Event::Ime(egui::ImeEvent::Commit("synthetic late edit".into()))];
+            let mut edges = vec![(Press::B,true),(Press::Rt,false)];
+            if pad { edges.push((Press::B,false)); }
+            let mut out=ctx.run_ui(RawInput {events,..Default::default()}, |_| {
+                assert_eq!(editor_back_source(&ctx,&mut edges),pad.then_some(false));
+                if !pad { assert!(edges.is_empty()); }
+            });
+            textures.finish(&mut out);
+        }
+        assert!(ActionIntent::Reply.accepts_review(false,true,&FriendThreadIntent::Reply(draft_b.into()),draft_b));
+        assert!(!ActionIntent::Reply.accepts_review(false,true,&FriendThreadIntent::Reply(draft_a.into()),draft_b));
+        assert!(!ActionIntent::Reply.accepts(false,FriendThreadActionEffect::ReplyPosted {comment_id:42,total:1}));
+    }
+
     #[test]
     fn w52_activity_replies_return_only_to_the_same_real_thread_and_visit() {
         let ctx=Context::default();

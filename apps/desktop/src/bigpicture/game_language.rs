@@ -85,7 +85,9 @@ fn property_region_caption(key: &str, label: &str) -> String {
 /// closed selector, review readback, and in-game-only list keep label().
 pub(super) fn property_option_label(ui_language: i18n::Lang, raw: &str) -> String {
     let canonical=client::game_language::canonical_token(raw);
-    let key=canonical.as_deref().unwrap_or(raw);
+    // Unknown/custom tags retain their own displayed spelling. Only an
+    // admitted platform token may replace it with a bilingual Steam name.
+    let key=canonical.as_deref().filter(|key| client::game_language::platform_key(key)).unwrap_or(raw);
     let local=label_for_language(ui_language,key);
     let Some(endonym)=property_option_endonym(key) else {return local.into_owned();};
     let local=property_region_caption(key,&local);
@@ -2049,6 +2051,44 @@ mod tests {
         // Shared non-picker labels have their original single-name contract.
         assert_eq!(label_for_language(zh,"german"),"德语");
         assert_eq!(in_game_language_names(zh,&["hindi".into(),"japanese".into()]),"印地语  ·  日语");
+    }
+
+    #[test]
+    fn m53w_property_captions_and_review_indices_are_not_content_identity() {
+        use i18n::Lang;
+        let mut app = OwnedApp {
+            app_id: 42, supported_languages: ["schinese", "tchinese", "spanish", "latam",
+                "portuguese", "brazilian"].into_iter().map(String::from).collect(),
+            ..Default::default()
+        };
+        let before = client::game_language::choices(&app);
+        let visit = Id::unique(("property-language", 11u64, 5u64, 42u32, 1u64));
+        let offer = visit.with((&before, "tchinese", ui_presentation_stamp(Lang::English, 100)));
+        let staged = PreferenceReview::stage(offer, 1, 20);
+        assert_eq!(before[staged.confirmed(offer, 21).unwrap()], "tchinese");
+        for locale in Lang::ALL {
+            for (left, right) in [("schinese", "tchinese"), ("spanish", "latam"), ("portuguese", "brazilian")] {
+                assert_ne!(property_option_label(locale, left), property_option_label(locale, right));
+            }
+            for raw in ["es-ES-x-synthetic", "zh-Hant-TW-extra", "pt-Latn-XX"] {
+                assert_eq!(property_option_label(locale, raw), label_for_language(locale, raw).as_ref());
+            }
+            let relocalized = visit.with((&before, "tchinese", ui_presentation_stamp(locale, 100)));
+            assert_eq!(staged.confirmed(relocalized, 21).is_some(), locale == Lang::English);
+        }
+        app.supported_languages.reverse();
+        let after = client::game_language::choices(&app);
+        let refreshed = visit.with((&after, "tchinese", ui_presentation_stamp(Lang::English, 100)));
+        assert_eq!(staged.confirmed(refreshed, 21), None);
+        // Cancel/reopen and another title must have independent presentation.
+        for changed in [Id::unique(("property-language", 11u64, 5u64, 42u32, 2u64)),
+                        Id::unique(("property-language", 11u64, 5u64, 43u32, 1u64))] {
+            assert_eq!(staged.confirmed(changed.with((&before, "tchinese",
+                ui_presentation_stamp(Lang::English, 100))), 21), None);
+        }
+        let fresh_index = after.iter().position(|code| code == "tchinese").unwrap();
+        let fresh = PreferenceReview::stage(refreshed, fresh_index, 22);
+        assert_eq!(after[fresh.confirmed(refreshed, 23).unwrap()], "tchinese");
     }
 
     #[test]

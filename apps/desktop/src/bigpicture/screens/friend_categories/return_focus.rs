@@ -32,6 +32,14 @@ pub(in super::super) fn repair_presented_projection(
     bp: &mut BigPicture, ui: &Ui, state: &client::State,
     roster: &Arc<FriendRoster>, custom: &Collapse, returned: bool,
 ) -> bool {
+    repair_presented_projection_with(bp, ui, roster, custom, returned,
+        |section, member| section.still_live(state, member))
+}
+
+fn repair_presented_projection_with(
+    bp: &mut BigPicture, ui: &Ui, roster: &Arc<FriendRoster>, custom: &Collapse,
+    returned: bool, member_live: impl Fn(&super::super::FriendSectionOrder, u64) -> bool,
+) -> bool {
     // The order cache is rebuilt even behind a menu or OSK. It is not
     // evidence that the old category focus or contact has already retired.
     if !ui.is_enabled() || !super::super::super::handoff::focused(ui.ctx())
@@ -53,18 +61,58 @@ pub(in super::super) fn repair_presented_projection(
         // The one-shot Back path has already tried the original member and
         // group. Improve only its neutral fallback, in the same session.
         // A live neighbor header is a focus location, not a member action.
-        if !same || bp.focus.current != Some(Id::unique("bp-friends-tab-friends")) {
+        if !same { return false; }
+        let neutral = Id::unique("bp-friends-tab-friends");
+        let Some(opener) = super::admitted_row_at(ui, frame) else { return false; };
+        let Some((index, member)) = old.sections.iter().enumerate().find_map(|(index, section)| {
+            section.category.as_ref()?;
+            let &row = section.row_by_focus.get(&opener)?;
+            let &member = section.members.get(row)?;
+            (member != 0 && section.row_id(member) == opener).then_some((index, member))
+        }) else { return false; };
+        let original = old.sections[index].partition();
+        let source = roster.sections.iter().find(|section| section.partition() == original);
+        let source_header = source.and_then(|section| section.header_id());
+        // The parent already restored its exact source or unique ordinary
+        // destination when possible. Only its neutral/original-header
+        // fallback may be refined. Respect an explicitly collapsed source.
+        if bp.focus.current != Some(neutral) && !source_header.is_some_and(|id| bp.focus.current == Some(id)) {
             return false;
         }
-        let Some(opener) = super::admitted_row_at(ui, frame) else { return false; };
-        let Some(index) = old.sections.iter().position(|section| {
-            section.category.is_some() && section.row_by_focus.contains_key(&opener)
-                && !roster.sections.iter().any(|live| live.partition() == section.partition())
-        }) else { return false; };
-        let Some(header) = nearest_live_header(&old.sections, &roster.sections, index) else {
-            return false;
-        };
-        bp.focus.current = Some(header);
+        if let Some(section) = source {
+            if section.collapsed(&bp.friends_collapsed, custom)
+                || section.members.contains(&member) {
+                return false;
+            }
+        }
+        // A membership change can hide this friend from both the original
+        // category and the ordinary list. Follow only one *verified* live
+        // custom destination for the original SteamID, never a similar
+        // name, an ordinal, another account or an ambiguous duplicate.
+        let mut moved = roster.sections.iter().filter(|section| {
+            matches!(section.partition(), Partition::Category(_))
+                && section.partition() != original
+                && section.revision == roster.revision
+                && section.members.iter().filter(|&&sid| sid == member).count() == 1
+                && member_live(section, member)
+                && section.row_by_focus.get(&section.row_id(member))
+                    .is_some_and(|&row| section.members.get(row) == Some(&member))
+        });
+        let destination = moved.next().filter(|_| moved.next().is_none())
+            .filter(|section| !section.collapsed(&bp.friends_collapsed, custom))
+            .map(|section| section.row_id(member))
+            .or_else(|| {
+                // A deleted source with no unique live member target keeps
+                // the established nearest prior header fallback.
+                (source.is_none() && bp.focus.current == Some(neutral))
+                    .then(|| nearest_live_header(&old.sections, &roster.sections, index)).flatten()
+            });
+        let Some(destination) = destination else { return false; };
+        bp.focus.current = Some(destination);
+        bp.focus.by_pointer = false;
+        bp.focus.moved = true;
+        bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
         return true;
     }
     let selected = bp.focus.current.and_then(|key| {
@@ -84,7 +132,7 @@ pub(in super::super) fn repair_presented_projection(
     let category_hidden = old.stamp != roster.stamp && selected.is_some_and(|(index, member)| {
         old.sections[index].category.is_some() && !live_section.is_some_and(|section| {
             if let Some(sid) = member {
-                section.members.contains(&sid) && section.still_live(state, sid)
+                section.members.contains(&sid) && member_live(section, sid)
                     && !section.collapsed(&bp.friends_collapsed, custom)
             } else {
                 section.header_id().is_some()
@@ -101,7 +149,7 @@ pub(in super::super) fn repair_presented_projection(
         bp.focus.current = same.then(|| {
             live_section.and_then(|section| {
                 if let Some(sid) = member.filter(|sid| section.members.contains(sid)
-                    && section.still_live(state, *sid)
+                    && member_live(section, *sid)
                     && !section.collapsed(&bp.friends_collapsed, custom))
                 {
                     return Some(section.row_id(sid));
@@ -1048,5 +1096,124 @@ fn m46n_deleted_group_back_uses_live_prior_neighbor_without_replaying_input() {
             assert!(!bp.focus.take_press(), "old A must remain retired: {name}");
             assert!(!restore_friend_category_return(&mut bp, ui, &state, live, &collapsed, 0));
         });
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m53p_category_back_follows_only_unique_live_moved_member_not_same_name() {
+    use super::super::{Page, Tab, open_friend_category, restore_friend_category_return,
+        retire_friend_category_return_elsewhere};
+    use crate::bigpicture::focus::Place;
+    use egui::{RawInput, Rect, pos2, vec2};
+    use model::Relationship;
+    let (old_rev, new_rev, foreign_rev) = ((7,8,9,10), (7,8,9,11), (7,8,10,11));
+    let (member, other) = (17u64, 29u64);
+    let neutral = Id::unique("bp-friends-tab-friends");
+    let clip = Rect::from_min_size(pos2(0.,0.),vec2(620.,320.));
+    let opener_rect = Rect::from_min_size(pos2(15.,80.),vec2(400.,44.));
+    let make = |rev: Revision, groups: &[(i32,Vec<u64>)], ordinary: bool| {
+        let mut sections: Vec<_> = groups.iter().map(|(id,members)| {
+            let mut sec = super::super::FriendSectionOrder::from_members(
+                None,members.clone(),Vec::new(),Vec::new());
+            sec.category = Some((*id,"Same displayed name".into()));
+            sec.bind_revision(rev);
+            sec
+        }).collect();
+        if ordinary {
+            sections.push(super::super::FriendSectionOrder::from_members(
+                None,vec![member],Vec::new(),Vec::new()));
+        }
+        Arc::new(FriendRoster {stamp:rev.3,owner_login:(rev.0,rev.1),
+            revision:Some(rev),category_prefs:Default::default(),sections,online:2,total:2,first:None})
+    };
+    let fillers: Vec<u64> = (100..120).chain([member]).collect();
+    let old = make(old_rev,&[(2,vec![other]),(258,vec![member,other]),(514,vec![other])],false);
+    let origin = &old.sections[1];
+    let opener = origin.row_id(member);
+    // Explicitly current, synthetic membership truth is injected into the
+    // same narrow proof hook as ReorderFrame; no wire/actor receipt is forged.
+    for (case, groups, rev, ordinary, collapsed, proof, expected) in [
+        ("moved with source",vec![(514,vec![other]),(258,vec![other]),(2,fillers.clone())],new_rev,false,None,true,
+            row_id(new_rev,Partition::Category(2),member)),
+        ("source deleted",vec![(514,vec![other]),(2,fillers.clone())],new_rev,false,None,true,
+            row_id(new_rev,Partition::Category(2),member)),
+        ("ambiguous member",vec![(514,vec![member]),(258,vec![other]),(2,fillers.clone())],new_rev,false,None,true,
+            header_id(new_rev,258)),
+        ("unproved membership",vec![(514,vec![other]),(258,vec![other]),(2,fillers.clone())],new_rev,false,None,false,
+            header_id(new_rev,258)),
+        ("same-name different friend",vec![(514,vec![other]),(2,vec![other])],new_rev,false,None,true,
+            header_id(new_rev,514)),
+        ("collapsed source",vec![(514,vec![other]),(258,vec![other]),(2,fillers.clone())],new_rev,false,Some(258),true,
+            header_id(new_rev,258)),
+        ("collapsed destination",vec![(514,vec![other]),(258,vec![other]),(2,fillers.clone())],new_rev,false,Some(2),true,
+            header_id(new_rev,258)),
+        ("ordinary exact priority",vec![(514,vec![other]),(2,fillers.clone())],new_rev,true,None,true,
+            Id::unique(("bp-friend",member))),
+        ("different connection",vec![(514,vec![other]),(2,fillers.clone())],foreign_rev,false,None,true,neutral),
+    ] {
+        let ctx=egui::Context::default();
+        ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let mut state=client::State::default();
+        state.friends.extend([(member,Relationship::Friend),(other,Relationship::Friend)]);
+        let next=make(rev,&groups,ordinary);
+        let mut custom=Collapse::default(); custom.scope=Some(rev);
+        if let Some(group)=collapsed {custom.ids.insert(group);}
+        let mut bp=BigPicture::game_drawer(); bp.switch_tab(Tab::Friends,0.1,true);
+        bp.focus.current=Some(opener);
+        let scope=Id::unique(("m53p-fixture",case,old_rev));
+        for (tick, press) in [(1.,false),(2.,true)] {
+            let mut out=ctx.run_ui(RawInput{screen_rect:Some(clip),focused:true,time:Some(tick),..Default::default()},|ui|{
+                bp.focus.begin(ui,None,press);
+                assert!(!repair_presented_projection_with(&mut bp,ui,&old,&Collapse::default(),false,|_,_|true));
+                let mut gate=super::InputGate::begin(ui,scope,true,true);
+                let hit=bp.focus.item(ui,opener,opener_rect,clip,Place::Page);
+                let admitted=gate.allow(opener,opener_rect,clip,&hit);
+                assert_eq!(admitted,press, "{case}");
+                if admitted {open_friend_category(&mut bp,ui.ctx(),tick,origin,member);}
+                gate.finish(ui);
+                bp.focus.end(&[opener],Id::NULL);
+            });
+            textures.finish(&mut out);
+        }
+        assert_eq!(bp.page(),Page::Friend(member),"{case}");
+        retire_friend_category_return_elsewhere(&bp,&ctx);
+        bp.back(2.5);
+        assert_eq!(bp.page(),Page::Tab(Tab::Friends),"{case}");
+        let mut out=ctx.run_ui(RawInput{screen_rect:Some(clip),focused:true,time:Some(3.),..Default::default()},|ui|{
+            bp.focus.begin(ui,None,true);
+            let returned=restore_friend_category_return(&mut bp,ui,&state,&next,&custom,0);
+            assert!(returned,"{case}");
+            repair_presented_projection_with(&mut bp,ui,&next,&custom,returned,
+                |section,sid| proof&&sid==member&&section.revision==Some(rev)
+                    &&section.members.contains(&sid));
+            assert_eq!(bp.focus.current,Some(expected),"{case}");
+            assert!(bp.focus.moved&&!bp.focus.by_pointer);
+            assert!(!bp.focus.take_press(),"stale confirm on {case}");
+            // Use the actual virtualized row query. A far-away target must
+            // remain registered while the old scroll pose is still present.
+            if let Some(section)=next.sections.iter().find(|s|s.row_by_focus.contains_key(&expected)) {
+                let index=section.row_by_focus[&expected];
+                let windows=section.window(clip.top()+30.,44.,48.,25.,clip,true,Some(index));
+                assert!(windows.contains(&index));
+                let rect=Rect::from_min_size(pos2(15.,section.row_y(index,clip.top()+30.,48.,25.)),vec2(400.,44.));
+                let hit=bp.focus.item(ui,expected,rect,clip,Place::Page);
+                assert!(hit.focused&&!hit.activated);
+                // The actual Focus uses this live rectangle, not the old
+                // group's slot. The scroll reveal stays bounded by content.
+                if !clip.contains_rect(rect) {
+                    let sc=bp.scroller("page");
+                    sc.reveal(rect.top()-clip.top(),rect.bottom()-clip.top(),clip.height(),0.);
+                    assert!(sc.target>0. && sc.target <= rect.bottom()-clip.top());
+                }
+            } else {
+                let hit=bp.focus.item(ui,expected,opener_rect,clip,Place::Page);
+                assert!(hit.focused&&!hit.activated);
+            }
+            assert!(!restore_friend_category_return(&mut bp,ui,&state,&next,&custom,0));
+        });
+        textures.finish(&mut out);
+        assert_eq!(bp.page(),Page::Tab(Tab::Friends));
     }
 }

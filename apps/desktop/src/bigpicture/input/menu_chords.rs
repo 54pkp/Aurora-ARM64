@@ -901,6 +901,123 @@ mod tests {
     }
 
     #[test]
+    fn m52t_guide_release_batch_cannot_spend_recording_for_the_replacement_game() {
+        use crate::bigpicture::{
+            ReplayQueueIntent, ReplayQueueOwner, ReplayQueueTarget, recording_batch_entry_allowed,
+            manual_clip_key::{ManualClipKey, Phase},
+            quick_access::chord_bridge::ReplayGuardHold,
+            system::recording::RecordingScope,
+        };
+        use std::time::{Duration, Instant};
+
+        for (which, key) in [(Which::Recent, Key::R), (Which::Manual, Key::K)] {
+            let manual = which == Which::Manual;
+            let defaults = MenuChords::default();
+            assert!(defaults.get(which).is_none());
+            let pair = defaults.replaced(which, Chord::new(key, true, true, false)).unwrap();
+            let mods = Modifiers { shift: true, ctrl: true, command: true, ..Modifiers::NONE };
+            assert_eq!(pair.matches_recording(key, mods), Some(which));
+            assert_eq!(pair.matches(key, mods), None);
+
+            let ctx = Context::default();
+            let mut shown = false;
+            let mut visit = None;
+            let first = ReplayQueueTarget {
+                scope: RecordingScope { account: 1, app_id: 2, session: 3, output: "fixture".into() },
+                launch_epoch: 4, login_generation: 5, game_instance: 6,
+            };
+            // A relaunch of the same AppID must not inherit the old hold.
+            let next = ReplayQueueTarget {
+                scope: RecordingScope { session: 8, ..first.scope.clone() },
+                game_instance: 7,
+                ..first.clone()
+            };
+            let now = Instant::now();
+            let later = now + Duration::from_millis(250);
+            let expiry = now + Duration::from_secs(20);
+            let mut segment = ManualClipKey::default();
+            let mut queue = ReplayQueueOwner::default();
+            let mut held = ReplayGuardHold::default();
+            let original_intent = if manual {
+                assert!(segment.phase(&first.scope, now, true, None).is_none());
+                assert!(segment.arm(first.scope.clone(), now, expiry));
+                ReplayQueueIntent::Manual(segment.phase(&first.scope, now, true, None).unwrap())
+            } else { ReplayQueueIntent::Background };
+            queue.publish_intent(Some(first.clone()), original_intent);
+            let original = queue.guard_publication().unwrap();
+            let old = queue.stamp_registered_key(original, manual, now).unwrap();
+            held.taking(Some(original));
+
+            let mut frame = |step| {
+                let mut allowed = None;
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let ctx = ui.ctx();
+                    if ctx.current_pass_index() != 0 { return; }
+                    match step {
+                        0 => set_guide_sheet(ctx, &mut shown, &mut visit, 1, Some(true)),
+                        1 => {
+                            set_guide_sheet(ctx, &mut shown, &mut visit, 2, None);
+                            set_guide_sheet(ctx, &mut shown, &mut visit, 2, Some(false));
+                        }
+                        _ => set_guide_sheet(ctx, &mut shown, &mut visit, 2, Some(false)),
+                    }
+                    // Explicitly model a ready gameplay witness and no other
+                    // cover edge, so only the real Guide release frame fences it.
+                    allowed = Some(recording_batch_entry_allowed(
+                        !shown, false, guide_owns_frame(ctx, shown)));
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                allowed.unwrap()
+            };
+            assert!(!frame(0));
+            queue.publish(None);
+            segment.retire();
+
+            let start = if manual {
+                assert!(segment.phase(&next.scope, later, true, None).is_none());
+                assert!(segment.arm(next.scope.clone(), later, expiry));
+                segment.phase(&next.scope, later, true, None)
+            } else { None };
+            queue.publish_intent(Some(next.clone()),
+                start.map_or(ReplayQueueIntent::Background, ReplayQueueIntent::Manual));
+            let publication = queue.guard_publication().unwrap();
+            assert_ne!(publication, original);
+            assert!(!queue.admit(&old, Some(&next), later));
+            assert!(queue.stamp_registered_key(original, manual, later).is_none());
+            assert!(queue.stamp_guard_hold(held.take(true).unwrap(), later).is_none());
+
+            let closing = queue.stamp_registered_key(publication, manual, later).unwrap();
+            assert!(!(frame(1) && queue.admit(&closing, Some(&next), later)),
+                "same-frame Guide dismissal must consume the action batch");
+            // Production drops the denied envelope, not a pending intent.
+            let fresh_at = later + Duration::from_millis(250);
+            assert!(frame(2), "duplicate release cannot fence a new physical edge");
+            assert!(queue.stamp_registered_key(publication, !manual, fresh_at).is_none());
+            let fresh = queue.stamp_registered_key(publication, manual, fresh_at).unwrap();
+            assert!(queue.admit(&fresh, Some(&next), fresh_at));
+            assert!(!queue.admit(&fresh, Some(&next), fresh_at));
+            if let Some(start @ Phase::Start { segment: id }) = start {
+                assert!(segment.spend(&next.scope, start, fresh_at, fresh_at, true, None));
+                segment.start_result(&next.scope, id, Some(41));
+                assert!(segment.phase(&next.scope, fresh_at, false, None).is_none());
+                let stop = segment.phase(&next.scope, fresh_at, false, Some(41)).unwrap();
+                queue.publish_intent(Some(next.clone()), ReplayQueueIntent::Manual(stop));
+                let stop_pub = queue.guard_publication().unwrap();
+                assert!(queue.stamp_registered_key(publication, true, fresh_at).is_none());
+                assert!(queue.stamp_registered_key(stop_pub, false, fresh_at).is_none());
+                let stop_at = fresh_at + Duration::from_millis(250);
+                let stop_key = queue.stamp_registered_key(stop_pub, true, stop_at).unwrap();
+                assert!(queue.admit(&stop_key, Some(&next), stop_at));
+                assert!(segment.spend(&next.scope, stop, stop_at, stop_at, false, Some(41)));
+                assert!(!queue.admit(&stop_key, Some(&next), stop_at));
+            } else {
+                assert!(!manual);
+            }
+        }
+    }
+
+
+    #[test]
     fn w52_recording_pad_cycle_skips_exit_and_reset_cancels_only_the_draft() {
         let scope = EditScope { owner: ScreenshotUiScope::synthetic(3, 2, Some(5)),
             visit: 4, opened: 7, viewport: ViewportId::ROOT };

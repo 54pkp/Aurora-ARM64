@@ -529,9 +529,17 @@ fn draw_inner(bp:&mut BigPicture,ui:&mut Ui,launch_epoch:u64,frame_theme:&ui::Th
             {
                 v.empty_return = Some(waypoint);
             }
-            if let Some(waypoint) = &v.empty_return {
+            if let Some(waypoint) = &mut v.empty_return {
                 if waypoint.fallback != fallback {
-                    v.empty_return = None;
+                    // A verified refresh can move between a committed-search
+                    // miss and an empty catalog. Transfer only the passive
+                    // waypoint, never focus obtained from another control.
+                    if clear && current == Some(waypoint.fallback) {
+                        waypoint.fallback = fallback;
+                        next_focus = Some(fallback);
+                    } else {
+                        v.empty_return = None;
+                    }
                 } else if current != Some(fallback) {
                     if current == Some(dlc_payload_row_id(app, waypoint.painted.child)) {
                         next_focus = Some(fallback);
@@ -1386,7 +1394,17 @@ mod tests{
         exercise_empty_dlc_return(true);
     }
 
+    #[test]
+    fn w53_m53w_dlc_empty_presentation_change_keeps_exact_idle_child() {
+        exercise_empty_dlc_return_route(false, true);
+        exercise_empty_dlc_return_route(true, true);
+    }
+
     fn exercise_empty_dlc_return(filtered: bool) {
+        exercise_empty_dlc_return_route(filtered, false);
+    }
+
+    fn exercise_empty_dlc_return_route(filtered: bool, switch_empty_form: bool) {
         let parent = 120;
         let child = 121;
         let sibling = 122;
@@ -1402,7 +1420,8 @@ mod tests{
                 (true, copy, true, false, false),
                 (true, copy, false, true, false),
             ] {
-                if (filtered && !loaded) || (!filtered && new_confirm) { continue; }
+                if (filtered && !loaded) || (!filtered && new_confirm)
+                    || (switch_empty_form && (!loaded || stale_release)) { continue; }
                 let ctx = egui::Context::default();
                 ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
                 let mut textures = crate::test_textures::FrameTextures::default();
@@ -1414,8 +1433,10 @@ mod tests{
                 bp.manage.property_tab = GamePropertiesTab::Dlc;
                 bp.focus.current = Some(target);
                 let scope = binding(&bp, Some(7), 2).unwrap();
-                let fallback = if filtered { field_id(scope) } else { rail };
-                if filtered {
+                let first_fallback = if filtered { field_id(scope) } else { rail };
+                let second_filtered = filtered ^ switch_empty_form;
+                let fallback = if second_filtered { field_id(scope) } else { rail };
+                if filtered || switch_empty_form {
                     let handle = handle(&ctx);
                     let mut v = handle.lock().unwrap();
                     v.scope = Some(scope);
@@ -1432,7 +1453,8 @@ mod tests{
                 for frame in 0..4 {
                     let rows: &[(AppId, String)] = match frame {
                         0 => &initial,
-                        1 | 2 if filtered => &hidden,
+                        1 if filtered => &hidden,
+                        2 if second_filtered => &hidden,
                         1 | 2 => &[],
                         _ => &refreshed,
                     };
@@ -1485,7 +1507,7 @@ mod tests{
                                 rows, &projection.indices, false, Some(copy), clip, 32.0);
                             previous_seen = handle(ui.ctx()).lock().is_ok_and(|v| v.painted_order.is_some());
                         }
-                        if (frame == 1 || frame == 2) && !filtered {
+                        if (frame == 1 && !filtered) || (frame == 2 && !second_filtered) {
                             // Real empty-pane fallback: no body selection is drawn.
                             bp.focus.item(ui, rail, Rect::from_min_size(pos2(2.0, 70.0), vec2(50.0, 48.0)),
                                 screen, Place::Page);
@@ -1499,7 +1521,7 @@ mod tests{
                         // The production page also falls back to the rail when an
                         // unavailable copy has no active body.
                         if !loaded { bp.focus.current = Some(rail); }
-                        assert_eq!(bp.focus.current, Some(fallback));
+                        assert_eq!(bp.focus.current, Some(if frame == 1 { first_fallback } else { fallback }));
                         assert!(!bp.focus.exists(target));
                     }
                 }

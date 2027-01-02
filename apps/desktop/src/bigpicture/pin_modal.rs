@@ -6634,3 +6634,77 @@ mod m51o_pin_boundary_regression {
         }
     }
 }
+
+#[cfg(test)]
+mod m53w_pin_footer_contact_regression {
+    use super::*;
+
+    #[test]
+    fn touch_path_cannot_reassign_to_footer_recovery_and_fresh_back_still_works() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+
+        // Exercise the actual footer registration, including the one-target
+        // narrow fallback. No private value, challenge, or controller is used.
+        for width in [650.0, 90.0] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 430.0));
+            let (body, footer) = pin_host_layout(screen, 1.5, None);
+            let (clear, back) = pin_footer_action_targets(footer, 1.5, false);
+            let back = back.expect("fixture must retain a real Back target");
+            assert_eq!(clear.is_some(), width > 100.0);
+            let point = back.center();
+            let excursion = clear.map_or_else(|| body.center(), |r| r.center());
+            let touch = |id, phase, pos| Event::Touch {
+                device_id: TouchDeviceId(11), id: TouchId(id), phase, pos, force: None,
+            };
+            let primary = |pressed| Event::PointerButton {
+                pos: point, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            };
+            let mut tick = 0;
+            let mut frame = |events, pad: &[(Press, bool)], retire: bool| {
+                tick += 1;
+                let mut result = (false, false, false, false);
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, events,
+                    time: Some(tick as f64 * 0.02), ..Default::default()
+                }, |ui| {
+                    let aim = PinPointerAim::sample(
+                        ui, "bp-pin-host-contact", Id::unique(pin_rect_key(footer)), true,
+                    );
+                    let clear_hit = clear.is_some_and(|rect| {
+                        pin_footer_clicked(ui, rect, Id::unique("m53w-clear"), aim)
+                    });
+                    let back_hit = pin_footer_clicked(ui, back, Id::unique("m53w-back"), aim);
+                    let pad_cancel = pin_cancel_pressed(PinInputMode::Numeric, pad, false);
+                    if retire && pad_cancel { PinPointerAim::retire_modal(ui); }
+                    result = (clear_hit, back_hit, ui.input(|i| i.pointer.primary_clicked()), pad_cancel);
+                });
+                textures.finish(&mut out);
+                result
+            };
+            frame(vec![], &[], false);
+            // The paired pointer events still look like a clean click. The
+            // actual touch path crosses another action before returning.
+            frame(vec![Event::PointerMoved(point), primary(true),
+                touch(1, TouchPhase::Start, point)], &[], false);
+            frame(vec![touch(1, TouchPhase::Move, excursion),
+                touch(1, TouchPhase::Move, point)], &[], false);
+            let escaped = frame(vec![touch(1, TouchPhase::End, point), primary(false)], &[], false);
+            assert!(escaped.2, "fixture must reach a real egui click");
+            assert!(!escaped.0 && !escaped.1, "returning to Back cannot redeem a crossed path");
+
+            // A physical B wins on the next held contact. The unchanged
+            // footer may be painted immediately by a successor prompt.
+            frame(vec![primary(true), touch(2, TouchPhase::Start, point)], &[], false);
+            let cancelled = frame(vec![], &[(Press::Y, false), (Press::B, false)], true);
+            assert!(cancelled.3 && !cancelled.0 && !cancelled.1);
+            let late = frame(vec![touch(2, TouchPhase::End, point), primary(false)], &[], false);
+            assert!(late.2 && !late.0 && !late.1, "the successor cannot inherit that release");
+
+            frame(vec![primary(true), touch(3, TouchPhase::Start, point)], &[], false);
+            let fresh = frame(vec![touch(3, TouchPhase::End, point), primary(false)], &[], false);
+            assert_eq!(fresh, (false, true, true, false), "fresh Back remains independently usable");
+        }
+    }
+}

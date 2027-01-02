@@ -1910,6 +1910,24 @@ mod managed_hdr_runtime {
             self.last_receipt_at = self.reconciler.live.is_some().then_some(at);
         }
 
+        // The same receipt gate serves the real worker and deterministic replay.
+        fn finish_save(&mut self, visit: Visit, wake: u64, generation: u64, token: &Arc<()>,
+            desired: ManagedHdrMappingId, saved: std::io::Result<ManagedHdrMappingId>,
+        ) -> Option<Option<(ManagedHdrReceipt, ManagedHdrMappingId)>> {
+            if !self.owns_job(visit, wake, generation, token) { return None; }
+            let next = if self.reconciler.accept_save_receipt(desired, saved) {
+                let next_edit = self.reconciler.next_compositor_edit();
+                self.busy = next_edit.is_some();
+                next_edit
+            } else {
+                self.busy = false;
+                self.saved_loaded = false;
+                self.next_poll = Instant::now();
+                None
+            };
+            Some(next)
+        }
+
         fn owns_job(&self, visit: Visit, wake: u64, generation: u64, token: &Arc<()>) -> bool {
             self.visit == visit && self.reconciler.wake == wake && self.generation == generation
                 && self.lease.strong_count() != 0 && !self.retirement_required
@@ -2049,16 +2067,9 @@ mod managed_hdr_runtime {
             let mut next_edit = None;
             if current_wake_epoch() != wake { return; }
             ctx.data_mut(|d| {
-                let Some(mut slot) = d.get_temp::<Slot>(id)
-                    .filter(|s| s.owns_job(visit, wake, generation, &token)) else { return; };
-                if slot.reconciler.accept_save_receipt(desired, saved) {
-                    next_edit = slot.reconciler.next_compositor_edit();
-                    slot.busy = next_edit.is_some();
-                } else {
-                    slot.busy = false;
-                    slot.saved_loaded = false;
-                    slot.next_poll = Instant::now();
-                }
+                let Some(mut slot) = d.get_temp::<Slot>(id) else { return; };
+                let Some(next) = slot.finish_save(visit, wake, generation, &token, desired, saved) else { return; };
+                next_edit = next;
                 d.insert_temp(id, slot);
             });
             if let Some((base, target)) = next_edit {
@@ -2381,6 +2392,124 @@ mod managed_hdr_runtime {
                 assert_eq!(save_count.get(),0);
             }
         });
+    }
+
+    #[cfg(all(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+    #[test]
+    fn m53p_hdr_back_reopen_late_failure_keeps_new_confirmation() {
+        isolated_color_fixture(module_path!(), "m53p_hdr_back_reopen_late_failure_keeps_new_confirmation",
+            |ctx, app, bp| {
+                use ManagedHdrMappingId::{SoftHighlights, Stock};
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut abandoned = None;
+                let mut brightness = 40;
+                let mut warmth = 4800;
+                for phase in 0..4 {
+                    let actions = color_fixture_frame(ctx, &mut textures, app, bp, vec![], |bp, ui, f| {
+                        let ctx = ui.ctx();
+                        let visit = scope(bp, f, ctx).unwrap();
+                        let wake = current_wake_epoch();
+                        let id = slot_id(ctx);
+                        let now = Instant::now();
+                        bp.settings.root_rendered = true;
+                        let install = |bp: &BigPicture, shown: HdrDraft, output| {
+                            let receipt = ManagedHdrReceipt {
+                                connection_key: (1, 100, 1700, 50), output, activation: 9,
+                                binding: 11, revision: 13, selected: Stock,
+                                applied: Some(Stock), confirmed: Some(Stock),
+                            };
+                            let mut slot = Slot {
+                                visit, reconciler: HdrMappingReconciler::new(
+                                    HdrOutputIdentity::odin_internal_auto_sdr(), wake,
+                                    ManagedHdrCapability::OdinInternalAutoSdr,
+                                ),
+                                saved_loaded: true, scope_readback_ready: false, observed_scope: None,
+                                retirement_required: false, busy: false, generation: shown.generation,
+                                lease: Arc::downgrade(bp.settings.hdr_preview_lease.as_ref().unwrap()),
+                                job: Arc::new(()), next_poll: now + REFRESH, last_receipt_at: None,
+                            };
+                            assert!(slot.reconciler.load_saved(|_| Ok(Stock)));
+                            slot.receive_readback(wake, Some(receipt), None, now);
+                            assert!(slot.review_readback_ready());
+                            ctx.data_mut(|d| d.insert_temp(id, slot));
+                            receipt
+                        };
+                        if phase == 1 {
+                            let (_, generation, old) = abandoned.as_ref().unwrap();
+                            let prior = bp.settings.hdr_preview_draft.unwrap();
+                            assert!(prior.open && prior.steps != HDR_SOFT && prior.steps != HDR_STD);
+                            assert!(consume_hdr_preview_back(bp, wake));
+                            assert!(bp.settings.hdr_preview_draft.is_none());
+                            assert_eq!(bp.settings.last_focus, Some(Id::unique(("bp-set-row", DISPLAY, HDR_DISCLOSURE))));
+                            assert!(!job_current(ctx, id, visit, wake, *generation, old));
+                            // Device and time inputs are in-memory observations only.
+                            let previous = brightness;
+                            brightness = settings_brightness_intent(previous, Some(previous), ChoiceChange::Pick(65)).unwrap().0;
+                            warmth = night_warmth_target(warmth, ChoiceChange::Step(1)).expect("warmer setting");
+                        }
+                        if phase <= 1 {
+                            let closed = hdr_draft(&mut bp.settings, visit, wake);
+                            assert!(!closed.open && closed.steps == HDR_STD);
+                            hdr_change(bp, f, ctx, closed, HdrAction::Toggle);
+                            let opened = bp.settings.hdr_preview_draft.unwrap();
+                            assert!(opened.open && opened.steps == HDR_STD);
+                            hdr_change(bp, f, ctx, opened, HdrAction::Preset(1));
+                            let shown = bp.settings.hdr_preview_draft.unwrap();
+                            let receipt = install(bp, shown, if phase == 0 { 7 } else { 8 });
+                            let (_, token) = take_save(ctx, id, visit, wake, shown.generation,
+                                Some(receipt.scope_tuple()), Stock, SoftHighlights, now).unwrap();
+                            if phase == 0 {
+                                abandoned = Some((visit, shown.generation, token));
+                                hdr_change(bp, f, ctx, shown, HdrAction::Parameter(0, 12));
+                            } else {
+                                let mut slot = view(ctx, id, visit, wake, shown.generation, now).unwrap();
+                                assert_eq!(slot.finish_save(visit, wake, shown.generation, &token,
+                                    SoftHighlights, Ok(SoftHighlights)), Some(Some((receipt.unconfirmed(), SoftHighlights))));
+                                let selected = ManagedHdrReceipt {
+                                    selected: SoftHighlights, revision: 14, applied: None, confirmed: None, ..receipt
+                                };
+                                slot.busy = false;
+                                slot.receive_readback(wake, Some(selected), Some((receipt, SoftHighlights)), now);
+                                assert!(!slot.review_readback_ready(), "ACK alone has no review authority");
+                                slot.receive_readback(wake, Some(ManagedHdrReceipt {
+                                    applied: Some(SoftHighlights), confirmed: Some(SoftHighlights), ..selected
+                                }), None, now);
+                                ctx.data_mut(|d| d.insert_temp(id, slot));
+                            }
+                        } else {
+                            let shown = bp.settings.hdr_preview_draft.unwrap();
+                            let mut slot = view(ctx, id, visit, wake, shown.generation, now).unwrap();
+                            let (old_visit, generation, token) = abandoned.as_ref().unwrap();
+                            let saved = slot.reconciler.clone();
+                            assert_eq!(slot.finish_save(*old_visit, wake, *generation, token,
+                                SoftHighlights, Err(std::io::ErrorKind::WouldBlock.into())), None);
+                            assert_eq!(slot.reconciler, saved);
+                            assert!(slot.review_readback_ready());
+                            assert_eq!(slot.reconciler.saved, Some(SoftHighlights));
+                            assert_eq!(slot.reconciler.live.unwrap().output, 8);
+                            assert_eq!(slot.reconciler.presentation_state(),
+                                ManagedHdrPresentationState::Applied { mapping: SoftHighlights, current_frame: true });
+                            assert_eq!(shown.steps, HDR_SOFT);
+                            assert_eq!(brightness, 65);
+                            assert!(warmth < 4800);
+                            if phase == 3 {
+                                // An owned error is not silently swallowed. It invalidates
+                                // the live claim, but does not undo the last confirmed save.
+                                let (_, current) = take_save(ctx, id, visit, wake, shown.generation,
+                                    slot.observed_scope, SoftHighlights, Stock, now).unwrap();
+                                let mut current_slot = view(ctx, id, visit, wake, shown.generation, now).unwrap();
+                                assert_eq!(current_slot.finish_save(visit, wake, shown.generation, &current,
+                                    Stock, Err(std::io::ErrorKind::WouldBlock.into())), Some(None));
+                                assert_eq!(current_slot.reconciler.saved, Some(SoftHighlights));
+                                assert!(current_slot.reconciler.saved_error);
+                                assert_eq!(current_slot.reconciler.presentation_state(), ManagedHdrPresentationState::Unconfirmed);
+                                assert!(current_slot.reconciler.next_compositor_edit().is_none());
+                            }
+                        }
+                    });
+                    assert!(actions.is_empty(), "only offline synthetic observations");
+                }
+            });
     }
 
     #[cfg(all(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
