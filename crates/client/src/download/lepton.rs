@@ -278,6 +278,7 @@ mod tests {
     fn m51f_lepton_same_entry_cancel_cache_conflict_and_new_publication_receipts() {
         use crate::{DownloadFinishError, Event, State};
         use crate::download::Failure;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         use crate::odin_install_finish::{cancel_transfer, last};
         use model::{DownloadPhase, DownloadStatus};
         use std::cell::{Cell, RefCell};
@@ -295,13 +296,23 @@ mod tests {
             disk_total: 23, speed: 100, disk_speed: 100, paused,
             install_dir: Some("synthetic-lepton".into()), ..Default::default()
         };
+        // On Odin exercise the actual native last-worker helper; elsewhere
+        // supply the same synthetic pre-publication event at the portable
+        // State boundary, without importing or reimplementing native policy.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let publication_tick = |downloaded, paused, reused| last(tick(DownloadPhase::Done, downloaded, paused), reused);
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let publication_tick = |downloaded, _paused, reused| DownloadStatus {
+            speed: 0, disk_speed: 0, paused: false, reused,
+            ..tick(DownloadPhase::Finishing, downloaded, false)
+        };
         let completed = |state: &mut State, result: Result<(u32,u64), Failure>, accepted|
             state.apply(&Event::DownloadFinished {
                 app_id: APP, notice: None, result: Failure::finish_worker(result.map(|_| String::new()), accepted),
             });
         // Older successful publication and independent proof, not a reusable
         // terminal for a new same-AppID download.
-        state.apply(&Event::Download(last(tick(DownloadPhase::Done, 23, false), 0)));
+        state.apply(&Event::Download(publication_tick(23, false, 0)));
         completed(&mut state, publish_after_evidence(|| {
             calls.borrow_mut().push("old-cache"); Ok((DEPOT,GID))
         }, || {
@@ -313,13 +324,23 @@ mod tests {
         state.apply(&Event::DownloadQueue(vec![APP]));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         assert!(!state.downloads.contains_key(&APP), "the queued retry retires old Done");
-        let paused_worker = depot::Progress::default();
-        paused_worker.set_phase(depot::Phase::Downloading);
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        assert_eq!(state.downloads[&APP].phase, DownloadPhase::Done, "portable queue waits for its next progress sample");
         state.apply(&Event::Download(tick(DownloadPhase::Downloading, 3, true)));
         assert!(state.downloads[&APP].paused);
-        let accepted = cancel_transfer(&paused_worker);
-        assert!(accepted);
-        assert!(!cancel_transfer(&paused_worker));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let accepted = {
+            let paused_worker = depot::Progress::default();
+            paused_worker.set_phase(depot::Phase::Downloading);
+            let accepted = cancel_transfer(&paused_worker);
+            assert!(accepted);
+            assert!(!cancel_transfer(&paused_worker));
+            accepted
+        };
+        // Portable test starts at the accepted-cancel receipt, not at
+        // Odin's worker gate. Failure::finish_worker and State are real.
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let accepted = true;
         let cancelled = Failure::finish_worker::<String>(Err(Failure::storage_message("interrupted while paused".into())), accepted);
         assert_eq!(cancelled, Err(DownloadFinishError::Cancelled));
         state.apply(&Event::DownloadFinished { app_id: APP, notice: None, result: cancelled });
@@ -329,10 +350,13 @@ mod tests {
         // readback. The older published ACF cannot substitute for this.
         manifest.set(partial.as_str());
         state.apply(&Event::DownloadQueue(vec![APP]));
-        let next = depot::Progress::default();
-        next.set_phase(depot::Phase::Finishing);
-        assert!(!cancel_transfer(&next));
-        state.apply(&Event::Download(last(tick(DownloadPhase::Done, 2, true), 21)));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let next = depot::Progress::default();
+            next.set_phase(depot::Phase::Finishing);
+            assert!(!cancel_transfer(&next));
+        }
+        state.apply(&Event::Download(publication_tick(2, true, 21)));
         assert_eq!(state.downloads[&APP].phase, DownloadPhase::Finishing);
         assert_eq!((state.downloads[&APP].downloaded, state.downloads[&APP].reused), (2,21));
         assert!(!state.downloads[&APP].paused);
@@ -348,7 +372,7 @@ mod tests {
         // Even verified fresh bytes are not installation evidence until
         // publication itself succeeds; the conflicting ACF is left unchanged.
         state.apply(&Event::DownloadQueue(vec![APP]));
-        state.apply(&Event::Download(last(tick(DownloadPhase::Done, 0, false), 23)));
+        state.apply(&Event::Download(publication_tick(0, false, 23)));
         let conflict = publish_after_evidence(|| {
             calls.borrow_mut().push("fresh-cache-readback"); Ok((DEPOT,GID))
         }, || {
@@ -361,7 +385,7 @@ mod tests {
         assert!(installed(manifest.get().as_bytes()).is_err());
 
         state.apply(&Event::DownloadQueue(vec![APP]));
-        state.apply(&Event::Download(last(tick(DownloadPhase::Done, 0, false), 23)));
+        state.apply(&Event::Download(publication_tick(0, false, 23)));
         assert_eq!(state.downloads[&APP].phase, DownloadPhase::Finishing);
         completed(&mut state, publish_after_evidence(|| {
             calls.borrow_mut().push("retry-cache-readback"); Ok((DEPOT,GID))

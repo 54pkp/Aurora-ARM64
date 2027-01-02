@@ -1505,7 +1505,7 @@ mod tests {
     #[test]
     fn w53_home_live_body_redirect_does_not_move_big_art_or_replay_its_title() {
         use egui::{Align2, Color32, ColorImage, FontId, Pos2, TextureHandle, TextureOptions};
-        use super::super::home_scene_paint::{big_art_mesh, big_art_stage};
+        use super::super::home::home_scene_paint::{big_art_mesh, big_art_stage};
 
         let ctx = Context::default();
         let mut textures = FrameTextures::default();
