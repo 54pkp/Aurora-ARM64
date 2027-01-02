@@ -589,4 +589,45 @@ mod tests {
         assert!(!guard.accept_local(6, true));
         assert!(guard.accept_local(7, false));
     }
+
+    #[test]
+    fn m56k_cancel_then_reopen_neighbor_requires_new_confirm_and_discards_old_text() {
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let mut guard = RootFence::default();
+        guard.observe(20, true);
+        assert!(!guard.accept_local(20, true));
+        assert!(guard.accept_local(21, false));
+        guard.nav = Some((21, 0, osk::OskInput { confirm: true, ..Default::default() }));
+        guard.confirm_down = true;
+        guard.observe(21, false);
+        assert!(guard.draining && guard.nav.is_none());
+        // A neighbor is offered before the old physical release arrives.
+        guard.observe(21, true);
+        assert!(guard.neutral_required && guard.nav.is_none());
+        let stale = vec![
+            egui::Event::Text("合成旧草稿".into()),
+            egui::Event::Ime(egui::ImeEvent::Commit("old composition".into())),
+            egui::Event::Paste("old synthetic paste".into()),
+        ];
+        let mut out = ctx.run_ui(egui::RawInput { focused:true, ..Default::default() }, |ui| {
+            ui.ctx().input_mut(|i| { i.events=stale.clone(); i.raw.events=stale.clone(); });
+            assert!(!guard.accept_local(22, !guard.confirm_down && neutral(ui.ctx(), &[])));
+            discard_private_events(ui.ctx());
+            ui.ctx().input(|i| assert!(i.events.is_empty() && i.raw.events.is_empty()));
+        });
+        textures.finish(&mut out);
+        assert!(guard.neutral_required && guard.nav.is_none());
+        guard.confirm_down=false;
+        assert!(!guard.accept_local(23, true));
+        assert!(!guard.accept_local(23, false), "release frame cannot open or submit on a second pass");
+        assert!(guard.accept_local(24, false));
+        let fresh=vec![egui::Event::Text("新しい e\u{301}".into())];
+        let mut out=ctx.run_ui(egui::RawInput{focused:true,..Default::default()},|ui|{
+            ui.ctx().input_mut(|i| {i.events=fresh.clone();i.raw.events=fresh.clone();});
+            assert!(guard.accept_local(24,false));
+            ui.ctx().input(|i| assert_eq!(i.events,fresh));
+        });
+        textures.finish(&mut out);
+    }
 }

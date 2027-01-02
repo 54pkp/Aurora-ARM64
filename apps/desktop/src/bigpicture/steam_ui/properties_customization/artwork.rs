@@ -940,6 +940,83 @@ mod tests {
     use super::*;
 
     #[test]
+    fn m56k_delayed_old_art_never_paints_after_game_round_trip() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let bounds = Rect::from_min_size(pos2(16.0, 20.0), vec2(96.0, 80.0));
+        let mut render = |seen: &PreviewVersion, latest: &PreviewVersion,
+                          texture: &egui::TextureHandle, should_paint: bool| {
+            let mut observed = None;
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let candidate = resolve_contained_texture(
+                    egui::load::SizedTexture::new(texture.id(), texture.size_vec2()), bounds, bounds,
+                );
+                let (result, refresh) =
+                    recheck_preview(candidate, seen, latest, seen.source().as_deref(), |_| true);
+                observed = Some((refresh, result.is_ready()));
+
+                draw_preview(ui, bounds, bounds, result.image(), "", false, 1.0);
+            });
+            textures.with_frame(&mut out, |frame, output| {
+                assert_eq!(observed, Some((!should_paint, should_paint)));
+                assert!(frame.image(texture.id()).is_some(), "decoded texture really is resident");
+                assert_eq!(
+                    ctx.tessellate(output.shapes.clone(), output.pixels_per_point)
+                        .iter().any(|p| matches!(&p.primitive, egui::epaint::Primitive::Mesh(m)
+                            if m.texture_id == texture.id() && m.vertices.len() >= 4)),
+                    should_paint, "only the current source may paint"
+                );
+            });
+        };
+        let texture = |color| ctx.load_texture("synth", egui::ColorImage::filled([8, 8], color),
+            egui::TextureOptions::LINEAR);
+        let old = texture(Color32::RED);
+        let fresh = texture(Color32::GREEN);
+        assert_ne!(old.id(), fresh.id());
+        for (app, kind) in [(4_210_201_271, "capsule"), (4_210_201_272, "hero"), (4_210_201_273, "logo")] {
+            let other_kind = if kind == "hero" { "logo" } else { "hero" };
+            let snapshot = |app, kind, visit, receipt| PreviewVersion {
+                binding: Some((11, 2, app, visit, visit)),
+                app, kind, active: true, custom: Some("synthetic:same-token".to_owned()),
+                probing: false, receipt,
+            };
+            let before = snapshot(app, kind, 4, None);
+            let other_app = snapshot(app + 1, other_kind, 5, None);
+            let returned = snapshot(app, kind, 6,
+                Some((ChangeOperation::Import, ChangeStatus::Failed(ChangeError::Storage))));
+            let old_row = Id::unique(("bp-game-change-art", app, kind));
+            let other_row = Id::unique(("bp-game-change-art", app + 1, other_kind));
+            render(&before, &before, &old, true);
+            render(&before, &other_app, &old, false);
+            assert_eq!(cancel_focus(before.binding, other_app.binding, old_row), None);
+            assert_eq!(cancel_focus(other_app.binding, other_app.binding, other_row), Some(other_row));
+            render(&before, &returned, &old, false);
+            assert_eq!(cancel_focus(before.binding, returned.binding, old_row), None);
+            render(&returned, &returned, &fresh, true);
+            assert_eq!(cancel_focus(returned.binding, returned.binding, old_row), Some(old_row));
+        }
+    }
+
+    #[test]
+    fn m56k_passive_art_cache_expires_across_a_missing_draw_or_new_visit() {
+        let scope = (11, 2, 4_210_201_271, 4, 5);
+        let ctx = egui::Context::default();
+        let pass = |check: &mut dyn FnMut()| {
+            let mut out = ctx.run_ui(Default::default(), |_| check());
+            crate::test_textures::finish_frame(&ctx, &mut out);
+        };
+        pass(&mut || PaintedPreviews::begin(&ctx, Some(scope), true).unwrap().save(&ctx));
+        pass(&mut || PaintedPreviews::begin(&ctx, Some(scope), false)
+            .expect("contiguous passive paint keeps the same visit").save(&ctx));
+        pass(&mut || {});
+        pass(&mut || assert!(PaintedPreviews::begin(&ctx, Some(scope), false).is_none(),
+            "passive paint must not revive a frame skipped by the artwork route"));
+        pass(&mut || PaintedPreviews::begin(&ctx, Some(scope), true).unwrap().save(&ctx));
+        pass(&mut || assert!(PaintedPreviews::begin(&ctx, Some((11, 2, scope.2, 5, 6)), false).is_none(),
+            "same app in a new visit cannot recover the old passive cache"));
+    }
+
+    #[test]
     fn m28z_preview_orientation_is_visit_local_and_preserves_envelope_and_backend_kind() {
         let scope=(11,2,410,4,5);
         let mut first=PreviewLayout::observe(None,scope,10);

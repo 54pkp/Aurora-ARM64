@@ -2479,4 +2479,139 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+
+    #[test]
+    fn m56k_qam_incoming_to_failed_mic_and_replaced_same_peer_safety_rows() {
+        use model::voice::{VoiceSettingsReceipt, VoiceSettingsTicket};
+        let (mut state, session) = session();
+        let peer = model::account_to_steam_id(2);
+        state.friends.insert(peer, Relationship::Friend);
+        state.personas.insert(peer, model::Persona { steam_id: peer, name: "Synthetic peer".into(), ..Default::default() });
+        let invite = VoiceInviteTicket { session, peer, voice_chat: 91, generation: 1 };
+        state.voice.incoming_tickets = vec![invite];
+        let incoming = View::Incoming(vec![invite]);
+        let review = Action::Review(invite);
+        assert_eq!(View::current(&state), Some(incoming.clone()));
+        let ctx = egui::Context::default();
+        let theme = super::super::Theme::default();
+        let bounds = Rect::from_min_size(pos2(0., 0.), vec2(500., 880.));
+        let mut gestures = Gestures::default();
+        let mut textures = FrameTextures::default();
+        let mut focus = crate::bigpicture::focus::Focus::default();
+        let owner = Id::unique("m56k-synthetic-visit");
+        let mut clock = 0.0f64;
+        let mut frame = |state: &State, view: &View, selected: Action, press: bool, feedback: Option<LeaveFeedback>| {
+            clock += 0.1;
+            let mut picked = None;
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(bounds), focused: true, time: Some(clock),
+                ..Default::default() }, |ui| {
+                focus.current = Some(selected.id());
+                focus.begin(ui, None, press);
+                let mut rows = DrawerRows { ui, focus: &mut focus, theme: &theme, clip: bounds,
+                    span: egui::Rangef::new(24., 470.), y: 20., s: 1.5, active: true,
+                    place: crate::bigpicture::focus::Place::Page, open_style: true };
+                picked = if let (View::Call(scope), Some(feedback)) = (view, feedback) {
+                    paint_call(&mut rows, &mut gestures, owner, *scope, state,
+                        |_, _, _| false, Some(feedback), true, true, true)
+                } else {
+                    paint(&mut rows, &mut gestures, owner, view, state,
+                        |_, _, _| false, clock, true, true, true)
+                };
+            });
+            textures.finish(&mut out);
+            let mut labels=Vec::new();
+            fn collect(shape: &egui::Shape, labels:&mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(t) => labels.push(t.galley.job.text.clone()),
+                    egui::Shape::Vec(v) => for shape in v { collect(shape, labels); },
+                    _ => {}
+                }
+            }
+            for shape in &out.shapes { collect(&shape.shape,&mut labels); }
+            (picked,labels,focus.current)
+        };
+        let has = |labels: &[String], needle: &str| labels.iter().any(|x| x.to_uppercase().contains(&needle.to_uppercase()));
+        assert!(frame(&state,&incoming,review,true,None).0.is_none());
+        assert!(frame(&state,&incoming,review,false,None).0.is_none());
+        let (picked,labels,_) = frame(&state,&incoming,review,true,None);
+        assert_eq!(picked,Some(review));
+        assert!(has(&labels,t!("Incoming voice call")));
+        assert!(!has(&labels,t!("Leave voice chat")));
+        assert!(matches!(review.resolve(&state),Some(Resolved::Review(VoiceRoute::Friends(Some(id)))) if id==peer));
+
+        // Actor now publishes an admitted call to the same peer; the old
+        // invitation cannot become a Mute or Leave. No actual answer is sent.
+        let scope = VoiceCallScope { session, target: CallTarget::Friend(peer), generation: 12 };
+        state.voice.call = Some(Call { target: scope.target, phase: CallPhase::Connecting,
+            people: vec![], muted: false, deaf: false, mic_problem: None, speaker_problem: None });
+        state.voice_call_scope=Some(scope);
+        let view=View::Call(scope);
+        let mute=Action::Mute(scope);
+        let leave=Action::Leave(scope);
+        assert!(review.resolve(&state).is_none());
+        assert!(frame(&state,&incoming,review,true,None).0.is_none());
+        let (picked,labels,_) = frame(&state,&view,mute,true,None);
+        assert!(picked.is_none()); // first actual call presentation
+        assert!(has(&labels,t!("Connecting…")));
+        assert!(has(&labels,t!("Microphone mute")) && has(&labels,t!("Leave voice chat")));
+        state.voice.call.as_mut().unwrap().phase=CallPhase::InCall;
+        state.voice.call.as_mut().unwrap().mic_problem=Some("synthetic no input".into());
+        state.voice_settings.readback.session=Some(session);
+        state.voice_settings.output_volume=1.0;
+        state.voice_settings.readback.output_device.verified_route=Some((scope,"synthetic-out".into()));
+        let (_,labels,_) = frame(&state,&view,mute,false,None);
+        assert!(has(&labels,t!("Microphone unavailable")));
+        let (picked,_,focused)=frame(&state,&view,mute,true,None);
+        assert_eq!(picked,Some(mute));
+        assert_eq!(focused,Some(mute.id()));
+        assert!(matches!(mute.resolve(&state),Some(Resolved::Mute(s)) if s==scope));
+
+        state.voice.call.as_mut().unwrap().mic_problem=None;
+        let request=VoiceSettingsTicket { session, call:Some(scope), revision:1, request:3 };
+        state.voice_settings.readback.input_device.pending=Some((request,Some("synthetic-input".into())));
+        let (_,labels,_) = frame(&state,&view,leave,false,None);
+        assert!(has(&labels,t!("Pending")));
+        state.voice_settings.readback.input_device.pending=None;
+        state.voice_settings.readback.input_device.receipt=Some(VoiceSettingsReceipt {
+            ticket:request, change:VoiceSettingsChange::Input(Some("synthetic-input".into())),
+            outcome:VoiceSettingsOutcome::Unavailable
+        });
+        let (_,labels,_) = frame(&state,&view,leave,false,None);
+        assert!(has(&labels,t!("Device or stream unavailable. Kept the previous setting.")));
+        let pending=leave_label(LeaveStatus::ProcessedLocally,0.0,1.0);
+        assert!(pending.pending);
+        let (picked,labels,focused)=frame(&state,&view,leave,true,Some(pending));
+        assert!(picked.is_none());
+        assert_eq!(focused,Some(leave.id()),"pending Leave remains a focusable readout");
+        assert!(has(&labels,pending.label));
+        assert!(frame(&state,&view,mute,false,Some(pending)).0.is_none());
+        assert_eq!(frame(&state,&view,mute,true,Some(pending)).0,Some(mute));
+
+        // A later call to the same peer is a distinct generation. Late old
+        // input failure and shared leave feedback must not select or block it.
+        ctx.data_mut(|d| {
+            d.insert_temp(leave_attempt_id(),LeaveAttempt{scope,receipt:None,since:0.0});
+            d.insert_temp(shared_leave_attempt_id(),(scope,Option::<LeaveReceipt>::None,0.0f64));
+        });
+        let next=VoiceCallScope { generation:scope.generation+1,..scope };
+        state.voice_call_scope=Some(next);
+        state.voice.call.as_mut().unwrap().phase=CallPhase::InCall;
+        state.voice_settings.readback.output_device.verified_route=Some((next,"synthetic-out".into()));
+        let next_view=View::Call(next);
+        assert!(mute.resolve(&state).is_none() && leave.resolve(&state).is_none());
+        assert!(frame(&state,&view,leave,true,None).0.is_none());
+        let next_leave=Action::Leave(next);
+        let (picked,labels,_) = frame(&state,&next_view,next_leave,true,None);
+        assert!(picked.is_none(),"new same-peer call needs a new presented input");
+        assert!(!has(&labels,t!("Device or stream unavailable. Kept the previous setting.")));
+        assert!(!has(&labels,t!("Voice request rejected. Check the current session and retry.")));
+        assert!(frame(&state,&next_view,next_leave,false,None).0.is_none());
+        let (picked,_,focused)=frame(&state,&next_view,next_leave,true,None);
+        assert_eq!(picked,Some(next_leave));
+        assert_eq!(focused,Some(next_leave.id()));
+        assert!(matches!(next_leave.resolve(&state),Some(Resolved::Leave(s)) if s==next));
+        assert!(ctx.data(|d|d.get_temp::<LeaveAttempt>(leave_attempt_id())).is_none());
+        assert!(ctx.data(|d|d.get_temp::<(VoiceCallScope,Option<LeaveReceipt>,f64)>(shared_leave_attempt_id())).is_none());
+    }
+
 }

@@ -4990,3 +4990,71 @@ mod tests {
         }
     }
 }
+
+
+#[cfg(test)]
+mod m56n_actual_rail_ink {
+    use super::*;
+
+    #[test]
+    fn badge_clearance_uses_emitted_glyph_bounds_across_optional_voice_reflow() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let numeric = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name("bold".into()), numeric);
+        ctx.set_fonts(fonts);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        for ppp in [1.0_f32, 1.42, 2.0] {
+            for native in [false, true] {
+                for height in [372.0_f32, 1080.0] {
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0 / ppp, height / ppp));
+                    for pct in [100_u8, 150, 200] {
+                        let s = qam_calibrated_scale(screen, 1.9 / ppp, ppp, pct, false);
+                        let geom = compute_steam_qam_layout_for_output(
+                            screen, 0.0, 0.0, s, 1.0, native, ppp,
+                        );
+                        for count in [7, 8] {
+                            let slots = compute_rail_slots(geom.rail_rect, count, s);
+                            assert_eq!(slots.len(), count);
+                            assert!(slots.windows(2).all(|pair| pair[0].bottom() == pair[1].top()));
+                            for (slot, icon, dot, unread) in [
+                                (slots[0], QamTabIcon::Notifications, false, 127),
+                                (slots[1], QamTabIcon::Friends, false, 98),
+                                (slots[count - 1], QamTabIcon::Plugins, true, 0),
+                            ] {
+                                let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+                                let mut out = ctx.run_ui(raw, |ui| {
+                                    paint_qam_rail_tab_scaled(ui.painter(), slot, icon, true, true, dot,
+                                        unread, s, 26.5 / 24.0);
+                                });
+                                textures.finish(&mut out);
+                                let marker = out.shapes.iter().enumerate().find_map(|(index, sh)| match &sh.shape {
+                                    Shape::Rect(r) if !dot && r.fill == QamPalette::ACCENT_BLUE => Some((index, r.rect)),
+                                    Shape::Circle(c) if dot && c.fill == QamPalette::PLUGIN_DOT_ORANGE =>
+                                        Some((index, rail_dot_rect(c.center, c.radius))),
+                                    _ => None,
+                                }).expect("complete slot has its full marker");
+                                assert!(slot.contains_rect(marker.1));
+                                // Check actual icon ink, not the helper's claimed envelope.
+                                // Selected background is first and marker/text follow the glyph.
+                                let ink: Vec<_> = out.shapes[..marker.0].iter()
+                                    .filter(|sh| sh.clip_rect == out.shapes[marker.0].clip_rect)
+                                    .filter(|sh| !matches!(&sh.shape, Shape::Rect(r)
+                                        if r.fill == QamPalette::RAIL_TAB_FOCUSED_BG))
+                                    .map(|sh| sh.shape.visual_bounding_rect())
+                                    .filter(|r| r.is_positive())
+                                    .collect();
+                                assert!(!ink.is_empty(), "actual glyph must remain visible with its marker: {icon:?} {slot:?}");
+                                assert!(ink.iter().all(|r| !r.intersects(marker.1)),
+                                    "actual glyph overlaps marker: {icon:?} {slot:?} {marker:?} {ink:?}");
+                                assert!(ink.iter().all(|r| slot.contains_rect(*r)),
+                                    "actual glyph cannot spill into the next hit band");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

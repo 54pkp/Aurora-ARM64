@@ -564,6 +564,214 @@ mod tests {
         }
     }
 
+    #[test]
+    fn m56n_top_dock_replaces_gutters_and_keeps_current_edge_labels() {
+        use super::super::extra_paint::{
+            CandidateBarStatus, STEAM_EMOJI_KEYS, layout_candidate_bar_measured,
+            layout_emoji_panel, paint_candidate_bar, paint_emoji_panel_chrome, paint_label,
+        };
+        use egui::{FontData, FontDefinitions, FontFamily};
+
+        // The host owns avoidance and motion. Supply its visible moving band
+        // to the same shared painters, without importing the desktop client.
+        // The reference PNGs are bottom-docked, not this sequence.
+        for (scale, dpr) in [(1.0, 1.0), (1.42, 1.42), (1.5, 1.5)] {
+            let ctx = Context::default();
+            let mut fonts = FontDefinitions::empty();
+            for (name, data) in [
+                (
+                    "edge-text",
+                    include_bytes!("../../../../../crates/ui/assets/fonts/Inter-Regular.ttf")
+                        .as_slice(),
+                ),
+                (
+                    "edge-cjk",
+                    include_bytes!("sort_font_w52/DroidSansFallback-W52.ttf").as_slice(),
+                ),
+            ] {
+                fonts.font_data.insert(
+                    name.into(),
+                    std::sync::Arc::new(FontData::from_static(data)),
+                );
+            }
+            fonts.families.insert(
+                FontFamily::Proportional,
+                vec!["edge-text".into(), "edge-cjk".into()],
+            );
+            ctx.set_fonts(fonts);
+            let screen = Rect::from_min_size(pos2(13.37, 11.41), vec2(2029.0, 820.0));
+            let clip = screen.shrink2(vec2(1.25, 0.75));
+            let field = Rect::from_min_size(pos2(55.0, screen.bottom() - 46.0), vec2(450.0, 40.0));
+            let words = ["你", "好"];
+            let cols = STEAM_EMOJI_KEYS[0].len();
+            for (mode, top, remaining, alpha) in [
+                (SteamOskPanelMode::Standard, false, 0.0, 1.0),
+                (SteamOskPanelMode::WithCandidateBar, true, 0.35, 0.68),
+                (SteamOskPanelMode::Emoji, true, 0.15, 0.87),
+                (SteamOskPanelMode::Emoji, true, 0.0, 1.0),
+                (SteamOskPanelMode::WithCandidateBar, true, 0.0, 1.0),
+            ] {
+                let layout = layout_steam_osk_panel(screen, scale, mode, top);
+                let offset = vec2(
+                    0.0,
+                    -remaining * (layout.shell_rect.height() - 40.0 * scale),
+                );
+                let panel = layout.shell_rect.translate(offset);
+                let visible = panel.intersect(clip);
+                assert!(visible.is_positive() && visible.intersects(field) != top);
+                let mut raw = RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                raw.viewports
+                    .entry(egui::ViewportId::ROOT)
+                    .or_default()
+                    .native_pixels_per_point = Some(dpr);
+                let mut edge_labels = Vec::new();
+                let mut out = ctx.run_ui(raw, |ui| {
+                    edge_labels.clear();
+                    let mut p = ui.painter().with_clip_rect(clip);
+                    p.set_opacity(alpha);
+                    // A translucent shell supplies its own fill; the fallback
+                    // wash must not darken it twice or use yesterday's band.
+                    paint_osk_wash(&p, screen, panel, scale, false, |_, _, _, _| {
+                        panic!("fallback must not sample the background")
+                    });
+                    let p = p.with_clip_rect(visible);
+                    if let Some(bar) = layout.candidate_bar {
+                        let rail = layout_candidate_bar_measured(
+                            &p,
+                            bar.translate(offset),
+                            &words,
+                            1,
+                            1,
+                            scale,
+                            1.0,
+                        );
+                        paint_candidate_bar(
+                            &p,
+                            &rail,
+                            CandidateBarStatus::Editing {
+                                spelling: "ni",
+                                limit: None,
+                            },
+                            &words,
+                            0,
+                            None,
+                            1,
+                            1,
+                            scale,
+                        );
+                        if remaining == 0.0 {
+                            edge_labels.extend(words.iter().copied().zip(rail.candidate_rects));
+                        }
+                    }
+                    if mode == SteamOskPanelMode::Emoji {
+                        let emoji = layout_emoji_panel(panel, cols, scale);
+                        paint_emoji_panel_chrome(&p, &emoji, 0, None, scale);
+                        for (i, col) in [(0, 0), (3 * cols - 1, cols - 1)] {
+                            let slot = emoji.grid_slots[i];
+                            let (ch, fallback) = STEAM_EMOJI_KEYS[i / cols][col];
+                            let face = emoji.grid_cells[i];
+                            // First and last column own only their current pitch.
+                            let within = |x| pos2(x, face.center().y);
+                            assert!(slot.contains_rect(face) && slot.contains(face.center()));
+                            if col == 0 {
+                                assert!(
+                                    !emoji.grid_slots[i + 1].contains(within(slot.left() + 0.5))
+                                );
+                            } else {
+                                assert!(
+                                    !emoji.grid_slots[i - 1].contains(within(slot.right() - 0.5))
+                                );
+                            }
+                            paint_label(
+                                &p,
+                                face,
+                                &ch.to_string(),
+                                Some(fallback),
+                                scale,
+                                Color32::WHITE,
+                                FontFamily::Proportional,
+                            );
+                            if remaining == 0.0 {
+                                edge_labels.push((fallback, slot));
+                            }
+                        }
+                    }
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+
+                let expected = [
+                    Rect::from_min_max(
+                        pos2(screen.left(), panel.top()),
+                        pos2(panel.left(), panel.bottom()),
+                    ),
+                    Rect::from_min_max(
+                        pos2(panel.right(), panel.top()),
+                        pos2(screen.right(), panel.bottom()),
+                    ),
+                ]
+                .map(|rect| rect.intersect(clip));
+                let gutters: Vec<_> = out
+                    .shapes
+                    .iter()
+                    .filter_map(|item| {
+                        let Shape::Rect(face) = &item.shape else {
+                            return None;
+                        };
+                        (face.fill == OSK_GUTTER_BG.gamma_multiply(alpha) && item.clip_rect == clip)
+                            .then(|| face.rect.intersect(item.clip_rect))
+                    })
+                    .collect();
+                assert_eq!(gutters, expected, "wash belongs to the visible moving band");
+                assert!(gutters.iter().all(|r| !r.intersect(panel).is_positive()));
+                if top {
+                    assert!(gutters.iter().all(|r| !r.intersect(field).is_positive()));
+                }
+                let labels: Vec<_> = out
+                    .shapes
+                    .iter()
+                    .filter_map(|item| {
+                        let Shape::Text(text) = &item.shape else {
+                            return None;
+                        };
+                        Some((text, item.clip_rect))
+                    })
+                    .collect();
+                assert!(
+                    labels
+                        .iter()
+                        .all(|(_, label_clip)| visible.contains_rect(*label_clip))
+                );
+                for (label, slot) in edge_labels {
+                    assert!(
+                        labels.iter().any(|(text, label_clip)| {
+                            let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                            text.galley.text() == label
+                                && !text.galley.elided
+                                && ink.is_positive()
+                                && slot.contains_rect(ink)
+                                && label_clip.contains_rect(ink)
+                        }),
+                        "missing or clipped {label} at {scale} in {mode:?}"
+                    );
+                }
+                let has_emoji_chrome = labels.iter().any(|(t, _)| t.galley.text() == "LB");
+                if mode != SteamOskPanelMode::Emoji || remaining == 0.0 {
+                    assert_eq!(has_emoji_chrome, mode == SteamOskPanelMode::Emoji);
+                }
+                if mode != SteamOskPanelMode::WithCandidateBar {
+                    assert!(
+                        labels
+                            .iter()
+                            .all(|(t, _)| !words.contains(&t.galley.text()))
+                    );
+                }
+            }
+        }
+    }
+
 }
 
 #[cfg(test)]

@@ -3209,4 +3209,108 @@ mod tests {
             }
         });
     }
+
+    #[test]
+    fn m56k_activity_reloaded_post_keeps_its_own_receipt_back_and_reading_coordinate() {
+        let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let owner = DetailNavScope {owner: 7, epoch: 3, app: 42, visit: 6,
+            arrived: 0, tab: DetailTab::Activity, language: "english"};
+        let target = DetailActivityTarget {actor: 8, event: Id::new("fake-post-a")};
+        let a = Origin {nav: owner, target, login: 12, snapshot: 21, opened: 1};
+        let b = Origin {target: DetailActivityTarget {event:Id::new("fake-post-b"), ..target},
+            opened:2, ..a};
+        let renewed = Origin {snapshot:22, opened:3, ..a};
+        let later_visit = Origin {nav:DetailNavScope {visit:7,..owner}, opened:4, ..a};
+        assert_ne!(a.focus(), b.focus());
+        assert_ne!(a.screen(), renewed.screen());
+        assert_ne!(a.screen(), later_visit.screen());
+        assert!(!a.same_thread(b) && !a.same_thread(renewed) && !a.same_thread(later_visit));
+        let home = Id::new(("synthetic-home-post-a", 21u64));
+        let row = |id, text: &str| FriendThreadComment {id,author:8,timestamp:9,text:text.into()};
+        let first = [row(7, "Long local reading post")];
+        let receipt = [first[0].clone(),row(42,"Only the current comment")];
+        assert!(can_append(&first,&receipt[1..]));
+        assert!(!can_append(&first,&receipt));
+        let restored_a = painter::history_receipt_focus(a.screen(),Stage::LoadingOlder,1,
+            Stage::Ready,&receipt,true).unwrap();
+        assert_eq!(restored_a,a.screen().with((42_u64,0)));
+        let home_focus = painter::history_receipt_focus(home,Stage::LoadingOlder,1,
+            Stage::Ready,&receipt,true).unwrap();
+        assert_ne!(home_focus, restored_a);
+        assert_eq!(painter::history_receipt_focus(b.screen(),Stage::LoadingOlder,1,
+            Stage::Error,&receipt,true),Some(b.screen().with("heading")));
+        // A late success after a reload cannot shift a different, non-history focus.
+        assert_eq!(painter::history_receipt_focus(renewed.screen(),Stage::LoadingOlder,1,
+            Stage::Ready,&receipt,false),None);
+        assert_ne!(painter::history_receipt_focus(renewed.screen(),Stage::LoadingFirst,0,
+            Stage::Ready,&receipt,true),Some(restored_a));
+        let tab=DetailTab::Activity.id();
+        let mut parent=Scroller::default();
+        parent.pos=130.0; parent.target=144.0;
+        let mut newer=Scroller::default();
+        newer.pos=302.0; newer.target=314.0;
+        let key="synthetic-detail-page";
+        let scroll_key=format!("{key}/page");
+        let b_focus=b.screen().with((42_u64,0));
+        let mut memory=HashMap::from([(key.to_owned(),b_focus)]);
+        let mut scroll=HashMap::from([(scroll_key.clone(),newer)]);
+        // The hidden parent's memory was replaced by another post before A retired.
+        repair_inactive_parent(&mut memory,&mut scroll,key,Some(restored_a),(parent,1.0),
+            Some(a.focus()),tab);
+        assert_eq!(memory.get(key),Some(&b_focus));
+        assert_eq!((scroll[&scroll_key].pos,scroll[&scroll_key].target),(302.0,314.0));
+        // B's actual retirement may restore a matching ancestor, but if its
+        // source vanished it restores the Activity tab, not any other opener.
+        repair_inactive_parent(&mut memory,&mut scroll,key,Some(b_focus),(newer,1.0),None,tab);
+        assert_eq!(memory.get(key),Some(&tab));
+        assert_eq!((scroll[&scroll_key].pos,scroll[&scroll_key].target),(302.0,314.0));
+        let (restored,focus)=parent_view(Some((parent,1.0)),Some(1.5),Some(renewed.focus()),tab);
+        assert_eq!(focus,a.focus());
+        assert_eq!((restored.pos,restored.target),(195.0,216.0));
+        // Real egui wrap measurement gives us a reflowed long-read row.
+        let long="Synthetic long activity content. ".repeat(20);
+        let mut bounds=Vec::new();
+        for (width,scale) in [(400.0,1.0),(230.0,1.5)] {
+            let mut output=ctx.run_ui(RawInput::default(),|ui| {
+                let galley=ui.painter().layout(long.clone(),egui::FontId::proportional(22.0*scale),
+                    egui::Color32::WHITE,width);
+                bounds.push(Rect::from_min_size(pos2(0.0,55.0),galley.size()));
+            });
+            textures.finish(&mut output);
+        }
+        assert!(bounds[1].height()>bounds[0].height());
+        let clip=Rect::from_min_size(pos2(0.0,40.0),vec2(240.0,200.0));
+        let old=ReadingAnchor::observe(42,bounds[0],clip,0.0,0.0,1.0,10).unwrap();
+        let moved=bounds[1].translate(vec2(0.0,45.0));
+        let after_gap=ReadingAnchor::observe(42,moved,clip,0.0,0.0,1.5,12).unwrap();
+        assert!(old.reflow(after_gap,moved,clip,false).is_none(),
+            "late reading geometry cannot cross a retired/reloaded visit");
+        assert!(old.reflow(after_gap,moved,clip,true).is_some(),
+            "an explicit scoped editor return may reflow the same reading row");
+        let other=ReadingAnchor::observe(43,moved,clip,0.0,0.0,1.5,11).unwrap();
+        assert!(old.reflow(other,moved,clip,true).is_none());
+        // A stale keyboard Back paired with controller confirmation must drain
+        // the batch before the next post can accept an independent pad Back.
+        let initial=egui::Event::Key {key:egui::Key::Escape,physical_key:None,
+            pressed:true,repeat:false,modifiers:egui::Modifiers::NONE};
+        let mut original=vec![(Press::B,true)];
+        let mut output=ctx.run_ui(RawInput{events:vec![initial],..Default::default()},|_|{
+            assert_eq!(editor_back_source(&ctx,&mut original),Some(true));
+        });
+        textures.finish(&mut output);
+        let repeated=egui::Event::Key {key:egui::Key::Escape,physical_key:None,
+            pressed:true,repeat:true,modifiers:egui::Modifiers::NONE};
+        let mut presses=vec![(Press::A,false),(Press::B,true)];
+        let mut output=ctx.run_ui(RawInput{events:vec![repeated],..Default::default()},|_|{
+            assert_eq!(editor_back_source(&ctx,&mut presses),None);
+        });
+        textures.finish(&mut output);
+        assert!(presses.is_empty());
+        let mut fresh=vec![(Press::B,false)];
+        let mut output=ctx.run_ui(RawInput::default(),|_|{
+            assert_eq!(editor_back_source(&ctx,&mut fresh),Some(false));
+        });
+        textures.finish(&mut output);
+    }
 }

@@ -1893,6 +1893,72 @@ mod tests {
     }
 
     #[test]
+    fn m56n_invalid_receipt_same_frame_edit_then_back_cannot_spend_another_confirm() {
+        // These words are deliberately not a product/license key. The
+        // existing fixture's custom channel has no activation engine.
+        let (client, mut commands) = fake_client();
+        let mut modal = ActivateProductModal::default();
+        modal.open(7, 10);
+        modal.defer_gap7_osk();
+        assert!(modal.open_deferred_osk(11));
+        *modal.key_mut().unwrap() = "SYNTHETIC-NOT-A-PRODUCT-KEY".into();
+        modal.on_osk_submit();
+        assert!(commands.try_recv().is_err());
+        assert!(modal.submit_with(&client, true, false, 12));
+        assert!(matches!(commands.try_recv(), Ok(client::Command::ActivateKey { key })
+            if key == "SYNTHETIC-NOT-A-PRODUCT-KEY"));
+        assert!(commands.try_recv().is_err());
+
+        // A local test receipt may arrive in the very same input frame.
+        // Retry must retain the error until a real draft edit and must
+        // not make that frame's already consumed activation reusable.
+        let invalid = Err("That key isn't valid".into());
+        modal.on_key_activated(&invalid);
+        assert_eq!(modal.handle_press(Press::A, false, true, false, 12), ModalOutcome::OpenOsk);
+        assert_eq!(modal.session.as_ref().unwrap().result.as_ref(), Some(&invalid));
+        *modal.key_mut().unwrap() = "not a valid key!".into();
+        modal.on_key_edited();
+        modal.on_osk_submit();
+        assert!(modal.session.as_ref().unwrap().result.is_none());
+        assert!(!valid_key_draft(modal.key_mut().unwrap()));
+        assert!(!modal.submit_with(&client, true, false, 12));
+        // Use the same frame as the original command for the re-edited
+        // locally syntax-eligible (still synthetic, not a real key) draft.
+        assert!(modal.open_osk());
+        *modal.key_mut().unwrap() = "SYNTHETIC-REPLACEMENT-NOT-A-KEY".into();
+        modal.on_key_edited();
+        modal.on_osk_submit();
+        for _ in 0..3 {
+            assert_eq!(modal.handle_press(Press::A, true, true, false, 12), ModalOutcome::None);
+            assert!(!modal.submit_with(&client, true, false, 12));
+        }
+        assert!(modal.can_submit(true, false, 13), "only a distinct frame can offer confirm");
+        assert!(commands.try_recv().is_err());
+
+        // The user chooses B instead, not a second submission. Same-frame
+        // Back repetition is still just one layer; even a stale confirm
+        // cannot activate the now-closed keyboard's draft.
+        assert!(modal.open_osk());
+        let batch = [(Press::A, true), (Press::B, false), (Press::A, true)];
+        assert!(modal.close_on_back(&batch, false, 13));
+        assert!(modal.is_open() && !modal.osk_open());
+        assert!(!modal.submit_with(&client, true, false, 13));
+        assert!(modal.close_on_back(&batch, true, 13));
+        assert!(modal.is_open());
+        modal.on_key_activated(&Err("late synthetic failure".into()));
+        assert!(modal.session.as_ref().unwrap().result.is_none());
+        assert!(modal.close_on_back(&batch, false, 14));
+        assert!(!modal.is_open());
+        assert!(!modal.submit_with(&client, true, false, 14));
+        modal.open(8, 15);
+        assert!(modal.field_focused() && !modal.osk_open());
+        assert!(modal.key_mut().unwrap().is_empty());
+        assert!(modal.session.as_ref().unwrap().result.is_none());
+        assert!(!modal.submit_with(&client, true, false, 16));
+        assert!(commands.try_recv().is_err(), "only the original synthetic command reached the fake channel");
+    }
+
+    #[test]
     fn w53_activation_reject_edit_reconnect_keeps_draft_and_requires_fresh_confirm() {
         let (client, mut commands) = fake_client();
         let mut modal = ActivateProductModal::default();

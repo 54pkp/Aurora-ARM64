@@ -1982,4 +1982,83 @@ mod tests {
         assert!(d.prepare(square(), 1.5, &t, Some("guide"), true).is_some());
         assert!(d.prepare(square(), 1.5, &t, Some("guide"), true).is_none());
     }
+
+    #[test]
+    fn m56k_resize_and_translucent_removal_keep_ordered_overlap_and_idle() {
+        fn tile(id: u64, rect: Rect, tint: Color32) -> ClippedPrimitive {
+            let mut mesh = Mesh::with_texture(TextureId::Managed(id));
+            mesh.add_rect_with_uv(
+                rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
+                tint,
+            );
+            ClippedPrimitive { clip_rect: rect, primitive: Primitive::Mesh(mesh) }
+        }
+        fn ids(scene: &[ClippedPrimitive]) -> Vec<TextureId> {
+            scene.iter().map(|p| match &p.primitive {
+                Primitive::Mesh(m) => m.texture_id,
+                _ => panic!("fixture is all meshes"),
+            }).collect()
+        }
+
+        // Distinct translucent pieces overlap; their ordering matters even
+        // with identical extents. The tail lies outside the old viewport.
+        let root = square().remove(0);
+        let overlap = Rect::from_min_max(Pos2::new(10., 8.), Pos2::new(40., 42.));
+        let back = tile(7, overlap, Color32::from_rgba_premultiplied(30, 0, 0, 90));
+        let front = tile(8, overlap, Color32::from_rgba_premultiplied(0, 30, 0, 90));
+        let popup = tile(
+            9,
+            Rect::from_min_max(Pos2::new(25., 12.), Pos2::new(60., 46.)),
+            Color32::from_rgba_premultiplied(0, 0, 30, 90),
+        );
+        let tail = tile(
+            10,
+            Rect::from_min_max(Pos2::new(80., 14.), Pos2::new(88., 34.)),
+            Color32::WHITE,
+        );
+        let ppp = 1.25;
+        let old_size = [96, 64];
+        let new_size = [120, 80];
+        let clean = TexturesDelta::default();
+        let mut d = Damage::default();
+        assert!(viewport_empty_mesh_scissor(&tail, ppp, [96, 64]));
+        assert!(!viewport_empty_mesh_scissor(&tail, ppp, [120, 80]));
+        let old = vec![root.clone(), back.clone(), front.clone(), popup.clone(), tail.clone()];
+        let draw = |d: &mut Damage, scene: &[ClippedPrimitive], size, idle| {
+            d.prepare_sized(scene.to_vec(), ppp, size, &clean, Some("guide"), idle)
+        };
+
+        assert_eq!(ids(&draw(&mut d, &old, old_size, true).unwrap()), ids(&old));
+        for _ in 0..120 {
+            assert!(draw(&mut d, &old, old_size, true).is_none());
+        }
+        assert_eq!(ids(&draw(&mut d, &old, old_size, false).unwrap()), ids(&old));
+        assert!(draw(&mut d, &old, old_size, true).is_none());
+
+        let reversed = vec![root.clone(), front.clone(), back.clone(), popup, tail.clone()];
+        assert_eq!(ids(&draw(&mut d, &reversed, old_size, true).unwrap()), ids(&reversed),
+            "overlapping translucent meshes cannot be compared as an unordered set");
+
+        // One frame both retires the popup and enlarges the viewport. The
+        // retained overlap and newly visible tail must be present in the
+        // returned *full* painter scene; partial submission is not this API.
+        let resized = vec![root, front, back, tail];
+        let submitted = draw(&mut d, &resized, new_size, true)
+            .expect("same-frame resize and removal require a full fallback");
+        assert_eq!(ids(&submitted), ids(&resized));
+        assert!(!ids(&submitted).contains(&TextureId::Managed(9)));
+        assert_eq!(d.last.as_ref().unwrap().bounds, [120, 80]);
+
+        // Configure alone invalidates even a byte-identical next scene.
+        // New dimensions deliberately leave every surviving clip unchanged.
+        let larger = [128, 88];
+        assert_eq!(ids(&draw(&mut d, &resized, larger, true).unwrap()), ids(&resized));
+        let counts = (d.committed_frames, d.suppressed_frames);
+        assert_eq!(counts, (5, 121));
+        for _ in 0..120 {
+            assert!(draw(&mut d, &resized, larger, true).is_none());
+        }
+        assert_eq!((d.committed_frames, d.suppressed_frames), (5, 241));
+    }
 }

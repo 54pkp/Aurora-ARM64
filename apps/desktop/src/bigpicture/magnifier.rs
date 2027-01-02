@@ -1357,4 +1357,104 @@ mod tests {
         assert_eq!(ctx.zoom_factor(), zoom);
         assert_eq!(focus.current, Some(id));
     }
+    #[test]
+    fn m56k_corner_drag_cancel_and_focus_loss_reenter_with_live_geometry() {
+        use super::super::focus::Place;
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        for (corner_index, zoom) in [(0, 1.5), (1, 3.0), (2, 1.5), (3, 3.0)] {
+            let ctx = Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let old_screen = Rect::from_min_size(pos2(19.25, 27.5), vec2(840.0, 480.0));
+            let new_screen = Rect::from_min_size(pos2(43.5, 53.25), vec2(480.0, 650.0));
+            let corners = [old_screen.min + vec2(1.0, 1.0),
+                pos2(old_screen.right() - 1.0, old_screen.top() + 1.0),
+                old_screen.max - vec2(1.0, 1.0),
+                pos2(old_screen.left() + 1.0, old_screen.bottom() - 1.0)];
+            let corner = corners[corner_index];
+            let old_row = Rect::from_center_size(old_screen.center() + vec2(30.0, 35.0), vec2(120.0, 42.0));
+            let new_row = Rect::from_center_size(new_screen.min + vec2(150.0, 440.0), vec2(128.0, 56.0));
+            let old_id = egui::Id::unique("m56k-old-row");
+            let new_id = egui::Id::unique("m56k-new-row");
+            let before = fixture_page();
+            let after = PublicPage { visit: before.visit + 1, route: PublicRoute::Downloads, ..before };
+            let touch = |phase, pos| Event::Touch { device_id: TouchDeviceId(31),
+                id: TouchId(9), phase, pos, force: None };
+            let button = |pressed, pos| Event::PointerButton {
+                pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE
+            };
+            let mut focus = Focus::default();
+            focus.current = Some(old_id);
+            let mut activations = Vec::new();
+            let mut frame = 0u32;
+            let old_zoom = ctx.zoom_factor();
+            let mut run = |screen: Rect, row: Rect, id: egui::Id, page: PublicPage,
+                           events: Vec<Event>, window_focused: bool, reset: bool,
+                           confirm: bool, expected: Option<Pos2>| {
+                let placement = screen.shrink2(vec2(0.0, 58.0));
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(1.0 + f64::from(frame) * 0.2),
+                    focused: window_focused, events, ..Default::default()
+                }, |ui| {
+                    if reset {
+                        focus.clear_page_geometry();
+                        focus.current = Some(id);
+                    }
+                    focus.begin(ui, None, confirm);
+                    let hit = focus.item(ui, id, row, screen, Place::Page);
+                    if hit.activated { activations.push((frame, id)); }
+                    ui.painter().rect_filled(screen, 0.0, Color32::BLACK);
+                    ui.painter().rect_filled(row, 0.0, Color32::WHITE);
+                    let input_before = ui.input(|i| (i.events.clone(), i.raw.events.clone()));
+                    // The full launcher host additionally denies this losing-focus pass.
+                    present(ui.ctx(), screen, placement, &focus, zoom, page);
+                    assert_eq!(ui.input(|i| (i.events.clone(), i.raw.events.clone())), input_before);
+                });
+                textures.finish(&mut output);
+                if let Some(anchor) = expected {
+                    let lens = Lens::new_in(screen, placement, anchor, zoom).unwrap();
+                    assert!(screen.expand(0.02).contains_rect(lens.transform.inverse() * lens.target));
+                    assert!(placement.contains_rect(lens.target));
+                    assert!(!lens.target.contains(anchor));
+                    assert!(output.shapes.iter().any(|s| s.transform_after_tessellation == lens.transform),
+                        "corner {corner_index}, frame {frame}, expected {anchor:?}");
+                    assert!(output.shapes.iter().filter(|s| s.transform_after_tessellation.scaling == zoom)
+                        .all(|s| s.transform_after_tessellation == lens.transform && lens.target.contains_rect(s.clip_rect)));
+                } else {
+                    assert!(output.shapes.iter().all(|s| s.transform_after_tessellation.scaling != zoom),
+                        "corner {corner_index}, frame {frame}: unexpected lens");
+                }
+                assert_eq!(focus.current, Some(id));
+                assert_eq!(ctx.zoom_factor(), old_zoom);
+                frame += 1;
+            };
+            let start = old_row.center();
+            run(old_screen, old_row, old_id, before, vec![], true, false, false, Some(start));
+            run(old_screen, old_row, old_id, before,
+                vec![touch(TouchPhase::Start, start), Event::PointerMoved(start), button(true, start)],
+                true, false, false, Some(start));
+            run(old_screen, old_row, old_id, before,
+                vec![touch(TouchPhase::Move, corner), Event::PointerMoved(corner)],
+                true, false, false, Some(corner));
+            // Native cancellation wins even with projected motion and up.
+            run(old_screen, old_row, old_id, before,
+                vec![touch(TouchPhase::Cancel, corner), Event::PointerMoved(corner), button(false, corner)],
+                true, false, false, Some(start));
+            run(old_screen, old_row, old_id, before,
+                vec![touch(TouchPhase::Start, corner), Event::PointerMoved(corner), button(true, corner)],
+                true, false, false, Some(corner));
+            run(old_screen, old_row, old_id, before, vec![Event::WindowFocused(false), Event::PointerMoved(corner)],
+                false, false, false, None);
+            // A new page, extent and focus cannot acquire the retired old
+            // contact even when its projected up lands on a live row.
+            let returned = new_row.center();
+            let late_up = returned + vec2(18.0, 11.0);
+            run(new_screen, new_row, new_id, after,
+                vec![Event::WindowFocused(true), touch(TouchPhase::Cancel, late_up),
+                    Event::PointerMoved(late_up), button(false, late_up)], true, true, false, Some(returned));
+            run(new_screen, new_row, new_id, after, vec![], true, false, false, Some(returned));
+            run(new_screen, new_row, new_id, after, vec![], true, false, true, Some(returned));
+            assert_eq!(activations, [(8, new_id)], "corner {corner_index}");
+        }
+    }
 }

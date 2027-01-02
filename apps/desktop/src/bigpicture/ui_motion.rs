@@ -274,8 +274,8 @@ fn rect_is_finite(rect: Rect) -> bool {
 
 /// A wake belongs to focus motion only if its remaining ink can reach the
 /// painter's actual clip. The bounded focus glide interpolates between the
-/// current rectangle and the current target without overshoot. Include both
-/// ends (not just this sample) so a glide entering the clip will still paint.
+/// current rectangle and the current target without overshoot. Consider the
+/// remaining sweep so a glide entering the clip will still paint.
 /// The caller supplies the outer stroke/feather extent of its real painter.
 pub(super) fn focus_motion_may_reach_clip(
     current: Rect, target: Option<Rect>, clip: Rect, outset: f32,
@@ -294,7 +294,45 @@ pub(super) fn focus_motion_may_reach_clip(
         return true;
     }
     let swept = target.map_or(current, |target| current.union(target)).expand(outset);
-    !rect_is_finite(swept) || swept.intersects(clip)
+    if !rect_is_finite(swept) {
+        return true;
+    }
+    if !swept.intersects(clip) {
+        return false;
+    }
+    let Some(target) = target else {
+        return true;
+    };
+    if current.is_negative() || target.is_negative() || !rect_is_finite(clip) {
+        return true;
+    }
+
+    // The bounding box can cover a corner that a diagonal glide never visits.
+    // Each edge is linear in the same eased progress. Narrow its intersecting
+    // progress interval against all four clip edges, including the ink outset.
+    // Round outwards to leave room for the f32 pose and painter arithmetic.
+    let mut enter = 0.0_f64;
+    let mut leave = 1.0_f64;
+    for (from, to, edge, side) in [
+        (current.min.x, target.min.x, clip.max.x, 1.0),
+        (current.max.x, target.max.x, clip.min.x, -1.0),
+        (current.min.y, target.min.y, clip.max.y, 1.0),
+        (current.max.y, target.max.y, clip.min.y, -1.0),
+    ] {
+        let span = from.abs().max(to.abs()).max(edge.abs()).max(outset).max(1.0);
+        let slack = f64::from(outset) + 8.0 * f64::from(f32::EPSILON) * f64::from(span);
+        let gap = |value| side * (f64::from(value) - f64::from(edge)) - slack;
+        let (from, to) = (gap(from), gap(to));
+        if from > 0.0 {
+            if to > 0.0 {
+                return false;
+            }
+            enter = enter.max(from / (from - to));
+        } else if to > 0.0 {
+            leave = leave.min(from / (from - to));
+        }
+    }
+    enter <= leave
 }
 
 #[inline]
@@ -1698,4 +1736,90 @@ mod tests {
         assert_eq!(snapped.outline_alpha, 0.6);
         assert_eq!(snapped.flash_alpha, 0.0);
     }
+
+    #[test]
+    fn m56k_off_clip_diagonal_reversals_do_not_repaint_the_enclosing_corner() {
+        use std::time::Duration;
+
+        let clip = Rect::from_min_max(pos2(155.0, 155.0), pos2(185.0, 185.0));
+        let box_at = |x, y| Rect::from_min_size(pos2(x, y), vec2(15.0, 15.0));
+        let a = box_at(32.0, 153.0);
+        let b = box_at(153.0, 32.0);
+        let c = box_at(162.0, 161.0);
+        let outset = 26.0;
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut glide = FocusRectSpring::new();
+        glide.set_target(a, false);
+        let mut time = 2.0;
+        let mut frame = |gap: f64, next, reduced| {
+            time += gap;
+            let mut sample = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    predicted_dt: 1.0 / 120.0,
+                    ..Default::default()
+                },
+                |ui| {
+                    if let Some(next) = next {
+                        glide.set_target(next, reduced);
+                    }
+                    let dt = ui.input(|i| (i.stable_dt, i.unstable_dt));
+                    let rect = glide.advance_frame(dt.0, dt.1, reduced).unwrap();
+                    let wake = glide.is_animating()
+                        && focus_motion_may_reach_clip(rect, glide.target(), clip, outset);
+                    if wake {
+                        ui.ctx().request_repaint();
+                    }
+                    sample = Some((rect, wake, glide.is_animating()));
+                },
+            );
+            textures.finish(&mut output);
+            let repaint = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            (sample.unwrap(), repaint)
+        };
+
+        // Consume bootstrap; no focus animation or competing repaint is armed.
+        for _ in 0..3 {
+            frame(1.0 / 120.0, None, false);
+        }
+        for (i, target) in [b, a, b, a].into_iter().enumerate() {
+            let ((rect, wake, moving), repaint) = frame(1.0 / 120.0, Some(target), false);
+            assert!(moving);
+            assert!(!rect.expand(outset).intersects(clip));
+            if i == 0 {
+                assert!(rect.union(target).expand(outset).intersects(clip));
+            }
+            assert!(!wake, "the bounding corner is not on the diagonal sweep");
+            assert_eq!(repaint, Duration::MAX);
+        }
+
+        // A newly reachable retarget uses a fresh clock, then the active old
+        // segment caps a synthetic resume gap without reopening a settled pose.
+        let ((rect, wake, moving), _) = frame(3_600.0, Some(c), false);
+        assert!(wake && moving && rect != c);
+        let ((rect, wake, moving), _) = frame(3_600.0, None, false);
+        assert!(wake && moving && rect != c);
+        assert_eq!(frame(0.001, None, true).0, (c, false, false));
+        assert_eq!(frame(0.001, None, false).0, (c, false, false));
+    }
+
+    #[test]
+    fn m56k_swept_clip_keeps_crossings_resized_edges_and_stroke_touches() {
+        let clip = Rect::from_min_max(pos2(100.0, 100.0), pos2(140.0, 140.0));
+        let left = Rect::from_min_max(pos2(40.0, 82.0), pos2(60.0, 92.0));
+        let right = Rect::from_min_max(pos2(180.0, 74.0), pos2(191.0, 92.0));
+        assert!(!left.expand(8.0).intersects(clip));
+        assert!(!right.expand(8.0).intersects(clip));
+        // Both endpoints are off-clip; only the stroke can touch at midflight.
+        assert!(focus_motion_may_reach_clip(left, Some(right), clip, 8.0));
+        assert!(focus_motion_may_reach_clip(right, Some(left), clip, 8.0));
+        assert!(!focus_motion_may_reach_clip(left, Some(right), clip, 7.5));
+        // A current visible rectangle remains eligible while leaving the clip.
+        let inside = Rect::from_min_max(pos2(118.0, 123.0), pos2(125.0, 127.0));
+        assert!(focus_motion_may_reach_clip(inside, Some(right), clip, 0.0));
+        assert!(!focus_motion_may_reach_clip(inside, None, Rect::NOTHING, 0.0));
+    }
+
 }

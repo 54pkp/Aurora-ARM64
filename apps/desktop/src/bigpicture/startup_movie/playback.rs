@@ -212,11 +212,18 @@ impl Movie {
     pub(super) fn has_presented_frame(&self) -> bool { self.output.ever_painted }
 
     pub(super) fn silence(&mut self) {
+        // Retire the probe at the explicit stop boundary, not later when the
+        // surrounding Attempt happens to drop. A late probe cannot wake ROOT
+        // while this attempt is already being disposed.
+        self.probe = None;
         if let Some(player) = self.player.as_mut() { player.set_muted(true); }
         if let LocalState::Active { lease, allowed, .. } = &self.local {
             allowed.store(false, Ordering::Release);
             lease.cancel();
         }
+        // Explicit retirement and Drop use the same idempotent resource release.
+        self.player = None;
+        self.local = LocalState::None;
     }
 
     pub(super) fn rejected_local(&self) -> bool { self.rejected_local }
@@ -228,19 +235,32 @@ impl Movie {
     /// Audio follows the live cover paint, not the worker's first decoded frame.
     /// A retained texture from a previous paint is not an audible presentation.
     pub(super) fn finish_paint(&mut self, painted: bool, muted: bool, now: Instant) {
-        if painted {
-            self.clock.last.get_or_insert((now, -1.0));
-            if let LocalState::Active { lease, started_play, .. } = &mut self.local
-                && let Some(player) = self.player.as_mut()
-                && let Some(frame) = player.local_decoded_frame()
-                && lease.mark_view_frame(&frame)
-                && !*started_play
-            {
-                player.play();
-                *started_play = true;
+        let local_receipt = match &mut self.local {
+            LocalState::None => None,
+            LocalState::Active { lease, started_play, .. } => {
+                let verified = painted && self.player.as_mut().is_some_and(|player| {
+                    let Some(frame) = player.local_decoded_frame() else { return false; };
+                    if !lease.mark_view_frame(&frame) { return false; }
+                    if !*started_play {
+                        player.play();
+                        *started_play = true;
+                    }
+                    true
+                });
+                Some(verified)
             }
+        };
+        self.record_cover_submission(painted, local_receipt, muted, now);
+    }
+
+    fn record_cover_submission(&mut self, painted: bool, local_receipt: Option<bool>, muted: bool, now: Instant) {
+        // A local lease/epoch may expire after texture() but before the paint
+        // receipt. Geometry alone is not an authorized first frame in that case.
+        let submitted = painted && local_receipt.unwrap_or(true);
+        if submitted {
+            self.clock.last.get_or_insert((now, -1.0));
         }
-        self.output.submit(painted, muted, |mute| {
+        self.output.submit(submitted, muted, |mute| {
             if let Some(player) = self.player.as_mut() { player.set_muted(mute); }
         });
     }
@@ -1067,4 +1087,55 @@ mod tests {
             assert!(source(rejected).is_none(), "must reject unanchored startup movie URL: {rejected}");
         }
     }
+    #[test]
+    fn m56k_explicit_stop_disconnects_probe_before_drop_and_keeps_successor_cold() {
+        for queued in [false, true] {
+            let (mut old, tx) = Movie::pending_fixture();
+            let wakes = std::cell::Cell::new(0);
+            if queued { tx.try_send(true).unwrap(); }
+            old.silence();
+            assert!(old.probe.is_none());
+            assert!(old.texture().is_none());
+            assert!(matches!(old.local, LocalState::None));
+            // Test before the destructor (the runtime calls silence explicitly).
+            publish_probe_result(tx, false, || wakes.set(wakes.get() + 1));
+            assert_eq!(wakes.get(), 0);
+            old.silence();
+            let (mut fresh, fresh_tx) = Movie::pending_fixture();
+            drop(old);
+            assert_eq!(fresh.take_probe(), None);
+            assert!(!fresh.has_presented_frame());
+            publish_probe_result(fresh_tx, true, || wakes.set(wakes.get() + 1));
+            assert_eq!(wakes.get(), 1);
+            assert_eq!(fresh.take_probe(), Some(true));
+        }
+    }
+
+    #[test]
+    fn m56k_denied_local_paint_receipt_cannot_promote_first_frame_or_restart_budget() {
+        let now = Instant::now();
+        let mut movie = Movie::synthetic(false);
+        // The painter has a valid rectangle, but the local decoder can
+        // revoke the lease or discard this epoch before mark_view_frame.
+        movie.record_cover_submission(true, Some(false), false, now);
+        assert!(!movie.has_presented_frame());
+        assert_eq!(movie.stall_remaining(now), None);
+        assert!(matches!(movie.sample(video::Status::Ended, true, None, now), Progress::Failed));
+        // A fresh verified local paint supplies the only positive proof.
+        let mut fresh = Movie::synthetic(false);
+        fresh.record_cover_submission(true, Some(true), false, now);
+        assert!(fresh.has_presented_frame());
+        assert_eq!(fresh.stall_remaining(now), Some(super::super::LOAD_LIMIT));
+        // A previously presented attempt retains its historic receipt.
+        // Loss of the current frame must not extend its clock/budget.
+        fresh.record_cover_submission(true, Some(false), false, now + Duration::from_secs(1));
+        assert_eq!(fresh.stall_remaining(now + Duration::from_secs(1)), Some(super::super::LOAD_LIMIT - Duration::from_secs(1)));
+        assert!(matches!(fresh.sample(video::Status::Failed, true, None, now), Progress::Failed));
+        assert!(fresh.has_presented_frame());
+        // Remote/synthetic paint retains the existing behavior.
+        let mut remote = Movie::synthetic(false);
+        remote.record_cover_submission(true, None, false, now);
+        assert!(remote.has_presented_frame());
+    }
+
 }
