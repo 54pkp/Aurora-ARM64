@@ -2972,6 +2972,7 @@ fn header_bluetooth_reading(bluetooth: HeaderBluetooth) -> Option<String> {
     let state = match bluetooth {
         HeaderBluetooth::Powered => t!("On"),
         HeaderBluetooth::Connected => t!("Connected"),
+        HeaderBluetooth::Unknown => t!("Unknown"),
         HeaderBluetooth::Hidden => return None,
     };
     Some(format!("{} · {state}", t!("Bluetooth")))
@@ -3374,8 +3375,11 @@ fn draw_top_bar_with_clock(
     let bluetooth = if f.app.demo {
         HeaderBluetooth::Hidden
     } else {
-        let (powered,connected)=bp.sys_status.header_bluetooth_readback();
-        HeaderBluetooth::from_probe(powered,connected)
+        let readback=bp.sys_status.bluetooth_readback();
+        let (_,connected)=bp.sys_status.header_bluetooth_readback();
+        // The snapshot is already freshness-filtered. Do not retain the old
+        // positive state during withdrawal, or translate Unknown into Off.
+        HeaderBluetooth::from_observation(readback.checked(),readback.unavailable(),connected)
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let bluetooth = HeaderBluetooth::Hidden;
@@ -11016,6 +11020,111 @@ mod tests {
                     }
                 }
             });
+        }
+    }
+
+
+    #[test]
+    fn m53p_bluetooth_unknown_keeps_a_neutral_current_lane_without_reviving_old_link() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        for (width, dpr) in [(600.0, 1.0), (720.0, 1.42), (1353.5, 1.5)] {
+            for factor in [1.0, 1.5] {
+                let screen = Rect::from_min_size(pos2(9.0, 5.0), vec2(width, 540.0));
+                let scale=1.42;
+                let mut known_cells = None;
+                for (power, unavailable, connected, expected) in [
+                    (Some(true), false, true, HeaderBluetooth::Connected),
+                    (None, false, true, HeaderBluetooth::Unknown),
+                    (None, false, false, HeaderBluetooth::Unknown),
+                    (Some(true), false, false, HeaderBluetooth::Powered),
+                    (Some(false), false, true, HeaderBluetooth::Hidden),
+                    (None, true, true, HeaderBluetooth::Hidden),
+                    (Some(true), false, true, HeaderBluetooth::Connected),
+                ] {
+                    let state=HeaderBluetooth::from_observation(power, unavailable, connected);
+                    assert_eq!(state,expected);
+                    let mut raw=egui::RawInput{screen_rect:Some(screen),focused:true,..Default::default()};
+                    raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point=Some(dpr);
+                    let mut observed=None;
+                    let mut out=ctx.run_ui(raw,|ui|{
+                        ui.set_clip_rect(screen);
+                        let p=ui.painter();
+                        let height=header_height_with_text(screen,scale,factor);
+                        let unit=re5_header_nominal_unit(scale,height)*factor;
+                        let ink_width=|label:&str,font:FontId| {
+                            primitives::chrome_galley_bounds(&p.layout_no_wrap(label.into(),font,SpPalette::HIGH_EMPHASIS)).width()
+                        };
+                        let clock="vendredi 1 janvier · 23:59";
+                        let reason="Synthetic offline";
+                        let flags=Re5Indicators{settings:true,bell:true,bluetooth:state.is_visible(),battery:true,avatar:true,..Default::default()};
+                        let layout=re5_header_layout_with_text(screen,scale,Re5Left::Icon,flags,true,
+                            Some(ink_width(reason,header_reason_font(unit,height))+20.0*unit),
+                            Re5Activity{clock_ink_width:Some(ink_width(clock,w::font_medium(16.0*unit))),..Default::default()},
+                            Re5TextSizing{factor,battery_ink_width:Some(ink_width("67%",w::font_medium(14.0*unit))),download_ink_width:None});
+                        let live=layout.live.unwrap();
+                        let mut cells=vec![layout.search_rect,live.reason.unwrap(),live.settings.unwrap(),layout.bell_rect];
+                        cells.extend(layout.bt_rect);
+                        cells.extend([layout.wifi_rect,layout.battery_rect.unwrap(),layout.clock_rect,live.avatar_hit.unwrap()]);
+                        assert!(cells.iter().all(|r| r.is_positive() && layout.bar_rect.contains_rect(*r)));
+                        assert!(cells.windows(2).all(|r|r[0].right()<=r[1].left()));
+                        let label=header_bluetooth_reading(state);
+                        assert_eq!(label.is_some(),state.is_visible());
+                        let paint=TopBarState{bg_opacity:0.0,opaque:false,page_title:None,search_focused:false,
+                            home_edge_search:false,search_placeholder:"",download_summary:None,download_focused:false,
+                            unread_notifications:3,bell_focused:false,recording:HeaderRecording::Stopped,
+                            bluetooth:state,wifi_strength:Some(0),battery_percent:Some(67),battery_charging:false,
+                            clock_text:clock,avatar_initials:"",presence:UserPresence::Offline,avatar_focused:false,skip_avatar_fill:true};
+                        paint_top_bar_with_radio_and_full(p,&layout,&paint,Some(PageChrome::Home),None,HeaderWifi::Disconnected,false);
+                        let offline=paint_steam_connection_reason(p,&layout,reason).unwrap();
+                        assert!(live.reason.unwrap().contains_rect(offline));
+                        if let Some(bt)=layout.bt_rect {
+                            let expected_label=match expected {
+                                HeaderBluetooth::Connected=>t!("Connected"),
+                                HeaderBluetooth::Powered=>t!("On"),
+                                HeaderBluetooth::Unknown=>t!("Unknown"),
+                                HeaderBluetooth::Hidden=>unreachable!(),
+                            };
+                            assert_eq!(label.as_deref(),Some(format!("{} · {expected_label}",t!("Bluetooth")).as_str()));
+                            let passive=expose_passive_header_status(ui,layout.bar_rect,bt,"m53p-bt-current",label.as_deref().unwrap()).unwrap();
+                            assert!(!passive.sense.senses_click() && !passive.sense.is_focusable());
+                            let clip=ui.clip_rect();
+                            ui.set_clip_rect(Rect::from_min_max(bt.min,pos2(bt.left()+0.2/dpr,bt.bottom())));
+                            assert!(expose_passive_header_status(ui,layout.bar_rect,bt,"m53p-bt-clipped",label.as_deref().unwrap()).is_none());
+                            ui.set_clip_rect(clip);
+                            let positions=(layout.bell_rect,bt,layout.wifi_rect,layout.battery_rect.unwrap(),layout.clock_rect);
+                            if let Some(known)=known_cells {assert_eq!(positions,known);}
+                            else {known_cells=Some(positions);}
+                        } else {assert_eq!(expected,HeaderBluetooth::Hidden);}
+                        observed=Some(layout);
+                    });
+                    textures.with_frame(&mut out,|_,out|{
+                        let layout=observed.unwrap();
+                        let shapes=|r:Rect|out.shapes.iter().filter(move |s|r.contains_rect(s.clip_rect));
+                        assert!(shapes(layout.bell_rect).any(|s|matches!(&s.shape,egui::Shape::Circle(c)if c.fill==SpPalette::BLUE_8)));
+                        assert!(shapes(layout.wifi_rect).any(|s|matches!(&s.shape,egui::Shape::LineSegment{stroke,..}if stroke.color==SpPalette::DESTRUCTIVE_RED)));
+                        assert!(shapes(layout.battery_rect.unwrap()).any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()=="67%")));
+                        let clock_shape=shapes(layout.clock_rect).find(|s| matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()=="vendredi 1 janvier · 23:59")).expect("complete long clock reading");
+                        assert!(layout.clock_rect.expand(0.1).contains_rect(clock_shape.shape.visual_bounding_rect()));
+                        if let Some(bt)=layout.bt_rect {
+                            let want=match expected {
+                                HeaderBluetooth::Connected=>SpPalette::HIGH_EMPHASIS,
+                                HeaderBluetooth::Powered=>SpPalette::FIELD_LABEL,
+                                HeaderBluetooth::Unknown=>WIFI_UNLIT_INK,
+                                HeaderBluetooth::Hidden=>unreachable!(),
+                            };
+                            let lines:Vec<_>=shapes(bt).filter_map(|s|match &s.shape {
+                                egui::Shape::LineSegment{points,stroke}=>Some((points,stroke)),_=>None
+                            }).collect();
+                            assert_eq!(lines.len(),5);
+                            assert!(lines.iter().all(|(p,s)|s.color==want && p.iter().all(|pt|bt.contains(*pt))));
+                        } else {
+                            assert_eq!(state,HeaderBluetooth::Hidden);
+                        }
+                    });
+                }
+            }
         }
     }
 

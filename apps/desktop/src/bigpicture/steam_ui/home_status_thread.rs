@@ -995,3 +995,22 @@ fn w53_m47f_home_long_thread_retains_reading_focus_across_receipt_and_reopen() {
     assert_eq!(closed_again.0, Some(next_visit.with("heading")));
     assert!(!closed_again.3 && !closed_again.4 && closed_again.2.is_none());
 }
+
+
+#[cfg(test)]
+#[test]
+fn m53h_shared_comment_rows_do_not_share_history_return_focus_across_visits() {
+    let a=Id::new(("synthetic-home-reader",7u64,1u64));
+    let b=Id::new(("synthetic-detail-reader",7u64,1u64));
+    let rows=[
+        FriendThreadComment{id:7,author:1,timestamp:3,text:"first".into()},
+        FriendThreadComment{id:42,author:1,timestamp:3,text:"same timestamp".into()},
+    ];
+    assert_ne!(history_anchor(a), history_anchor(b));
+    let focus=|scope|history_receipt_focus(scope,Stage::LoadingOlder,1,Stage::Ready,&rows,true);
+    assert_eq!(focus(a),Some(a.with((42u64,0))));
+    assert_eq!(focus(b),Some(b.with((42u64,0))));
+    assert_ne!(focus(a),focus(b));
+    assert_eq!(history_receipt_focus(b,Stage::LoadingOlder,1,Stage::Changed,&rows,true),Some(b.with("heading")));
+    assert_eq!(history_receipt_focus(b,Stage::LoadingOlder,1,Stage::Ready,&rows,false),None);
+}

@@ -4151,10 +4151,14 @@ fn overflow_home_tabs(
         .and_then(|id| tabs.iter().position(|t| t.id == id));
     let anchor = owner.unwrap_or(active);
     let state = ui.make_persistent_id("home-lower-tabs-horizontal-offset");
-    let (old, prev, old_w) = ui
+    let frame = ui.ctx().cumulative_frame_nr();
+    let (old, prev, old_w, old_widths, old_frame) = ui
         .ctx()
-        .data(|d| d.get_temp::<(f32, usize, f32)>(state))
-        .unwrap_or((0., usize::MAX, 0.));
+        .data(|d| d.get_temp::<(f32, usize, f32, Vec<f32>, u64)>(state))
+        .unwrap_or((0., usize::MAX, 0., Vec::new(), frame));
+    let layout_changed = old_widths.len() != widths.len()
+        || old_widths.iter().zip(&widths).any(|(a, b)| (a - b).abs() > 0.01);
+    let returned = frame.saturating_sub(old_frame) > 1;
     let visible = row.intersect(clip).intersect(ui.clip_rect());
     let wheel = ui.input(|i| {
         if ui.is_enabled() && i.pointer.hover_pos().is_some_and(|p| visible.contains(p)) {
@@ -4163,11 +4167,14 @@ fn overflow_home_tabs(
             0.
         }
     });
-    let reveal =
-        anchor != prev || (old_w - room).abs() > 0.01 || (owner.is_some() && !focus.by_pointer);
-    let (cells, offset) = home_tab_flow::layout(room, &widths, gap, anchor, old - wheel, reveal)?;
+    let reveal = anchor != prev || (old_w - room).abs() > 0.01
+        || layout_changed || returned || (owner.is_some() && !focus.by_pointer);
+    let Some((cells, offset)) = home_tab_flow::layout(room, &widths, gap, anchor, old - wheel, reveal) else {
+        ui.ctx().data_mut(|d| { d.remove::<(f32, usize, f32, Vec<f32>, u64)>(state); });
+        return None;
+    };
     ui.ctx()
-        .data_mut(|d| d.insert_temp(state, (offset, anchor, room)));
+        .data_mut(|d| d.insert_temp(state, (offset, anchor, room, widths, frame)));
     let start = row.center().x - room * 0.5;
     let visible = visible.intersect(Rect::from_min_max(
         pos2(start, row.top()),
@@ -4181,7 +4188,9 @@ fn overflow_home_tabs(
             activated = Some(i);
         }
         if let Some(r) = hit.response {
-            r.on_hover_text(tab.label);
+            // The compact lane may need to elide an exceptionally long count.
+            // Its hover text always preserves the current exact data.
+            r.on_hover_text(&labels[i]);
         }
         let cell = visible.intersect(target);
         if !cell.is_positive() {
@@ -4219,7 +4228,36 @@ fn overflow_home_tabs(
         // Layout constrains advance, not the glyph mesh. Keep the same
         // hit cell, but never let an elided glyph paint into the dot lane.
         let label_left = target.left() + pad;
-        let label_right = target.right() - pad - dot;
+        let mut label_right = target.right() - pad - dot;
+        if let Some(n) = tab.count.filter(|&n| n > 0) {
+            // A long localized label must not consume the live count's lane.
+            // In overflow the real count has a compact pill, with its own
+            // clip and exact hover value even when the entire count cannot fit.
+            let count = n.to_string();
+            let count_font = w::font_bold(14.0 * s);
+            let available = (label_right - label_left).max(0.0);
+            let separation = (4.0 * s).min(available * 0.1);
+            let count_pad = (4.0 * s).min(available * 0.1);
+            let label_min = (12.0 * s).min(available * 0.25);
+            let count_w = (paint::text_width(p, &count, count_font.clone()) + 2.0 * count_pad)
+                .min((available - separation - label_min).max(0.0));
+            if count_w > 2.0 * count_pad {
+                let badge = Rect::from_min_max(
+                    pos2(label_right - count_w, target.center().y - (11.0 * s).min(target.height() * 0.5)),
+                    pos2(label_right, target.center().y + (11.0 * s).min(target.height() * 0.5)),
+                );
+                let badge_ink = if hit.focused { Color32::WHITE } else { Color32::from_rgb(187, 190, 193) };
+                let badge_bg = if hit.focused { SpPalette::PLAY_GREEN } else { Color32::from_rgb(29, 86, 50) };
+                painter.rect_filled(badge, primitives::corner_radius(badge.height() * 0.5), badge_bg);
+                let count_box = badge.shrink2(vec2(count_pad, 0.0));
+                let count_clip = cell.intersect(count_box);
+                if count_clip.is_positive() {
+                    paint::line(&painter.with_clip_rect(count_clip), count_box.left_center(),
+                        Align2::LEFT_CENTER, &count, count_font, badge_ink, count_box.width());
+                }
+                label_right = badge.left() - separation;
+            }
+        }
         let label_clip = cell.intersect(Rect::from_min_max(
             target.min, pos2(label_right, target.bottom()),
         ));
@@ -4228,7 +4266,7 @@ fn overflow_home_tabs(
                 &painter.with_clip_rect(label_clip),
                 pos2(label_left, target.center().y),
                 Align2::LEFT_CENTER,
-                &labels[i],
+                tab.label,
                 font.clone(),
                 ink,
                 label_right - label_left,
@@ -15440,6 +15478,193 @@ mod tests {
         }).expect("the visible title was painted");
         assert!(text.galley.elided && text.galley.rows.len()==1);
         assert!(clip.contains_rect(Rect::from_min_size(text.pos,text.galley.size())));
+    }
+
+
+    #[test]
+    fn m53p_compact_home_friends_count_retains_separate_ink_and_hit_target() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut focus = Focus::default();
+        let row = Rect::from_min_size(pos2(30., 30.), vec2(180., 54.));
+        let tabs = [
+            SpTabItem { id: Id::new("m53p-news"), label: "Latest news updates", count: None, unread_dot: true },
+            SpTabItem { id: Id::new("m53p-friends"), label: "Friends who are playing these games", count: Some(1240), unread_dot: false },
+            SpTabItem { id: Id::new("m53p-rec"), label: "Recommended games", count: None, unread_dot: false },
+        ];
+        let mut action = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(row.expand(20.)), focused: true,..Default::default() }, |ui| {
+            focus.current = Some(tabs[1].id);
+            focus.begin(ui,None,true);
+            action = overflow_home_tabs(ui,&mut focus,row,row,&tabs,0,1.,0.,None).flatten();
+            assert!(tabs.iter().all(|tab| focus.exists(tab.id)));
+        });
+        textures.finish(&mut out);
+        assert_eq!(action,Some(1));
+        let actual = ctx.read_response(tabs[1].id).expect("existing Friends target").rect;
+        assert!(row.expand(0.01).contains_rect(actual));
+        let mut count = None;
+        let mut label = None;
+        for item in &out.shapes {
+            if let egui::Shape::Text(t) = &item.shape {
+                if t.galley.job.text == "1240" {
+                    assert!(!t.galley.elided, "full live count fits in compact lane");
+                    count = Some((t.pos, t.galley.size(),item.clip_rect));
+                } else if t.galley.job.text == tabs[1].label {
+                    label = Some((t.pos,t.galley.size(),item.clip_rect));
+                }
+            }
+        }
+        let (p, size, clip) = count.expect("separate live count even when translated tab is too long");
+        let (lp, ls, lc) = label.expect("independent label");
+        assert!(clip.contains_rect(Rect::from_min_size(p,size)));
+        assert!(lc.contains_rect(Rect::from_min_size(lp,ls)));
+        assert!(lc.right() < clip.left());
+        assert!(actual.contains_rect(Rect::from_min_size(p,size)));
+    }
+
+    #[test]
+    fn m53p_home_tab_badge_reflow_reveals_same_pointer_owned_tab_and_fresh_pad_handoff() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut focus = Focus::default();
+        let row=Rect::from_min_size(pos2(30.,30.),vec2(285.,54.));
+        let ids = [Id::new("m53p-reflow-news"), Id::new("m53p-reflow-friends"), Id::new("m53p-reflow-rec")];
+        let mut current = |count: Option<usize>, unread, choice, confirm, pointer_owned, time| {
+            let tabs = [
+                SpTabItem { id: ids[0], label:"Latest news",count:None,unread_dot:unread },
+                SpTabItem { id: ids[1], label:"Friends",count,unread_dot:false },
+                SpTabItem { id: ids[2], label:"Recommended experiences",count:None,unread_dot:false },
+            ];
+            let mut act = None;
+            let mut result = Rect::NOTHING;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect:Some(row.expand(20.)),time:Some(time),focused:true,..Default::default() }, |ui| {
+                focus.current=Some(ids[choice]);
+                focus.begin(ui,None,confirm);
+                focus.by_pointer=pointer_owned;
+                act=overflow_home_tabs(ui,&mut focus,row,row,&tabs,0,1.,0.,None).flatten();
+                result=focus.focused().expect("same logical focus").0;
+                assert!(tabs.iter().all(|tab| focus.exists(tab.id)));
+            });
+            textures.finish(&mut out);
+            (result,act)
+        };
+        let (before,_) = current(Some(9),false,2,false,true,1.0);
+        assert!(row.expand(0.01).contains_rect(before));
+        let (after,_) = current(Some(12345),true,2,false,true,1.1);
+        assert!(row.expand(0.01).contains_rect(after),"badge growth must keep the same current focus visible: {after:?}");
+        let (next,act)=current(Some(12345),true,1,true,false,1.2);
+        assert!(row.expand(0.01).contains_rect(next));
+        assert_eq!(act,Some(1));
+        let (back,act)=current(None,false,2,true,false,1.3);
+        assert!(row.expand(0.01).contains_rect(back));
+        assert_eq!(act,Some(2));
+    }
+
+
+    #[test]
+    fn m53p_compact_home_tab_click_and_vertical_handoff_use_live_cells() {
+        use crate::bigpicture::focus::Dir;
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut focus = Focus::default();
+        let row = Rect::from_min_size(pos2(30., 80.), vec2(210., 54.));
+        let above = Rect::from_min_size(pos2(30., 15.),vec2(210., 44.));
+        let below = Rect::from_min_size(pos2(30., 155.),vec2(210., 44.));
+        let above_id = Id::unique("m53p-above");
+        let below_id = Id::unique("m53p-below");
+        let ids = [Id::unique("m53p-click-news"), Id::unique("m53p-click-friends"), Id::unique("m53p-click-rec")];
+        focus.current=Some(ids[1]);
+        let mut t = 1.0;
+        let mut frame = |count:Option<usize>, unread:bool, dir, events:Vec<egui::Event>| {
+            let tabs = [
+                SpTabItem {id:ids[0],label:"Latest news updates",count:None,unread_dot:unread},
+                SpTabItem {id:ids[1],label:"Friends with a long translated label",count,unread_dot:false},
+                SpTabItem {id:ids[2],label:"Recommended games",count:None,unread_dot:false},
+            ];
+            let mut act=None;
+            let mut current=None;
+            t+=0.1;
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(row.union(above).union(below).expand(10.)),time:Some(t),focused:true,events,..Default::default()},|ui|{
+                focus.begin(ui,dir,false);
+                focus.item(ui,above_id,above,above,Place::Page);
+                act=overflow_home_tabs(ui,&mut focus,row,row,&tabs,1,1.,0.,None).flatten();
+                focus.item(ui,below_id,below,below,Place::Page);
+                focus.end(&[ids[1]],below_id);
+                current=focus.current;
+            });
+            textures.finish(&mut out);
+            let badge=out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Rect(r) if
+                r.fill==SpPalette::PLAY_GREEN || r.fill==Color32::from_rgb(29,86,50)));
+            let digit=out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.job.text=="1240"));
+            (act,current,badge,digit,ctx.read_response(ids[1]).expect("Friends click target").rect)
+        };
+        let (_,cur,badge,digit,rect)=frame(Some(1240),true,None,vec![]);
+        assert_eq!(cur,Some(ids[1]));
+        assert!(badge && digit);
+        assert!(row.contains_rect(rect));
+        let p=rect.center();
+        let button=|pressed|egui::Event::PointerButton {pos:p,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+        frame(Some(1240),true,None,vec![egui::Event::PointerMoved(p)]);
+        assert_eq!(frame(Some(1240),true,None,vec![button(true)]).0,None);
+        assert_eq!(frame(Some(1240),true,None,vec![button(false)]).0,Some(1));
+        let (_,cur,badge,digit,_)=frame(None,false,Some(Dir::Up),vec![egui::Event::PointerGone]);
+        assert_eq!(cur,Some(above_id));
+        assert!(!badge && !digit, "unknown/absent count must not persist");
+        let (_,cur,badge,digit,_)=frame(Some(0),false,Some(Dir::Down),vec![]);
+        assert_eq!(cur,Some(ids[1]));
+        assert!(!badge && !digit,"zero count does not create a capsule");
+        assert_eq!(frame(Some(1240),true,Some(Dir::Down),vec![]).1,Some(below_id));
+        let (_,cur,badge,digit,_)=frame(Some(1240),true,Some(Dir::Up),vec![]);
+        assert_eq!(cur,Some(ids[1])); assert!(badge&&digit);
+    }
+
+
+    #[test]
+    fn m53p_shared_home_legend_and_caption_render_fresh_values_after_empty_return() {
+        let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(840.,360.));
+        for (subtitle,unread,count) in [
+            (Some("60 min past 2 weeks"),true,Some(36)),
+            (None,false,None),
+            (Some("1 hr past 2 weeks"),false,Some(0)),
+            (Some("2450 hr past 2 weeks"),true,Some(123456)),
+        ] {
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:true,..Default::default()},|ui|{
+                let p=ui.painter().with_clip_rect(screen);
+                paint_home_captured_caption_shared(&p,28.,140.,400.,1.,"Current fixture title",subtitle,1.);
+                paint_home_lower_tabs_legend_shared(&p,screen.center().x,290.,1.,
+                    ["Latest updates","Friends","Recommended"],unread,count);
+            });
+            textures.finish(&mut out);
+            let mut dot=false;
+            let mut capsule=None;
+            let mut numbers=Vec::new();
+            let mut times=Vec::new();
+            for item in &out.shapes {
+                match &item.shape {
+                    egui::Shape::Circle(c) if c.fill==Color32::from_rgb(22,124,198)=>dot=true,
+                    egui::Shape::Rect(r) if r.fill==Color32::from_rgb(29,86,50)=>capsule=Some(r.rect),
+                    egui::Shape::Text(t) if t.galley.job.text.ends_with("past 2 weeks")=>{
+                        assert!(!t.galley.elided);
+                        assert!(item.clip_rect.contains_rect(Rect::from_min_size(t.pos,t.galley.size())));
+                        times.push(t.galley.job.text.clone());
+                    },
+                    egui::Shape::Text(t) if t.galley.job.text.chars().all(|c|c.is_ascii_digit())=>{
+                        assert!(!t.galley.elided);
+                        numbers.push((t.galley.job.text.clone(),Rect::from_min_size(t.pos,t.galley.size())));
+                    },
+                    _=>{},
+                }
+            }
+            assert_eq!(dot,unread);
+            assert_eq!(times,subtitle.into_iter().map(str::to_owned).collect::<Vec<_>>());
+            if let Some(n)=count.filter(|n|*n>0) {
+                assert_eq!(numbers.len(),1); assert_eq!(numbers[0].0,n.to_string());
+                assert!(capsule.expect("real current count").contains_rect(numbers[0].1));
+            } else { assert!(numbers.is_empty() && capsule.is_none()); }
+        }
     }
 
     #[test]

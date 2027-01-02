@@ -2266,6 +2266,21 @@ impl SearchCardPaint {
     }
 }
 
+
+/// A controller result from a layout pass that may still be discarded is
+/// not an open receipt. The next physical pass can prove that the source
+/// pass was retained (no intervening cumulative pass), then revalidate the
+/// exact selected row/geometry against the live projection.
+#[derive(Clone, Copy)]
+struct SearchControllerResult {
+    frame: u64,
+    pass: u64,
+    visit: u64,
+    tab: SearchTab,
+    anchor: SearchActionAnchor,
+    rect: Rect,
+}
+
 struct SearchCardActivation {
     previous: Option<SearchCardPaint>,
     current: SearchCardPaint,
@@ -2404,6 +2419,55 @@ impl SearchCardActivation {
         (hit, accepted)
     }
 
+
+    fn result_ready(
+        &self, bp: &BigPicture, ui: &Ui, anchor: impl Into<SearchActionAnchor>,
+        rect: Rect, hit: &crate::bigpicture::focus::Hit, accepted: bool,
+    ) -> bool {
+        let ctx = ui.ctx();
+        // Production's one-pass host cannot discard into a later pass. Keep
+        // the ordinary single-pass action timing and all pointer handling.
+        if ctx.options(|o| o.max_passes.get()) == 1
+            || hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary))
+        {
+            return accepted;
+        }
+        let anchor = anchor.into();
+        let id = anchor.id();
+        let key = Id::unique("bp-search-controller-result-pending");
+        let current = SearchControllerResult {
+            frame: ctx.cumulative_frame_nr(), pass: ctx.cumulative_pass_nr(),
+            visit: self.current.visit, tab: self.current.tab, anchor, rect,
+        };
+        if !self.active || !self.settled || ctx.current_pass_index() != 0
+            || ctx.will_discard() || bp.focus.current != Some(id) || bp.focus.moved
+            || self.controller_owner != Some(id) || !hit.focused
+            || !search_has_foreground(ui) || self.repeated_confirm
+        {
+            return false;
+        }
+        let shown = self.current.shown(anchor, rect).is_some()
+            && self.previous.as_ref().and_then(|p| p.shown(anchor, rect))
+                .is_some_and(|p| p.focused_since.is_some());
+        let pending = ctx.data(|d| d.get_temp::<SearchControllerResult>(key));
+        if shown && pending.is_some_and(|old| {
+            old.frame.checked_add(1) == Some(current.frame)
+                && old.pass.checked_add(1) == Some(current.pass)
+                && old.visit == current.visit && old.tab == current.tab
+                && old.anchor == anchor && old.rect == rect
+        }) {
+            ctx.data_mut(|d| d.remove::<SearchControllerResult>(key));
+            return true;
+        }
+        if accepted && shown {
+            ctx.data_mut(|d| d.insert_temp(key, current));
+            // An actual committed frame, not an arbitrary timeout, grants
+            // permission to consider this intent against its next live row.
+            ctx.request_repaint();
+        }
+        false
+    }
+
     /// The independent Y shortcut still belongs to the same focused,
     /// fully settled card as A, not a partially painted or relocated row.
     fn focused_shortcut_ready(&self, anchor: FocusAnchor, rect: Rect, hit: &crate::bigpicture::focus::Hit) -> bool {
@@ -2438,6 +2502,98 @@ impl SearchCardActivation {
 #[cfg(test)]
 mod card_activation_tests {
     use super::*;
+
+    #[test]
+    fn m53h_controller_result_requires_retained_pass_across_async_reorder_tab_and_clear() {
+        use egui::{pos2, vec2, RawInput};
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut bp = BigPicture::default();
+        let mut visit = visit();
+        let who = Owner { account: 1, language: "english", country: None, online: true,
+            demo: false, store_allowed: true };
+        let mut tab = SearchTab::Library;
+        let mut anchor = FocusAnchor::Row(visit.key(Source::Library, 42));
+        let mut rect = Rect::from_min_size(pos2(200., 260.), vec2(150., 80.));
+        let clip = Rect::from_min_max(pos2(0., 50.), pos2(900., 750.));
+        let mut prior: Option<SearchCardPaint> = None;
+        let mut opens = Vec::new();
+        let mut tick = 0u64;
+        let mut run = |bp: &mut BigPicture, tab: SearchTab, anchor: FocusAnchor, rect: Rect,
+                       press: bool, discard: bool, active: bool,
+                       opens: &mut Vec<FocusAnchor>| {
+            tick += 1;
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(clip),
+                focused: true, time: Some(tick as f64), ..Default::default() }, |ui| {
+                // A competing layout can replace Search on the alternate pass.
+                if discard && ctx.current_pass_index() != 0 { return; }
+                bp.focus.current = Some(focus_id(anchor));
+                bp.focus.begin(ui, None, press);
+                let current = SearchCardPaint { frame: ctx.cumulative_frame_nr(), visit: 5,
+                    tab, clip, scale: ctx.pixels_per_point().to_bits(), text_pct: 100,
+                    pad_tap: None, cards: Vec::new() };
+                let mut gate = SearchCardActivation {
+                    previous: prior.clone().filter(|p| p.continuous_with(&current)),
+                    current, active, settled: true, viewport_changed: false,
+                    controller_owner: bp.focus.current, repeated_confirm: false,
+                    pad_release: None, sampled_at: std::time::Instant::now(),
+                };
+                let (hit, accepted) = gate.focus_hit(bp, ui, anchor, rect, |bp| {
+                    bp.focus.item(ui, focus_id(anchor), rect, clip, Place::Page)
+                });
+                if gate.result_ready(bp, ui, anchor, rect, &hit, accepted) {
+                    opens.push(anchor);
+                }
+                bp.focus.end(&[focus_id(anchor)], top_search_id());
+                // Search saves before the downstream host requests discard.
+                if !ctx.will_discard() { prior = Some(gate.current); }
+                if discard && ctx.current_pass_index() == 0 {
+                    ctx.request_discard("late search host layout change");
+                }
+            });
+            textures.finish(&mut out);
+        };
+        run(&mut bp,tab,anchor,rect,false,false,true,&mut opens);
+        run(&mut bp,tab,anchor,rect,true,true,true,&mut opens);
+        assert!(opens.is_empty(), "discarded controller frame navigated");
+        run(&mut bp,tab,anchor,rect,false,false,true,&mut opens);
+        assert!(opens.is_empty(), "discarded intent survived into retained frame");
+        // A real new input on identical retained focus still works once.
+        run(&mut bp,tab,anchor,rect,true,false,true,&mut opens);
+        assert!(opens.is_empty());
+        run(&mut bp,tab,anchor,rect,false,false,true,&mut opens);
+        assert_eq!(opens, vec![anchor]);
+        run(&mut bp,tab,anchor,rect,false,false,true,&mut opens);
+        assert_eq!(opens, vec![anchor]);
+        // Simulated Back has exact row but no old input authority. The
+        // asynchronous rank moves it to a different physical slot.
+        run(&mut bp,tab,anchor,rect,true,false,true,&mut opens);
+        rect = rect.translate(vec2(170., 140.));
+        run(&mut bp,tab,anchor,rect,false,false,false,&mut opens);
+        run(&mut bp,tab,anchor,rect,false,false,true,&mut opens);
+        assert_eq!(opens, vec![anchor]);
+        run(&mut bp,tab,anchor,rect,true,false,true,&mut opens);
+        tab = SearchTab::Store;
+        let previous = anchor;
+        anchor = FocusAnchor::Row(visit.key(Source::Store, 42)); // same app, new source
+        run(&mut bp,tab,anchor,rect,false,false,false,&mut opens);
+        run(&mut bp,tab,anchor,rect,false,false,true,&mut opens);
+        assert_eq!(opens, vec![previous]);
+        run(&mut bp,tab,anchor,rect,true,false,true,&mut opens);
+        // Clear retires both the query generation and the previous target.
+        visit.sync(who, "", 2, 1, false);
+        anchor = FocusAnchor::Row(visit.key(Source::Store, 42));
+        run(&mut bp,tab,anchor,rect,false,false,false,&mut opens);
+        run(&mut bp,tab,anchor,rect,false,false,true,&mut opens);
+        assert_eq!(opens, vec![previous]);
+        run(&mut bp,tab,anchor,rect,true,false,true,&mut opens);
+        run(&mut bp,tab,anchor,rect,false,false,true,&mut opens);
+        assert_eq!(opens, vec![previous, anchor]);
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        run(&mut bp,tab,anchor,rect,true,false,true,&mut opens);
+        assert_eq!(opens, vec![previous, anchor, anchor], "single-pass action remains immediate");
+    }
 
     #[test]
     fn m52d_same_frame_other_field_does_not_inherit_native_terminal_or_back() {
@@ -4740,7 +4896,8 @@ impl Entry {
                                     q.grid_paint(&p,start,card,focus_id(anchor));
                                 }
                             }
-                            if accepted && self.allowed(bp, f, identity, epoch)
+                            if self.allowed(bp, f, identity, epoch)
+                                && card_activation.result_ready(bp, ui, anchor, card.container, &hit, accepted)
                             {
                                 if self.open_game_result(bp, id, GridFocusStamp { tab: self.ext.tab, anchor, slot }, f.now) {
                                     self.save_exit(ui, f);
@@ -4775,12 +4932,13 @@ impl Entry {
                                     t!("Non-Steam game"), hit.focused, s);
                             }
                             let from = bp.page_focus_epoch;
-                            if accepted
-                                && matches!(self.ext.tab, SearchTab::All | SearchTab::Library)
+                            if matches!(self.ext.tab, SearchTab::All | SearchTab::Library)
                                 && bp.page() == Page::Search && !bp.osk_open()
                                 && self.visit.session_current(search_session(f))
                                 && self.visit.shortcut_current(key, &owner(bp, f),
                                     bp.query.trim(), bp.query_changed.to_bits())
+                                && card_activation.result_ready(bp, ui, SearchActionAnchor::Shortcut(key, witness),
+                                    card.container, &hit, accepted)
                                 && super::super::shortcuts::scoped_shortcut_row(f, key.owner, key.key)
                                     .is_some_and(|live| same_shortcut_card(row, &live))
                                 && super::super::shortcuts::open_shortcut_detail(bp, ui, f, key.owner, key.key)
@@ -4860,6 +5018,8 @@ impl Entry {
                             if allowed && f.y && !hit.activated && friend_y_owner == Some(fid) && !chat_ready {
                                 card_activation.reveal(bp, ui, card.container);
                             }
+                            let profile_ready = allowed && card_activation.result_ready(bp, ui, anchor,
+                                card.container, &hit, profile_ready);
                             if allowed && (profile_ready || (f.y && !hit.activated && chat_ready)) {
                                 // Both pointer and controller opens store the
                                 // same scoped source before the stack saves it.
@@ -5008,7 +5168,8 @@ impl Entry {
                                     s,
                                 );
                             }
-                            if accepted && self.allowed(bp, f, identity, epoch)
+                            if self.allowed(bp, f, identity, epoch)
+                                && card_activation.result_ready(bp, ui, anchor, card.container, &hit, accepted)
                             {
                                 let page = Page::StoreApp(store_item.app_id);
                                 let previous = bp.page_focus_epoch;
@@ -8796,6 +8957,53 @@ mod w53_search_frames {
 
     fn owned(id: AppId, name: String) -> model::OwnedApp {
         model::OwnedApp { app_id: id, kind: "game".into(), name, ..Default::default() }
+    }
+
+    #[test]
+    fn m53h_actual_host_result_open_requires_retained_controller_pass() {
+        isolated("m53h_actual_host_result_open_requires_retained_controller_pass", |app| {
+            w53_seed_collection(app, &[]);
+            app.state.apps = Some((1..=21).map(|id|
+                (id, owned(id, format!("Fixture {id:02}")))).collect());
+            app.apps_rev += 1;
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            bp.open(Page::Search, 1.);
+            bp.search_osk_open = false;
+            bp.query = "Fixture".into();
+            bp.query_changed = 1.;
+            bp.submitted = bp.query.clone();
+            let mut frames = Frames::new(100);
+            frames.ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
+            let tab = SearchTab::Library;
+            frames.entry(app, &mut bp, false, tab, None);
+            let target = 2;
+            let anchor = FocusAnchor::Row(frames.visit().key(Source::Library, target));
+            bp.focus.current = Some(focus_id(anchor));
+            frames.entry(app, &mut bp, false, tab, None);
+            frames.entry(app, &mut bp, false, tab, None);
+            frames.frame(app, &mut bp, true, |bp, ui, f| {
+                let mut e = Entry::prepare(bp, ui, f);
+                e.ext.tab = tab;
+                e.visit.scope = tab.projection_scope();
+                let top = f.view.top() - bp.scroller("page").pos;
+                e.draw(bp, ui, f, top, top + 10., true, |_,_,_,_| None);
+                if ui.ctx().current_pass_index() == 0 {
+                    ui.ctx().request_discard("after actual Search draw");
+                }
+                if bp.page() == Page::Search {
+                    bp.focus.end(&[tab_focus_id(tab)], top_search_id());
+                }
+            });
+            assert_eq!(bp.page(), Page::Search, "a later-discarded actual result must not open");
+            frames.entry(app, &mut bp, false, tab, None);
+            assert_eq!(bp.page(), Page::Search);
+            assert_eq!(bp.focus.current, Some(focus_id(anchor)));
+            frames.entry(app, &mut bp, true, tab, None);
+            assert_eq!(bp.page(), Page::Search);
+            frames.entry(app, &mut bp, false, tab, None);
+            assert_eq!(bp.page(), Page::Game(target), "fresh retained A opens once");
+        });
     }
 
     #[test]
