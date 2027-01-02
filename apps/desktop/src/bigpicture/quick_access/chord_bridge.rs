@@ -258,6 +258,159 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn m54m_cancel_before_capture_ack_retires_shadow_and_both_release_orders() {
+        use super::windows_input_gate::{Gate, Key, Step};
+        for guide_up_first in [false, true] {
+            let mut gate = Gate::default();
+            let start = Instant::now();
+            let t = |ms| start + Duration::from_millis(ms);
+            assert_eq!(gate.profile_event_with_target_chords("ui_guide",1.,t(0),None),Step::Acquire);
+            assert_eq!(gate.target_south_shadow(true,t(1)),Step::Ignore);
+            // Back before the grab acknowledgement cancels the pending chord.
+            assert_eq!(gate.profile_event("ui_back",1.,t(2)),Step::Ignore);
+            assert!(gate.draining());
+            assert_eq!(gate.captured_chord(t(3)),Step::Ignore);
+            gate.mapped();
+            gate.ack();
+            assert_eq!(gate.profile_event("ui_guide",1.,t(4)),Step::Ignore);
+            let order = if guide_up_first { ["ui_guide","ui_back"] } else { ["ui_back","ui_guide"] };
+            assert_eq!(gate.profile_event(order[0],0.,t(5)),Step::Ignore);
+            assert_eq!(gate.profile_event(order[1],0.,t(6)),Step::Release);
+            assert_eq!(gate.target_south_shadow(false,t(7)),Step::Ignore);
+            assert_eq!(gate.deadline(),None);
+            assert_eq!(gate.due(t(2)+RELEASE_DRAIN_LIMIT),Step::Ignore);
+            assert!(!gate.is_captured());
+            // A genuine dedicated QAM press after cancel is still eligible.
+            assert_eq!(gate.profile_event("ui_quick",1.,t(900)),Step::Acquire);
+            assert_eq!(gate.captured_chord(t(901)),Step::Ignore);
+            assert_eq!(gate.profile_event("ui_quick",0.,t(905)),Step::Key(Key::Quick));
+            gate.mapped();
+            gate.ack();
+            assert_eq!(gate.profile_event("ui_quick",0.,t(906)),Step::Ignore);
+            assert_eq!(gate.closed(t(907)),Step::Release);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn m54m_new_foreground_does_not_consume_old_quick_release_or_held_repeat() {
+        use super::windows_input_gate::{Gate, Key, Step};
+        let mut gate = Gate::default();
+        let start = Instant::now();
+        let t = |ms| start + Duration::from_millis(ms);
+        let (mut retiring,mut guide_logged_down) = (true,true);
+        assert_eq!(gate.profile_event("ui_quick",1.,t(0)),Step::Acquire);
+        assert_eq!(gate.captured_chord(t(1)),Step::Ignore);
+        interrupt_session(&mut retiring,&mut guide_logged_down,|| gate.invalidate());
+        assert!(!retiring && !guide_logged_down && !gate.is_captured());
+        assert_eq!(gate.deadline(),None);
+        // A late mapped/ACK from the old owner cannot recreate that capture.
+        gate.mapped(); gate.ack();
+        assert_eq!(gate.due(t(4_000)),Step::Ignore);
+        assert_eq!(gate.acquire(t(4_010)),Step::Acquire);
+        gate.mapped(); gate.ack();
+        // Repeat from the still-held old key is not a fresh contact, even
+        // long after its time-only debounce could otherwise have elapsed.
+        assert_eq!(gate.profile_event("ui_quick",1.,t(4_500)),Step::Ignore);
+        assert_eq!(gate.profile_event("ui_quick",0.,t(4_501)),Step::Ignore);
+        assert_eq!(gate.profile_event("ui_quick",0.,t(4_502)),Step::Ignore);
+        assert_eq!(gate.profile_event("ui_quick",1.,t(4_503)),Step::Ignore);
+        assert_eq!(gate.profile_event("ui_quick",1.,t(4_900)),Step::Ignore);
+        assert_eq!(gate.profile_event("ui_quick",0.,t(4_901)),Step::Key(Key::Quick));
+        gate.ack();
+        assert_eq!(gate.profile_event("ui_quick",0.,t(4_902)),Step::Ignore);
+        assert_eq!(gate.closed(t(4_903)),Step::Release);
+        assert!(!gate.is_captured());
+    }
+
+
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn m54q_back_after_guide_release_cancels_only_unsent_unmapped_tap() {
+        use super::windows_input_gate::{Gate, Key, Step};
+        let start = Instant::now();
+        let t = |ms| start + Duration::from_millis(ms);
+
+        // Replay the original RED 60/61: Guide up has armed the 120ms
+        // transport window, but there is no visible or emitted drawer.
+        let mut gate = Gate::default();
+        assert_eq!(gate.profile_event_with_target_chords("ui_guide", 1., t(0), None), Step::Acquire);
+        assert_eq!(gate.captured_chord(t(1)), Step::Ignore);
+        assert_eq!(gate.profile_event("ui_guide", 0., t(20)), Step::Ignore);
+        assert_eq!(gate.deadline(), Some(t(140)));
+        assert_eq!(gate.profile_event("ui_back", 1., t(24)), Step::Ignore);
+        let released = gate.profile_event("ui_back", 0., t(25));
+        assert_eq!(gate.due(t(140)), Step::Ignore, "cancelled Guide must not open at its old deadline");
+        assert_eq!(released, Step::Release);
+        assert_eq!(gate.deadline(), None);
+        assert!(!gate.is_captured());
+        assert_eq!(gate.due(t(24) + RELEASE_DRAIN_LIMIT), Step::Ignore);
+
+        // The same cancel before capture ACK must retire pending capture and
+        // drain every edge, even if Back stays down across the old deadline.
+        let mut gate = Gate::default();
+        assert_eq!(gate.profile_event_with_target_chords("ui_guide", 1., t(0), None), Step::Acquire);
+        assert_eq!(gate.profile_event("ui_guide", 0., t(20)), Step::Ignore);
+        assert_eq!(gate.profile_event("ui_back", 1., t(24)), Step::Ignore);
+        assert!(gate.draining());
+        assert_eq!(gate.captured_chord(t(25)), Step::Ignore);
+        gate.mapped();
+        gate.ack();
+        assert_eq!(gate.profile_event("ui_back", 1., t(26)), Step::Ignore);
+        assert_eq!(gate.due(t(140)), Step::Ignore);
+        assert_eq!(gate.profile_event("ui_back", 0., t(150)), Step::Release);
+        assert_eq!(gate.profile_event("ui_back", 0., t(151)), Step::Ignore);
+        assert_eq!(gate.deadline(), None);
+        assert_eq!(gate.due(t(24) + RELEASE_DRAIN_LIMIT), Step::Ignore);
+        assert!(!gate.is_captured());
+
+        // A fresh Guide tap is still allowed, and after its open is
+        // emitted the not-yet-mapped drawer must not be treated as pending.
+        assert_eq!(gate.profile_event_with_target_chords("ui_guide", 1., t(1_000), None), Step::Acquire);
+        assert_eq!(gate.captured_chord(t(1_001)), Step::Ignore);
+        assert_eq!(gate.profile_event("ui_guide", 0., t(1_020)), Step::Ignore);
+        assert_eq!(gate.due(t(1_140)), Step::Key(Key::Guide));
+        assert_eq!(gate.profile_event("ui_back", 1., t(1_141)), Step::Ignore);
+        assert_eq!(gate.profile_event("ui_back", 0., t(1_142)), Step::Ignore);
+        assert!(gate.is_captured() && !gate.draining());
+        gate.mapped();
+        gate.ack();
+
+        // A visible drawer admits Back normally; it still cancels its
+        // own pending Guide, and the existing 80ms Back bounce guard holds.
+        assert_eq!(gate.profile_event("ui_guide", 1., t(1_350)), Step::Ignore);
+        assert_eq!(gate.profile_event("ui_guide", 0., t(1_370)), Step::Ignore);
+        assert_eq!(gate.profile_event("ui_back", 1., t(1_374)), Step::Key(Key::East));
+        gate.ack();
+        assert_eq!(gate.profile_event("ui_back", 0., t(1_375)), Step::Ignore);
+        assert_eq!(gate.profile_event("ui_back", 1., t(1_376)), Step::Ignore);
+        assert_eq!(gate.profile_event("ui_back", 0., t(1_377)), Step::Ignore);
+        assert_eq!(gate.due(t(1_490)), Step::Ignore);
+        assert_eq!(gate.profile_event("ui_back", 1., t(1_491)), Step::Key(Key::East));
+        assert_eq!(gate.closed(t(1_492)), Step::Ignore);
+        assert_eq!(gate.profile_event("ui_back", 0., t(1_493)), Step::Release);
+        assert_eq!(gate.deadline(), None);
+
+        // Default late face-button chords retain their precedence; the
+        // delayed plain Guide must never race or replace them.
+        for (action, key) in [("ui_accept", Key::Quick), ("ui_action", Key::Keyboard)] {
+            let mut gate = Gate::default();
+            assert_eq!(gate.profile_event_with_target_chords("ui_guide", 1., t(0), None), Step::Acquire);
+            assert_eq!(gate.captured_chord(t(1)), Step::Ignore);
+            assert_eq!(gate.profile_event("ui_guide", 0., t(20)), Step::Ignore);
+            assert_eq!(gate.profile_event(action, 1., t(24)), Step::Key(key));
+            assert_eq!(gate.due(t(140)), Step::Ignore);
+            gate.mapped();
+            gate.ack();
+            assert_eq!(gate.closed(t(141)), Step::Ignore);
+            assert_eq!(gate.profile_event(action, 0., t(142)), Step::Release);
+            assert_eq!(gate.deadline(), None);
+        }
+    }
+
     #[test]
     fn interrupt_clears_retirement_and_guide_and_does_not_replay_a_chord() {
         let now = Instant::now();

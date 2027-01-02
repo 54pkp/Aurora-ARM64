@@ -72,9 +72,26 @@ fn save_ergonomics_to_path(path: &Path, profile: &ControllerErgonomicsProfile) -
     let json = profile
         .to_json()
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, path)
+    // Use an owned unique staging file; never write through a reused/symlink
+    // .tmp name. The runtime is not touched until the exact destination agrees.
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Not a regular settings file"));
+        }
+    }
+    use std::io::Write;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(json.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    if std::fs::read(tmp.path())? != json.as_bytes() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Staged ergonomics mismatch"));
+    }
+    tmp.persist(path).map_err(|err| err.error)?;
+    if std::fs::read(path)? != json.as_bytes() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Ergonomics readback mismatch"));
+    }
+    Ok(())
 }
 
 fn ergonomics_store() -> &'static Mutex<ControllerErgonomicsProfile> {
@@ -99,22 +116,39 @@ pub(super) fn ergonomics_profile() -> ControllerErgonomicsProfile {
         .clamped()
 }
 
-/// Apply the session change first, independently of whether it can be saved.
-pub(super) fn update_ergonomics(change: impl FnOnce(&mut ControllerErgonomicsProfile)) -> ControllerErgonomicsProfile {
-    let mut guard = ergonomics_store().lock().unwrap_or_else(|e| e.into_inner());
-    change(&mut guard);
-    *guard = guard.clamped();
-    let snapshot = guard.clone();
-    drop(guard);
-    client::pads::reload_ergonomics(snapshot.clone());
-    snapshot
+/// Change a single global preference only after the exact candidate is saved.
+fn save_and_publish_ergonomics_change(
+    live: &mut ControllerErgonomicsProfile,
+    change: impl FnOnce(&mut ControllerErgonomicsProfile),
+    save: impl FnOnce(&ControllerErgonomicsProfile) -> std::io::Result<()>,
+    publish: impl FnOnce(ControllerErgonomicsProfile),
+) -> std::io::Result<bool> {
+    let mut next = live.clone();
+    change(&mut next);
+    let next = next.clamped();
+    if &next == live { return Ok(false); }
+    save(&next)?;
+    *live = next.clone();
+    // Keep this publication under the same edit lock: a second edit cannot
+    // publish first while this older successful snapshot waits to reload.
+    publish(next);
+    Ok(true)
 }
 
 fn persist_ergonomics_change(
     change: impl FnOnce(&mut ControllerErgonomicsProfile), emit: impl FnOnce(Action),
 ) {
-    let live = update_ergonomics(change);
-    report_settings_save("controller ergonomics", save_ergonomics_to_path(&ergonomics_path(), &live), emit);
+    let mut live = ergonomics_store().lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(err) = save_and_publish_ergonomics_change(&mut live, change,
+        |next| save_ergonomics_to_path(&ergonomics_path(), next),
+        client::pads::reload_ergonomics)
+    {
+        drop(live);
+        tracing::warn!(kind = ?err.kind(), "Could not save global controller ergonomics");
+        emit(Action::Toast(
+            t!("Could not save the controller setting. The previous mapping is still active.").into(),
+        ));
+    }
 }
 
 struct SlotState {
@@ -488,6 +522,17 @@ fn persist_controller_order_after_move(
     }
 }
 
+fn apply_reviewed_ergonomics_choice<T: Copy + PartialEq>(
+    options: &[T], target: &mut T, shown: T, change: ChoiceChange,
+) -> bool {
+    if matches!(change, ChoiceChange::Step(0))
+        || (matches!(change, ChoiceChange::Pick(_)) && *target != shown) { return false; }
+    let next = change.item(options, *target);
+    if next == *target { return false; }
+    *target = next;
+    true
+}
+
 /// Interactive stick response curve selector (`Linear`/`Relaxed`/`Aggressive`/`Wide`/`ExtraWide`).
 pub(super) fn stick_curve_row(left: bool) -> Row {
     let profile = ergonomics_profile();
@@ -512,12 +557,7 @@ pub(super) fn stick_curve_row(left: bool) -> Row {
         menu_step(StickResponseCurve::ALL.map(curve_label), Some(idx), move |_, f, _, change| {
             persist_ergonomics_change(|p| {
                 let target = if left { &mut p.left_stick.curve } else { &mut p.right_stick.curve };
-                let cur = StickResponseCurve::ALL
-                    .iter()
-                    .position(|c| *c == *target)
-                    .unwrap_or(0);
-                let next = change.index(StickResponseCurve::ALL.len(), cur);
-                *target = StickResponseCurve::ALL[next];
+                apply_reviewed_ergonomics_choice(&StickResponseCurve::ALL, target, current, change);
             }, |action| f.actions.push(action));
         }),
     )
@@ -617,9 +657,8 @@ fn trigger_mode_row_for(
             let mut live = ergonomics_store().lock().unwrap_or_else(|e| e.into_inner());
             match save_confirmed_trigger_mode(&mut live, &ergonomics_path(), left, shown, change) {
                 Ok(true) => {
-                    let snapshot = live.clone();
+                    client::pads::reload_ergonomics(live.clone());
                     drop(live);
-                    client::pads::reload_ergonomics(snapshot);
                     ctx.request_repaint();
                 }
                 Ok(false) => {}
@@ -674,8 +713,7 @@ pub(super) fn ui_haptics_row() -> Row {
         haptic_strength_label(now).to_owned(), index == 0, index + 1 == levels.len(),
         menu_step(levels.map(haptic_strength_label), Some(index), move |_, f, _, change| {
             persist_ergonomics_change(|p| {
-                let index = levels.iter().position(|level| *level == p.rumble.ui_haptics).unwrap_or(0);
-                p.rumble.ui_haptics = levels[change.index(levels.len(), index)];
+                apply_reviewed_ergonomics_choice(&levels, &mut p.rumble.ui_haptics, now, change);
             }, |action| f.actions.push(action));
         }))
 }
@@ -693,11 +731,18 @@ pub(super) fn rumble_intensity_row() -> Row {
         pct >= 100,
         step_act(|_, f, _, delta| {
             persist_ergonomics_change(|p| {
-                p.rumble.intensity_pct = global_rumble_step(p.rumble.intensity_pct, delta);
-                p.rumble.enabled = p.rumble.intensity_pct > 0;
+                apply_global_rumble_step(&mut p.rumble, delta);
             }, |action| f.actions.push(action));
         }),
     )
+}
+
+fn apply_global_rumble_step(rumble: &mut RumbleConfig, delta: i32) -> bool {
+    let next = global_rumble_step(rumble.intensity_pct, delta);
+    if next == rumble.intensity_pct || delta == 0 { return false; }
+    rumble.intensity_pct = next;
+    rumble.enabled = next > 0;
+    true
 }
 
 fn global_rumble_step(pct: u8, delta: i32) -> u8 {
@@ -2830,4 +2875,99 @@ mod tests {
         };
         assert_eq!(next.first_key(), Some(key));
     }
+
+    #[test]
+    fn m54o_ergonomics_commit_only_after_exact_save_and_noop_never_reloads() {
+        use std::cell::RefCell;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(ERGONOMICS_FILENAME);
+        let mut live = ControllerErgonomicsProfile::default();
+        live.left_stick.curve = StickResponseCurve::Relaxed;
+        live.right_trigger.soft_pull_threshold = 0.35;
+        live.right_trigger.full_pull_threshold = 0.85;
+        live.rumble = RumbleConfig { enabled:false,intensity_pct:70,ui_haptics:HapticUiStrength::Off };
+        let before = live.clone();
+        save_ergonomics_to_path(&path,&before).unwrap();
+        let bytes=std::fs::read(&path).unwrap();
+        let blocker=dir.path().join("not-a-directory");
+        std::fs::write(&blocker,b"blocked").unwrap();
+        let publications=RefCell::new(Vec::new());
+        let change = |p:&mut ControllerErgonomicsProfile| {
+            p.left_stick.curve=StickResponseCurve::Aggressive;
+            assert!(apply_trigger_threshold_step(p,false,true,1));
+            assert!(apply_global_rumble_step(&mut p.rumble,1));
+        };
+        assert!(save_and_publish_ergonomics_change(&mut live,change,
+            |p|save_ergonomics_to_path(&blocker.join(ERGONOMICS_FILENAME),p),
+            |p|publications.borrow_mut().push(p)).is_err());
+        assert_eq!(live,before);
+        assert_eq!(std::fs::read(&path).unwrap(),bytes);
+        assert_eq!(std::fs::read(&blocker).unwrap(),b"blocked");
+        assert!(publications.borrow().is_empty(),"failed save must never enqueue a runtime reload");
+        assert!(!save_and_publish_ergonomics_change(&mut live,
+            |p|{assert!(!apply_global_rumble_step(&mut p.rumble,0));},
+            |_|panic!("no-op write"), |_|panic!("no-op reload")).unwrap());
+        assert_eq!(live,before);
+        assert!(save_and_publish_ergonomics_change(&mut live,change,
+            |p|save_ergonomics_to_path(&path,p), |p|{
+                assert_eq!(load_ergonomics_from_path(&path),p,"exact persisted candidate precedes publication");
+                publications.borrow_mut().push(p);
+            }).unwrap());
+        let mut expected=before.clone(); change(&mut expected);
+        assert_eq!(live,expected);
+        assert_eq!(publications.borrow().as_slice(),[expected.clone()]);
+        assert_eq!(load_ergonomics_from_path(&path),expected);
+
+        // Off with a retained intensity is real persisted input. A no-op at
+        // the maximum must not turn the motor gate on or reload the profile.
+        live.rumble=RumbleConfig{enabled:false,intensity_pct:100,ui_haptics:HapticUiStrength::Off};
+        let off=live.clone();
+        assert!(!save_and_publish_ergonomics_change(&mut live,
+            |p|{assert!(!apply_global_rumble_step(&mut p.rumble,1));},
+            |_|panic!("bound no-op wrote"), |_|panic!("bound no-op reloaded")).unwrap());
+        assert_eq!(live,off); assert_eq!(live.rumble.scale_motor(u16::MAX),0);
+        assert_eq!(live.rumble.ui_haptics,HapticUiStrength::Off);
+    }
+
+    #[test]
+    fn m54o_unique_ergonomics_staging_never_overwrites_peer_temp_or_device_readout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(ERGONOMICS_FILENAME);
+        let peer=path.with_extension("json.tmp");
+        std::fs::write(&peer,b"peer-stage").unwrap();
+        let before=ControllerErgonomicsProfile::default();
+        save_ergonomics_to_path(&path,&before).unwrap();
+        assert_eq!(std::fs::read(&peer).unwrap(),b"peer-stage");
+        let mut live=before.clone();
+        live.rumble=RumbleConfig{enabled:false,intensity_pct:70,ui_haptics:HapticUiStrength::High};
+        save_ergonomics_to_path(&path,&live).unwrap();
+        assert_eq!(load_ergonomics_from_path(&path),live);
+        assert_eq!(std::fs::read(&peer).unwrap(),b"peer-stage");
+        let [rumble,haptics]=global_haptics_readout(live.rumble);
+        assert!(matches!(rumble,Row::Info{value,..} if value.contains(t!("Off"))&&value.contains("70%")));
+        assert!(matches!(haptics,Row::Info{value,..} if value.contains(t!("High"))));
+        assert_eq!(live.rumble.scale_motor(65000),0);
+    }
+
+
+    #[test]
+    fn m54o_reviewed_curve_and_haptics_picks_keep_newer_values_and_independent_gain() {
+        let mut p=ControllerErgonomicsProfile::default();
+        p.rumble.enabled=false;p.rumble.intensity_pct=70;
+        let curve=p.left_stick.curve;
+        assert!(apply_reviewed_ergonomics_choice(&StickResponseCurve::ALL,&mut p.left_stick.curve,curve,ChoiceChange::Pick(1)));
+        assert!(!apply_reviewed_ergonomics_choice(&StickResponseCurve::ALL,&mut p.left_stick.curve,curve,ChoiceChange::Pick(2)));
+        let current=p.left_stick.curve;
+        assert!(!apply_reviewed_ergonomics_choice(&StickResponseCurve::ALL,&mut p.left_stick.curve,current,ChoiceChange::Step(0)));
+        assert_eq!(p.left_stick.curve,StickResponseCurve::Relaxed);
+        assert_eq!(p.right_stick.curve,StickResponseCurve::Linear);
+        let haptics=p.rumble.ui_haptics;
+        assert!(apply_reviewed_ergonomics_choice(&HapticUiStrength::ALL,&mut p.rumble.ui_haptics,haptics,ChoiceChange::Pick(0)));
+        assert!(!apply_reviewed_ergonomics_choice(&HapticUiStrength::ALL,&mut p.rumble.ui_haptics,haptics,ChoiceChange::Pick(3)));
+        assert!(!apply_reviewed_ergonomics_choice(&HapticUiStrength::ALL,&mut p.rumble.ui_haptics,HapticUiStrength::Off,ChoiceChange::Step(0)));
+        assert_eq!(p.rumble.ui_haptics,HapticUiStrength::Off);
+        assert_eq!(p.rumble.intensity_pct,70);assert!(!p.rumble.enabled);
+        assert_eq!(p.rumble.scale_motor(u16::MAX),0);
+    }
+
 }

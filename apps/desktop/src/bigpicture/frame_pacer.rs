@@ -1725,3 +1725,182 @@ mod w21_output_budget_tests {
         assert_eq!(budget(Some(60), Some(2), None, None), None);
     }
 }
+
+#[cfg(test)]
+#[test]
+fn m54o_stacked_notice_boundaries_keep_root_return_independent() {
+    use std::sync::{Arc, Mutex};
+
+    let life = 5_000_u32;
+    for (steam, enter, exit) in [(true, 300_u32, 4_700_u32), (false, 250, 4_600)] {
+        // Three distinct original notice starts, not a phase clock reset on
+        // a change of refresh, visibility, or slot ownership.
+        let starts = [0, exit - 200, exit - 1];
+        let wait = |now: u32, reduced, drawable| {
+            starts.iter().filter_map(|&start| now.checked_sub(start))
+                // Same per-notice calculation and min reduction as the
+                // native_notice_wait caller. No Wayland slot is acquired.
+                .filter_map(|age| native_notice_slot_wait(age, life, steam, reduced, drawable))
+                .min()
+        };
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let viewport = egui::ViewportId::ROOT;
+        let callbacks = Arc::new(Mutex::new(Vec::new()));
+        let sink = callbacks.clone();
+        ctx.set_request_repaint_callback(move |info| {
+            sink.lock().unwrap().push((info.viewport_id, info.delay));
+        });
+        let mut root_wake = RootReturnWake::default();
+        let mut pacer = FramePacerState::new();
+        let epoch = Instant::now();
+        let mut last = None;
+        let mut root_frame = |ms:u32, hz:u32, covered:bool, focused:bool,
+                              overlay:bool, cap:bool, input:bool, clock:bool| {
+            let start = epoch + Duration::from_millis(u64::from(ms));
+            let previous = last.map(|at| start.duration_since(at));
+            last = Some(start);
+            callbacks.lock().unwrap().clear();
+            let mut raw = egui::RawInput {
+                time: Some(f64::from(ms) / 1000.0),
+                predicted_dt: 1.0 / hz as f32,
+                // A stale raw-focus signal cannot beat explicit occlusion.
+                focused: covered,
+                ..Default::default()
+            };
+            let info = raw.viewports.entry(viewport).or_default();
+            info.focused = Some(focused);
+            info.occluded = Some(covered);
+            let mut output = ctx.run_ui(raw, |ui| {
+                let ctx = ui.ctx();
+                let obscured = ctx.input(|i| root_obscured(
+                    i.raw.focused, i.viewport().focused, i.viewport().occluded, true));
+                let quiet = background_root_plan(true, true, obscured, overlay).is_some();
+                root_wake.publish(ctx, quiet, true);
+                if quiet { return; }
+                pacer.begin_frame();
+                if clock { pacer.set_clock_boundary_ms(45_000); }
+                if input { pacer.mark_reason(RepaintReason::UserInput); }
+                let _guard = enter_frame_cap_wait_at(Some(ctx), cap_fps_wait(cap, previous), start);
+                pacer.plan_repaint(u64::from(ms))
+                    .apply_root_backdrop_at(ctx, start + Duration::from_millis(2), false);
+            });
+            textures.finish(&mut output);
+            (output.viewport_output[&viewport].repaint_delay,
+             std::mem::take(&mut *callbacks.lock().unwrap()))
+        };
+
+        for ms in [0, 10, 20] {
+            let _ = root_frame(ms, 120, false, true, false, false, false, false);
+        }
+        assert_eq!(root_frame(1000, 60, true, false, false, true, false, true),
+            (Duration::MAX, vec![]));
+
+        // The oldest notice is one millisecond before fade-out; a newer
+        // notice is entering, the newest starts now. Their earliest wake
+        // does not wake the parked ROOT or borrow its stale minute clock.
+        assert_eq!(wait(exit - 1, false, true), Some(Duration::from_millis(1)));
+        assert_eq!(root_frame(exit - 1, 90, true, false, false, true, false, true),
+            (Duration::MAX, vec![]));
+        let mixed = wait(exit, false, true).unwrap();
+        assert!(mixed > Duration::ZERO && mixed < NATIVE_120HZ_INTERVAL * 2);
+
+        // An independent foreground drawer opens without proving ROOT
+        // visible. Its active notices cannot spend the pending ROOT return.
+        assert_eq!(root_frame(exit, 120, true, true, true, false, false, false),
+            (Duration::MAX, vec![]));
+
+        // No drawable slot: earliest original expiry only; even a rate
+        // change must not poll for animation frames or extend the notice.
+        let expiry_only = Duration::from_millis(u64::from(life - exit - 1));
+        assert_eq!(wait(exit + 1, false, false), Some(expiry_only));
+        assert_eq!(wait(exit + 1, true, true), Some(expiry_only));
+        assert_eq!(root_frame(exit + 1, 60, true, false, false, false, false, false),
+            (Duration::MAX, vec![]));
+
+        // Ready + viewport focus precedes raw focus. Notices immediately
+        // sample their CURRENT ages (no catch-up), while ROOT returns once.
+        let active = wait(exit + 2, false, true).unwrap();
+        assert!(active > Duration::ZERO && active < NATIVE_120HZ_INTERVAL * 2);
+        let restored = root_frame(exit + 2, 90, false, true, false, true, false, true);
+        assert_eq!(restored.0, Duration::from_nanos(1));
+        assert!(restored.1.contains(&(viewport, Duration::from_nanos(1))));
+        assert_eq!(root_frame(exit + 3, 120, false, true, false, true, false, false),
+            (Duration::MAX, vec![]), "stacked native notices cannot rearm the ROOT return");
+
+        // Oldest terminal clear wins over other resident cards; ROOT's
+        // current cap remains its own deadline even on a new input frame.
+        assert_eq!(wait(life - 1, false, true), Some(Duration::from_millis(1)));
+        let remaining = CAP_60FPS_INTERVAL - Duration::from_millis(2);
+        assert_eq!(root_frame(life - 1, 60, false, true, false, true, true, false),
+            (remaining, vec![(viewport, remaining)]));
+        let next_fade = starts[1] + exit;
+        assert_eq!(wait(life, false, true), Some(Duration::from_millis(u64::from(next_fade - life))));
+        assert_eq!(root_frame(life, 90, false, true, false, false, false, false),
+            (Duration::MAX, vec![]));
+
+        assert_eq!(wait(next_fade - 1, false, true), Some(Duration::from_millis(1)));
+        assert_eq!(wait(next_fade, false, true), Some(NATIVE_120HZ_INTERVAL));
+        assert_eq!(wait(starts[1] + life - 1, false, true), Some(Duration::from_millis(1)));
+        assert_eq!(wait(starts[2] + life - 1, false, true), Some(Duration::from_millis(1)));
+        assert_eq!(wait(starts[2] + life, false, true), None);
+        assert_eq!(wait(starts[2] + life + 120_000, false, false), None);
+        assert_eq!(root_frame(starts[2] + life + 120_000, 120, false, true, false, true, false, false),
+            (Duration::MAX, vec![]));
+        // Independently pin each entry boundary before the next phase.
+        assert_eq!(native_notice_slot_wait(enter - 1, life, steam, false, true),
+            Some(Duration::from_millis(1)));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m54o_virtual_clock_walks_all_stacked_notice_edges_then_stops() {
+    let life = 5_000_u32;
+    for (steam, enter, exit) in [(true, 300_u32, 4_700_u32), (false, 250, 4_600)] {
+        let starts = [0, exit - 200, exit - 1];
+        let edges: Vec<u32> = starts.iter().flat_map(|&s| [s + enter, s + exit, s + life]).collect();
+        // External display refresh observations cross resident and active
+        // phases. They are samples of the original age, not new life clocks.
+        let external = [starts[1], starts[2], exit + 87, life + 15, starts[1] + exit + 31];
+        let mut now = 0_u32;
+        let mut seen = Vec::new();
+        let mut wakeups = 0;
+        loop {
+            seen.push(now);
+            let mut live_ages = starts.iter().filter_map(|&s| now.checked_sub(s))
+                .filter(|&age| age < life).peekable();
+            let live = live_ages.peek().is_some();
+            let resident = live && live_ages.clone().all(|age| (enter..exit).contains(&age));
+            let wait = live_ages.filter_map(|age| native_notice_slot_wait(age, life, steam, false, true)).min();
+            if !live { assert_eq!(wait, None); }
+            if resident {
+                let first_fade = starts.iter().filter_map(|&s| now.checked_sub(s)
+                    .filter(|&age| (enter..exit).contains(&age)).map(|_| s + exit))
+                    .min().unwrap();
+                assert_eq!(wait, Some(Duration::from_millis(u64::from(first_fade - now))));
+            }
+            let timer = wait.map(|delay| {
+                assert!(delay > Duration::ZERO);
+                // Millisecond notice age is the production input. Observe
+                // the first integer age no earlier than the scheduled time.
+                let delta = u32::try_from(delay.as_nanos().div_ceil(1_000_000)).unwrap();
+                let at = now + delta;
+                let next_existing_edge = starts.iter().filter(|&&s| s <= now)
+                    .flat_map(|&s| [s + enter, s + exit, s + life]).filter(|&e| e > now).min().unwrap();
+                assert!(at <= next_existing_edge, "wake skipped phase boundary {next_existing_edge} at {now}");
+                at
+            });
+            let event = external.into_iter().filter(|&at| at > now).min();
+            let Some(next) = timer.into_iter().chain(event).min() else { break };
+            assert!(next > now);
+            now = next;
+            wakeups += 1;
+            assert!(wakeups < 500, "phase schedule must not spin on stacked cards");
+        }
+        assert_eq!(now, starts[2] + life, "no extra native deadline after the last clear");
+        for edge in edges {
+            assert!(seen.contains(&edge), "missed exact keyframe at {edge}");
+        }
+    }
+}

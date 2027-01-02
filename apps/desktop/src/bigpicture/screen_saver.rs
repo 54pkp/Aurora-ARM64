@@ -1507,6 +1507,129 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui, sampled_quiet:&
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m54o_recent_art_late_variant_after_policy_or_owner_change_does_not_paint() {
+        use egui::load::{LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll};
+        use egui::{Color32, ColorImage, Pos2, RawInput, Rect, TextureId, TextureOptions, vec2};
+        use std::{collections::HashMap, sync::{Arc, Mutex}};
+
+        #[derive(Default)]
+        struct Cache {
+            responses: Mutex<HashMap<String, TexturePoll>>,
+            probes: Mutex<Vec<String>>,
+        }
+        impl TextureLoader for Cache {
+            fn id(&self) -> &str { "m54o-offline-saver-cache" }
+            fn load(&self, _: &Context, uri: &str, _: TextureOptions, _: SizeHint) -> TextureLoadResult {
+                self.probes.lock().unwrap().push(uri.to_owned());
+                self.responses.lock().unwrap().get(uri).copied()
+                    .ok_or_else(|| LoadError::Loading("fixture cache miss".into()))
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize { 0 }
+        }
+
+        let ctx = Context::default();
+        let cache = Arc::new(Cache::default());
+        ctx.add_texture_loader(cache.clone());
+        let now = Instant::now();
+        let bounds = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0));
+        let scope = Scope {
+            owner: 42, login: 1, connection: 1, playing_revision: 1, wake_epoch: 1,
+            visit: 1, apps: 1, local: 1, library: 1, on_ac: true, power_generation: 1,
+            minutes: 1, recent_art: Some(true), recent_revision: 1,
+            shot_mode: Some(ShotMode::None), shot_revision: 1, kind: Kind::Automatic,
+        };
+        let off = Scope { recent_art: Some(false), recent_revision: 2, ..scope };
+        let reenabled = Scope { recent_revision: 3, ..scope };
+        let owner_b = Scope { owner: 43, ..reenabled };
+        let a = slideshow::candidate(1, "https://fixture.invalid/a.png", vec2(384., 384.)).unwrap();
+        let a_big = slideshow::candidate(1, "https://fixture.invalid/a.png", vec2(768., 768.)).unwrap();
+        let b = slideshow::candidate(2, "https://fixture.invalid/b.png", vec2(384., 384.)).unwrap();
+        let pending = |c: &slideshow::Candidate| {
+            cache.responses.lock().unwrap().insert(c.uri.clone(), TexturePoll::Pending { size: None });
+        };
+        let ready = |c: &slideshow::Candidate, color| {
+            let h = ctx.load_texture(&c.uri, ColorImage::filled([2, 2], color), TextureOptions::LINEAR);
+            cache.responses.lock().unwrap().insert(c.uri.clone(),
+                TexturePoll::Ready { texture: SizedTexture::from_handle(&h) });
+            h
+        };
+        let red = ready(&a, Color32::RED);
+        pending(&a_big);
+        pending(&b);
+
+        let mut saver = Saver::default();
+        saver.start_scope(Some(scope), now);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        // Replay the production scope, slideshow and retained-frame boundaries.
+        // The candidates and cache are the only synthetic inputs.
+        let mut pass = |ms, current: Scope, next: &[slideshow::Candidate], wake,
+                        expected: Option<(TextureId, Color32)>, probes, scope_lost, retired| {
+            let at = now + Duration::from_millis(ms);
+            let mut lost = false;
+            let mut art_retired = false;
+            let mut output = ctx.run_ui(RawInput {
+                screen_rect: Some(bounds), time: Some(ms as f64 / 1000.0), ..Default::default()
+            }, |ui| {
+                let frame = ctx.cumulative_frame_nr();
+                if wake {
+                    saver.retire_cover_for_wake(frame, at, true);
+                    return;
+                }
+                if saver.fence.active && saver.drain_wake(frame, at, false) { return; }
+                lost = saver.scope_lost(Some(current));
+                if lost { saver.start_scope(Some(current), at); }
+                saver.refresh_media_scope(current, at);
+                if current.recent_art != Some(true) {
+                    art_retired = saver.slides.as_ref().is_none_or(|slides| !slides.has_art());
+                    saver.started = None;
+                    saver.settled_draw_frame = None;
+                    return;
+                }
+                let slides = saver.slides.get_or_insert_with(|| slideshow::Slideshow::new(next.to_vec(), at));
+                slides.reconcile_sources(next.to_vec(), at, true);
+                slides.tick(&ctx, at, false, true);
+                if slides.paint(ui, bounds, at, false) {
+                    saver.retain_draw(frame, at, current.kind, true, false);
+                } else {
+                    saver.started = None;
+                    saver.settled_draw_frame = None;
+                }
+            });
+            textures.with_frame(&mut output, |resident, output| {
+                let meshes: Vec<_> = ctx.tessellate(output.shapes.clone(), output.pixels_per_point)
+                    .into_iter().filter_map(|item| match item.primitive {
+                        egui::epaint::Primitive::Mesh(mesh) if !mesh.indices.is_empty() => Some(mesh.texture_id),
+                        _ => None,
+                    }).collect();
+                assert_eq!(meshes, expected.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+                assert_eq!(saver.started.is_some(), expected.is_some());
+                assert_eq!(lost, scope_lost, "an owner change ends the previous cover");
+                assert_eq!(art_retired, retired, "the disabled preference retires art before any paint");
+                assert_eq!(cache.probes.lock().unwrap().len(), probes);
+                if let Some((id, color)) = expected {
+                    assert_eq!(resident.image(id).unwrap().pixels, vec![color; 4]);
+                }
+            });
+        };
+        pass(0, scope, std::slice::from_ref(&a), false, Some((red.id(), Color32::RED)), 1, false, false);
+        pass(10, scope, std::slice::from_ref(&a_big), false, Some((red.id(), Color32::RED)), 2, false, false);
+        pass(20, scope, std::slice::from_ref(&a_big), false, Some((red.id(), Color32::RED)), 2, false, false);
+        pass(30, off, &[], false, None, 2, false, true);
+        let yellow = ready(&a_big, Color32::YELLOW);
+        pass(450, off, &[], false, None, 2, false, true);
+        pass(451, reenabled, std::slice::from_ref(&a_big), false, Some((yellow.id(), Color32::YELLOW)), 3, false, false);
+        pass(452, owner_b, std::slice::from_ref(&b), false, None, 4, true, false);
+        pass(453, owner_b, std::slice::from_ref(&b), false, None, 4, false, false);
+        let blue = ready(&b, Color32::BLUE);
+        pass(900, owner_b, std::slice::from_ref(&b), false, Some((blue.id(), Color32::BLUE)), 5, false, false);
+        pass(901, owner_b, std::slice::from_ref(&b), true, None, 5, false, false);
+        pass(902, owner_b, std::slice::from_ref(&b), false, None, 5, false, false);
+    }
+
     #[test]
     fn w52_saver_shot_only_wait_is_bounded_and_never_equates_pending_to_no_art(){
         let start=Instant::now();

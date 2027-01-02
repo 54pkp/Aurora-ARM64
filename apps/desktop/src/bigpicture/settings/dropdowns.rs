@@ -1786,6 +1786,7 @@ struct NotificationGamePicker {
     draft: Option<NotificationGameDraft>,
     input: crate::bigpicture::osk::OskInput,
     revision_pending: bool,
+    back_frame: Option<u64>,
 }
 
 struct NotificationGameDraft {
@@ -1895,6 +1896,7 @@ fn w53_notify_multi_remap_retains_key_and_search_cancel_has_no_write() {
     assert!(list.notification_game_back(&ctx));
     assert_eq!(list.notification_game.query, "");
     // Exercise actual local draft cancel (no game-policy step consumed).
+    turn(&current, false, false, &mut list);
     list.notification_game.query = "same".into();
     list.notification_game.draft = Some(NotificationGameDraft { text: "nothing".into(),
         keyboard: crate::bigpicture::osk::OskState::local_draft(), opened: ctx.cumulative_frame_nr() });
@@ -1902,8 +1904,14 @@ fn w53_notify_multi_remap_retains_key_and_search_cancel_has_no_write() {
     assert_eq!(list.notification_game.query, "same");
     assert!(list.notification_game.draft.is_none());
     assert!(list.notification_game_back(&ctx));
+    assert_eq!(list.notification_game.query, "same", "Back in capture and paint must only cancel the draft");
+    turn(&current, false, false, &mut list);
+    assert!(list.notification_game_back(&ctx));
     assert_eq!(list.notification_game.query, "");
+    assert!(list.notification_game_back(&ctx), "paint must not fall through to closing the origin");
     assert!(list.is_open());
+    turn(&current, false, false, &mut list);
+    assert!(!list.notification_game_back(&ctx), "a distinct Back can return to the origin");
     assert_eq!(list.opened.as_ref().unwrap().0.options.selected, Some(2));
     assert_eq!(list.close(&ctx), Some((NOTIFICATIONS, old.row)));
 }
@@ -2286,14 +2294,18 @@ impl ListedDropdown {
     fn notification_game_back(&mut self, ctx: &egui::Context) -> bool {
         let Some((origin, _)) = self.opened.as_ref() else { return false; };
         if !notification_game_origin(origin) { return false; }
+        let frame = ctx.cumulative_frame_nr();
+        // Input capture and paint can see the same Back, including an egui retry.
+        if self.notification_game.back_frame == Some(frame) { return true; }
         let editing = self.notification_game.draft.take().is_some();
         if !editing && self.notification_game.query.is_empty() { return false; }
+        self.notification_game.back_frame = Some(frame);
         if !editing { self.notification_game.query.clear(); }
         self.notification_game.input = Default::default();
         let visible = super::notifications::notification_game_options(
             &origin.options.entries, &self.notification_game.query);
         let focus = notification_game_anchor(&[], &visible, None, notification_game_selected(origin));
-        if let Some((_, opened)) = self.opened.as_mut() { *opened = ctx.cumulative_frame_nr(); }
+        if let Some((_, opened)) = self.opened.as_mut() { *opened = frame; }
         self.notification_game_reflow(ctx, focus);
         true
     }

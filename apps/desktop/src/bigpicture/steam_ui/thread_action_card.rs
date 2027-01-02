@@ -682,15 +682,36 @@ fn reply_field(bounds: Rect, scale: f32, keyboard_height: f32, dock_top: bool) -
     (field.is_positive() && inner.is_positive() && band.contains_rect(field)).then_some((field,inner))
 }
 
-fn button(bp:&mut BigPicture,ui:&Ui,s:f32,dim:Color32,scope:Id,rev:u64,tag:&'static str,label:&str,
-    left:f32,y:f32,width:f32,bounds:Rect,active:bool,available:bool)->(f32,bool)
+// Shared geometry is kept separate from focus/dispatch so a real headless
+// paint can check layout without constructing a social action or service.
+fn action_card_button_layout(p:&egui::Painter,s:f32,left:f32,y:f32,width:f32,label:&str)
+    -> (Rect,std::sync::Arc<egui::Galley>)
 {
-    let p=ui.painter().with_clip_rect(bounds);
     let mut job=egui::text::LayoutJob::simple(label.to_owned(),w::font(19.0*s),Color32::WHITE,(width-20.0*s).max(1.0));
     job.wrap.break_anywhere=true;
     let galley=p.layout_job(job);
     let height=(48.0*s).max(galley.size().y+16.0*s).max(paint::MIN_HIT_TARGET_PX);
     let rect=Rect::from_min_size(pos2(left,y),vec2(width,height));
+    (rect,galley)
+}
+
+fn action_card_text(p:&egui::Painter,s:f32,left:f32,width:f32,y:f32,value:&str)->Rect {
+    // Literal Home review/draft text is private even when it happens
+    // to equal a QA control label. Do not register it with QA paint.
+    let mut job=egui::text::LayoutJob::simple(value.to_owned(),w::font(18.0*s),Color32::WHITE,width.max(1.0));
+    job.wrap.break_anywhere=true;
+    job.round_output_to_gui=false;
+    let galley=p.layout_job(job);
+    let rect=Rect::from_min_size(pos2(left,y),galley.size());
+    p.galley(rect.min,galley,Color32::WHITE);
+    rect
+}
+
+fn button(bp:&mut BigPicture,ui:&Ui,s:f32,dim:Color32,scope:Id,rev:u64,tag:&'static str,label:&str,
+    left:f32,y:f32,width:f32,bounds:Rect,active:bool,available:bool)->(f32,bool)
+{
+    let p=ui.painter().with_clip_rect(bounds);
+    let (rect,galley)=action_card_button_layout(&p,s,left,y,width,label);
     let id=scope.with(("thread-action-card",tag));
     let enabled=active && available;
     let visible=enabled && bounds.contains_rect(super::detail_secondary_hit_rect(rect));
@@ -748,17 +769,7 @@ fn draw_inner(actions:&Actions,bp:&mut BigPicture,ui:&Ui,s:f32,dim:Color32,scope
     let mut choice=None;
     let mut text_slot=0u32;
     let mut text=|bp:&mut BigPicture,y:f32, value:&str| {
-        let area={
-            // Literal Home review/draft text is private even when it happens
-            // to equal a QA control label. Do not register it with QA paint.
-            let mut job=egui::text::LayoutJob::simple(value.to_owned(),w::font(18.0*s),Color32::WHITE,width.max(1.0));
-            job.wrap.break_anywhere=true;
-            job.round_output_to_gui=false;
-            let galley=p.layout_job(job);
-            let rect=Rect::from_min_size(pos2(left,y),galley.size());
-            p.galley(rect.min,galley,Color32::WHITE);
-            rect
-        };
+        let area=action_card_text(&p,s,left,width,y,value);
         if area.is_finite() && area.is_positive() {
             let step=(bounds.height()*0.45).max(24.0*s);
             if area.height()>step && step.is_finite() && step>0.0 {
@@ -2287,5 +2298,100 @@ fn w53_thread_card_skips_unavailable_actions_before_cancel_without_replaying_inp
         assert_eq!(frame(&actions, true, None, false, vec![touch(false)]).1, None);
         assert_eq!(frame(&actions, true, None, false, vec![touch(true)]).1, None);
         assert_eq!(frame(&actions, true, None, false, vec![touch(false)]).1, Some(Choice::Edit));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m54o_card_placeholder_reflow_keeps_button_ink_and_retires_old_contact() {
+    let ctx = Context::default();
+    ui::install_fonts(&ctx);
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let view = Rect::from_min_size(pos2(0.0,0.0),vec2(680.0,720.0));
+    let long = "Synthetic_guide_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".repeat(1);
+    for scale in [1.0_f32,1.25,1.42,1.5] {
+        for width in [92.0_f32,157.25,228.5] {
+            let mut measured = Vec::new();
+            let bounds=Rect::from_min_size(pos2(10.25,12.5), vec2(width+16.0,650.0));
+            let mut gesture = super::DetailPrimaryGesture::default();
+            let binding = Id::new(("synthetic-thread-card",scale.to_bits(),width.to_bits()));
+            for body in ["Loading",long.as_str()] {
+                let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(view),..Default::default()},|ui| {
+                    let p=ui.painter().with_clip_rect(bounds);
+                    let left=bounds.left()+8.0;
+                    let top=bounds.top()+6.0;
+                    let content=action_card_text(&p,scale,left,width,top,body);
+                    let (button,caption)=action_card_button_layout(&p,scale,left,content.bottom()+8.0*scale,
+                        width,"Synthetic long review action");
+                    let (cancel,cancel_label)=action_card_button_layout(&p,scale,left,button.bottom()+8.0*scale,
+                        width,"Cancel");
+                    assert!(content.width()<=width+0.01);
+                    assert!(button.top()>content.bottom() && cancel.top()>button.bottom());
+                    for (row,ink) in [(button,caption),(cancel,cancel_label)] {
+                        assert!(row.height()>=paint::MIN_HIT_TARGET_PX);
+                        assert!(ink.size().x<=row.width()+0.01 && ink.size().y<=row.height());
+                        let rect=Rect::from_center_size(row.center(),ink.size());
+                        assert!(row.contains_rect(rect));
+                        p.rect_filled(row,0.0,Color32::DARK_GRAY);
+                        p.galley(rect.min,ink,Color32::WHITE);
+                    }
+                    let raw_hit=super::detail_secondary_hit_rect(button);
+                    assert!(raw_hit.width()>=paint::MIN_HIT_TARGET_PX && raw_hit.height()>=paint::MIN_HIT_TARGET_PX);
+                    // Source geometry can exceed the viewport on narrow text.
+                    // Do not assert a contact for a clipped row: remeasure the
+                    // exact box after a synthetic vertical reveal.
+                    let reveal=(raw_hit.bottom()-bounds.bottom()+8.0*scale).max(0.0);
+                    let visible_row=button.translate(vec2(0.0,-reveal));
+                    let hit=super::detail_secondary_hit_rect(visible_row);
+                    assert!(bounds.contains_rect(hit));
+                    let key=super::detail_gesture_geometry(binding,hit,bounds);
+                    measured.push((content,button,key));
+                });
+                textures.finish(&mut out);
+            }
+            let (placeholder,old_row,old_key)=measured[0];
+            let (loaded,new_row,new_key)=measured[1];
+            assert!(loaded.height()>placeholder.height() && new_row.top()>old_row.top());
+            assert_ne!(old_key,new_key);
+            // Exact shared gesture reducer: opening and hold may never carry a
+            // release to a newly laid out action, even if its ID is unchanged.
+            assert!(!gesture.observe_presented(0,Some(old_key),false,false,false,false,false,true,false));
+            assert!(!gesture.observe_presented(1,Some(old_key),true,true,true,false,false,false,false));
+            assert!(!gesture.observe_presented(2,Some(new_key),false,true,false,true,true,true,false));
+            // After adopting new paint, a distinct fresh touch is accepted.
+            assert!(!gesture.observe_presented(3,Some(new_key),true,true,true,false,false,false,false));
+            assert!(gesture.observe_presented(4,Some(new_key),false,true,false,true,true,true,false));
+            // A controller edge in a moved/revealing batch cannot activate.
+            assert!(!gesture.observe_presented(5,Some(new_key),false,false,false,false,false,true,true));
+            assert!(gesture.observe_presented(6,Some(new_key),false,false,false,false,false,true,false));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m54o_reply_placeholder_clears_old_scroll_and_reopens_with_real_visible_ink() {
+    let ctx=Context::default();
+    ui::install_fonts(&ctx);
+    let mut textures=crate::test_textures::FrameTextures::default();
+    let view=Rect::from_min_size(pos2(0.0,0.0),vec2(320.0,280.0));
+    let text="Synthetic_unbroken_ABCDEFGHIJKLM0123456789 中文\n".repeat(9);
+    for scale in [1.0_f32,1.42,1.5] {
+        let field=Rect::from_min_size(pos2(25.25,32.5),vec2(140.25,52.0*scale));
+        let clip=field.shrink(0.25);
+        let mut scroll=0.0;
+        for (draft,end) in [(text.as_str(),text.chars().count()),("",0),("New",3)] {
+            let mut observed=None;
+            let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(view),..Default::default()},|ui| {
+                observed=paint_wrapped_reply(&ui.painter().with_clip_rect(clip),field,draft,
+                    egui::FontId::proportional(18.0*scale),Color32::WHITE,Color32::GRAY,
+                    Color32::BLUE,1.0,end,None,&mut scroll);
+            });
+            textures.finish(&mut out);
+            let cursor=observed.expect("real caret ink intersects field");
+            assert!(clip.contains_rect(cursor)&&cursor.is_positive());
+            if draft==text.as_str() {assert!(scroll>0.0);}
+            else {assert_eq!(scroll,0.0,"placeholder or short new content cannot retain old offset");}
+        }
     }
 }

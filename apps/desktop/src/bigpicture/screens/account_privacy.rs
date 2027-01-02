@@ -95,6 +95,18 @@ fn error_status(err: PrivateAppActorError) -> Status {
     }
 }
 
+// The actor's coarse NotCurrent/StaleSnapshot can be issued before Toggle
+// or when an in-flight Toggle / independent Get loses its lease. Once this
+// panel submitted a change, neither proves the server did not apply it.
+// Keep exact typed NotIssued, Busy, Rejected and Mismatch outcomes distinct.
+fn pending_error_status(err: PrivateAppActorError) -> Status {
+    match err {
+        PrivateAppActorError::NotCurrent | PrivateAppActorError::StaleSnapshot => Status::Unconfirmed,
+        _ => error_status(err),
+    }
+}
+
+
 fn readback_status(read: &PrivateAppReadback, scope: Scope, state: &State) -> Option<Status> {
     if !scope.current(state) || read.owner() != scope.owner || read.login_epoch() != scope.epoch
         || read.app_id() != scope.app || !state.private_app_readback_current(read) { return None; }
@@ -368,7 +380,7 @@ impl Panel {
                 match reply.try_recv() {
                     Ok(Ok(_)) => pending.reply = None,
                     Ok(Err(error)) => {
-                        let reason = error_status(error);
+                        let reason = pending_error_status(error);
                         self.fail(reason);
                         return reason;
                     }
@@ -396,7 +408,7 @@ impl Panel {
                     None => Status::Unconfirmed,
                 },
                 Some(PrivateAppViewState::Applying | PrivateAppViewState::Loading) => Status::Applying,
-                Some(PrivateAppViewState::Unavailable(error)) => error_status(error),
+                Some(PrivateAppViewState::Unavailable(error)) => pending_error_status(error),
                 None => Status::Unconfirmed,
             };
             let result = observed;
@@ -1127,6 +1139,140 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn m54o_pending_revocation_after_submit_is_unconfirmed_and_requires_fresh_review() {
+        use client::{Event, Link};
+        use client::profile_edit::private_apps::{PrivateAppChangeError as C, PrivateAppError as R};
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+        state.apply(&Event::Apps(vec![model::OwnedApp {
+            app_id: 42, kind: "game".into(), ..Default::default()
+        }]));
+        let live = scope(7,9,42,1);
+        publish_license(&mut state,live,&[42]);
+        let opener = Id::unique("m54o-private-review");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = Client::from_sender(tx);
+        for desired in [false,true] {
+            for revoked in [PrivateAppActorError::StaleSnapshot, PrivateAppActorError::NotCurrent] {
+                let mut panel = Panel::default();
+                panel.enter(Some(live),10);
+                panel.inject_test_status(live,Status::Ready { private: !desired, dlc: 0, mixed: false });
+                assert!(panel.begin_review(live,&state,10,opener,desired));
+                let rev = panel.revision();
+                panel.enter(Some(live),11);
+                assert!(panel.confirm(Some(live),&state,&client,11,rev));
+                assert_eq!(panel.take_test_confirm_writes(),vec![(live,desired,ReviewMode::Invert)]);
+                // Actual production reply consumer. The actor uses StaleSnapshot
+                // both before sending and when a hint invalidates a fresh Get
+                // after Toggle was already issued. It cannot prove no change.
+                let (send,receive) = tokio::sync::oneshot::channel();
+                panel.pending = Some(PendingChange { desired,dlc:None,reply:Some(receive) });
+                assert_eq!(panel.status(&state),Status::Applying);
+                assert!(panel.waiting());
+                assert!(send.send(Err(revoked)).is_ok());
+                assert_eq!(panel.status(&state),Status::Unconfirmed,
+                    "ambiguous pending invalidation must not be ordinary stale selection");
+                assert!(!panel.waiting() && panel.presentation.is_none() && panel.watch.is_none());
+                assert!(panel.pending.is_none() && panel.synthetic_status.is_none());
+                assert!(!panel.begin_review(live,&state,11,opener,!desired));
+                assert!(!panel.confirm(Some(live),&state,&client,11,rev));
+                assert!(panel.take_test_confirm_writes().is_empty());
+                assert!(rx.try_recv().is_err());
+                assert_eq!(panel.status(&state),Status::Unconfirmed);
+
+                // A newly published synthetic current Get can establish either
+                // value; it does not retry. Reverse requires a later new review.
+                panel.inject_test_status(live,Status::Ready { private: desired,dlc:0,mixed:false });
+                assert_eq!(panel.status(&state),Status::Ready { private:desired,dlc:0,mixed:false });
+                assert!(!panel.begin_review(live,&state,11,opener,desired));
+                assert!(panel.begin_review(live,&state,11,opener,!desired));
+                let fresh = panel.revision();
+                panel.enter(Some(live),12);
+                assert!(panel.confirm(Some(live),&state,&client,12,fresh));
+                assert_eq!(panel.take_test_confirm_writes(),vec![(live,!desired,ReviewMode::Invert)]);
+                panel.inject_test_pending_error(!desired,PrivateAppActorError::Change(
+                    C::ToggleUnconfirmed(R::Rejected(2))));
+                assert_eq!(panel.status(&state),Status::Rejected);
+                assert!(!panel.waiting() && !panel.begin_review(live,&state,12,opener,!desired));
+                assert!(panel.take_test_confirm_writes().is_empty());
+                assert!(rx.try_recv().is_err());
+            }
+        }
+
+        let mut switched = Panel::default();
+        switched.enter(Some(live),20);
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        switched.pending = Some(PendingChange { desired:true,dlc:None,reply:Some(receiver) });
+        assert_eq!(switched.status(&state),Status::Applying);
+        state.apply(&Event::LoggedIn { steam_id:8, account:"fixture-new".into() });
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&Event::LaunchEpoch { owner:8, epoch:10 });
+        state.apply(&Event::Apps(vec![model::OwnedApp { app_id:42, kind:"game".into(), ..Default::default() }]));
+        let successor = scope(8,10,42,2);
+        publish_license(&mut state,successor,&[42]);
+        switched.enter(Some(successor),21);
+        assert!(sender.send(Err(PrivateAppActorError::StaleSnapshot)).is_err());
+        assert_eq!(switched.status(&state),Status::Unread);
+        assert!(!switched.take_review_return(Some(successor)));
+        assert!(switched.take_test_confirm_writes().is_empty());
+    }
+
+    #[test]
+    fn m54o_pending_known_rejection_and_not_issued_are_not_ambiguous_success() {
+        use client::{Event, Link};
+        use client::profile_edit::private_apps::{PrivateAppChangeError as C, PrivateAppError as R};
+        use PrivateAppActorError as E;
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+        state.apply(&Event::Apps(vec![model::OwnedApp {
+            app_id: 42, kind: "game".into(), ..Default::default()
+        }]));
+        let live = scope(7,9,42,1);
+        publish_license(&mut state,live,&[42]);
+        let ready = Status::Ready { private: false,dlc:0,mixed:false };
+        let cases = [
+            (E::Busy,Status::Busy),
+            (E::Change(C::NotIssued(R::WrongOwner)),Status::Expired),
+            (E::Change(C::NotIssued(R::Offline)),Status::Unavailable),
+            (E::Change(C::NotIssued(R::Timeout)),Status::TimedOut),
+            (E::Change(C::NotIssued(R::Rejected(2))),Status::Rejected),
+            (E::Change(C::ToggleUnconfirmed(R::Rejected(2))),Status::Rejected),
+            (E::Change(C::ReadbackUnconfirmed(R::Rejected(2))),Status::Unconfirmed),
+            (E::Change(C::ReadbackMismatch),Status::Mismatch),
+        ];
+        for (error, expected) in cases {
+            let mut panel = Panel::default();
+            panel.enter(Some(live),10);
+            panel.inject_test_status(live,ready);
+            panel.inject_test_pending_error(true,error);
+            assert_eq!(panel.status(&state),expected,"specific actor error {error:?}");
+            assert_eq!(panel.status(&state),expected);
+            assert!(panel.pending.is_none() && panel.presentation.is_none() && panel.synthetic_status.is_none());
+            assert!(!panel.waiting());
+            assert!(!panel.begin_review(live,&state,10,Id::unique("m54o-no-retry"),true));
+        }
+        // Consumed success receipt alone, without a published watch proof,
+        // and a transport with no terminal result both remain unconfirmed.
+        let mut panel = Panel::default();
+        panel.enter(Some(live),10);
+        panel.inject_test_status(live,ready);
+        panel.pending = Some(PendingChange { desired:true,dlc:None,reply:None });
+        assert_eq!(panel.status(&state),Status::Unconfirmed);
+        panel.inject_test_status(live,ready);
+        let (send,receive) = tokio::sync::oneshot::channel();
+        panel.pending = Some(PendingChange { desired:true,dlc:None,reply:Some(receive) });
+        drop(send);
+        assert_eq!(panel.status(&state),Status::Unconfirmed);
+        assert!(panel.pending.is_none() && panel.synthetic_status.is_none());
+        assert!(!panel.waiting());
+    }
+
 
     #[test]
     fn m51d_timeout_reopen_cannot_adopt_an_old_visibility_control() {

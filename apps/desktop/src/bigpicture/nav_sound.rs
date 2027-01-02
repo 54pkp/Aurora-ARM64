@@ -1799,6 +1799,110 @@ use crate::test_textures::FrameTextures;
     }
 
 
+
+    #[test]
+    fn m54o_hover_background_return_touch_and_fresh_pad_each_have_their_own_feedback() {
+        use egui::{Event, Key, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let a = egui::Id::new("m54o-nav-a");
+        let b = egui::Id::new("m54o-nav-b");
+        let row = |y| egui::Rect::from_min_size(egui::pos2(25.0, y), egui::vec2(150.0, 40.0));
+        let (ra, rb) = (row(28.0), row(90.0));
+        let at = rb.center();
+        let edge = |pressed| Event::PointerButton {
+            pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let touch = |phase| Event::Touch {
+            device_id: TouchDeviceId(4), id: TouchId(1), phase, pos: at, force: None,
+        };
+        let mapped_direction = |key, pressed| Event::Key {
+            key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::NONE,
+        };
+
+        let mut current = a;
+        let (_, cues) = record_test_cues(|| {
+            for (index, (events, live, restored, speech, expected, expected_hover, expected_click)) in [
+                (vec![], true, None, false, a, false, false),
+                (vec![Event::PointerMoved(at)], true, None, false, b, true, false),
+                (vec![Event::WindowFocused(false)], false, None, false, b, false, false),
+                (vec![Event::WindowFocused(true), Event::PointerGone], true, Some(a), false, a, false, false),
+                (vec![touch(TouchPhase::Start), Event::PointerMoved(at), edge(true)], true, None, false, b, false, false),
+                (vec![touch(TouchPhase::End), edge(false)], true, None, false, b, false, true),
+                (vec![mapped_direction(Key::ArrowUp, true)], true, None, false, a, false, false),
+                (vec![mapped_direction(Key::ArrowUp, false), mapped_direction(Key::ArrowDown, true)], true, None, true, b, false, false),
+                (vec![mapped_direction(Key::ArrowDown, false), mapped_direction(Key::ArrowUp, true)], true, None, false, a, false, false),
+            ].into_iter().enumerate() {
+                let start = CAPTURED_CUES.with(|slot| slot.borrow().as_ref().unwrap().len());
+                let mut observed = None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 240.0))),
+                    time: Some(1.0 + index as f64 * 0.05),
+                    events,
+                    focused: live,
+                    ..Default::default()
+                }, |ui| {
+                    let ctx = ui.ctx();
+                    begin_reader_feedback(ctx);
+                    if !live {
+                        finish_reader_feedback(ctx, false, false);
+                        return;
+                    }
+                    {
+                        let _frame = input_frame(ctx);
+                        let policy = set_input_policy(ctx, audible());
+                        let before = current;
+                        let direction = ctx.input(|i| {
+                            if i.key_pressed(Key::ArrowUp) { Some(a) }
+                            else if i.key_pressed(Key::ArrowDown) { Some(b) }
+                            else { None }
+                        });
+                        let pointer_motion = ctx.input(|i| {
+                            i.events.iter().any(|e| matches!(e, Event::PointerMoved(_)))
+                        });
+                        let first = ui.interact(ra, a, egui::Sense::click());
+                        let second = ui.interact(rb, b, egui::Sense::click());
+                        let clicked = second.clicked();
+                        let hover = pointer_motion && second.hovered() && !clicked;
+                        current = direction.or(restored)
+                            .or((hover || clicked).then_some(b)).unwrap_or(before);
+                        if clicked {
+                            let _ = play_generic_focus_confirm(ctx);
+                        }
+                        if verified_focus_move(direction.is_some(), before != current, Some(before), Some(current)) {
+                            let _ = play_input_cue(ctx, Cue::FocusMove, policy.allows_playback());
+                            let _ = play_with_policy(Cue::FocusMove, policy); // same settled move, second caller
+                        }
+                        observed = Some((current, hover, clicked, first.clicked()));
+                    }
+                    finish_reader_feedback(ctx, live, speech);
+                    finish_reader_feedback(ctx, live, false); // same retained frame cannot flush twice
+                });
+                textures.finish(&mut out);
+                assert_eq!(current, expected, "logical row at frame {index}");
+                let expected_cues: &[_] = match index {
+                    5 => &[Cue::Confirm],
+                    6 | 8 => &[Cue::FocusMove],
+                    _ => &[],
+                };
+                CAPTURED_CUES.with(|slot| {
+                    assert_eq!(&slot.borrow().as_ref().unwrap()[start..], expected_cues,
+                        "feedback at logical frame {index}");
+                });
+                if live {
+                    let (_, hover, click, other_click) = observed.expect("foreground frame");
+                    if index != 4 { // touch down can own hover depending on platform pointer emulation
+                        assert_eq!(hover, expected_hover, "actual mouse hover at frame {index}");
+                    }
+                    assert_eq!(click, expected_click, "actual pointer activation at frame {index}");
+                    assert!(!other_click);
+                }
+            }
+        });
+        assert_eq!(cues, [Cue::Confirm, Cue::FocusMove, Cue::FocusMove]);
+    }
+
+
     #[test]
     fn m49u_retained_feedback_after_touch_release_and_held_pad_boundary() {
         use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
