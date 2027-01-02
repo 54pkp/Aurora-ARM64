@@ -1065,9 +1065,93 @@ mod tests {
             assert!(picker.take_read_focus(app).is_none());
         }
         let shown = wine_version_snapshot(app).unwrap();
+        assert_m55k_download_gap_rebinds_only_fresh_installed_rows(shown.clone(), app);
         assert_m42n_relabel_and_shortcut_refresh(shown.clone(), app);
         assert_m46f_same_label_carrier_loss_retires_cancelled_refresh(shown.clone(), app);
         assert_m43r_readback_focus_uses_unchanged_carrier_not_old_list_or_pin(shown, app);
+    }
+
+    // Losing the installed target may happen without changing the app or the
+    // displayed version, e.g. while files are being downloaded again. Retire
+    // the entire picker visit, not just the rows removed from that frame.
+    fn assert_m55k_download_gap_rebinds_only_fresh_installed_rows(
+        mut before: WineVersionSnapshot,
+        app: u32,
+    ) {
+        let stable = "12.10";
+        let replacement = "12.10.1";
+        let prefs = 87;
+        let now = Instant::now();
+        let bound = Target {
+            owner: 17,
+            login_epoch: 4,
+            playing_revision: 9,
+            playback: Playback::Idle,
+            app,
+            title: "Same synthetic game".into(),
+        };
+        before.host = Some("fixture-arm64-a".into());
+        before.current = Some(stable.into());
+        before.available = [stable, "12.1", stable].map(str::to_owned).to_vec();
+        let mut picker = Picker {
+            target: Some(bound.clone()),
+            open: true,
+            custom_wrapper: Some(false),
+            ..Default::default()
+        };
+        picker.publish_read(before.clone(), now, prefs);
+        picker.write_notice = Some(WriteNotice::Saved);
+        let old_row = picker.row_id("wine-version-select")
+            .with((app, before.host.as_deref(), stable));
+
+        let (old_tx, old_rx) = mpsc::channel();
+        picker.pending = Some(PendingRead {
+            rx: old_rx, started: now, preferences: prefs, recheck: true,
+        });
+        // Drive the production target-reconciliation boundary as if the
+        // installed-only lookup had returned None; no download is invoked.
+        assert_eq!(picker.reconcile_target(None), (true, true));
+        assert!(old_tx.send(Ok(ReadReceipt {
+            snapshot: before.clone(), checked_at: now,
+        })).is_err());
+        assert!(!picker.open && picker.snapshot.is_none());
+        assert_eq!(picker.write_notice, None);
+        assert_eq!(picker.input(Press::A, Some(old_row)), Some(true));
+
+        // Same AppID, game title and preference revision do not resume the
+        // old gesture. A fresh visit receives a different source and releases.
+        assert_eq!(picker.reconcile_target(Some(bound)), (false, true));
+        assert_eq!(picker.input(Press::A, Some(old_row)), None);
+        let mut fresh = before;
+        fresh.host = Some("fixture-arm64-b".into());
+        fresh.available = [replacement, "12.1", replacement].map(str::to_owned).to_vec();
+        let (tx, rx) = mpsc::channel();
+        picker.open = true;
+        picker.custom_wrapper = Some(false);
+        picker.refresh_with(Some(ReadFocus::Refresh), || {
+            PendingRead::foreground(rx, now, prefs)
+        });
+        assert_eq!(picker.poll_read(now, prefs), Some(READ_TIMEOUT));
+        assert!(picker.snapshot.is_none() && picker.take_read_focus(app).is_none());
+
+        tx.send(Ok(ReadReceipt { snapshot: fresh, checked_at: now })).unwrap();
+        assert_eq!(picker.poll_read(now, prefs), None);
+        assert_eq!(picker.take_read_focus(app), Some(picker.row_id("wine-version-refresh")));
+        let current = picker.snapshot.as_ref().unwrap();
+        let host = current.host.as_deref();
+        let saved = current.current.as_deref();
+        let selected = verified_selection(saved, host, &current.available, picker.custom_wrapper);
+        assert_eq!(selected, None);
+        assert_eq!(format_version_status(selected, saved), format!("{} ({stable})", t!("Unavailable")));
+        assert_eq!(
+            version_rows(&current.available, selected).collect::<Vec<_>>(),
+            [(replacement, format!("Wine {replacement}"), false), ("12.1", "Wine 12.1".into(), false)]
+        );
+        assert!(!allowed(host, &current.available, saved, Some(stable), picker.custom_wrapper));
+        assert!(allowed(host, &current.available, saved, Some(replacement), picker.custom_wrapper));
+        assert!(allowed(host, &current.available, saved, None, picker.custom_wrapper));
+        assert_ne!(old_row, picker.row_id("wine-version-select").with((app, host, replacement)));
+        assert_eq!(picker.write_notice, None);
     }
 
     // The installed carrier can disappear or be replaced by a build of the

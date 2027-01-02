@@ -377,6 +377,21 @@ impl SystemStatus {
         }
     }
 
+    /// The low-battery guard needs proof of a new non-discharge cycle, not
+    /// the broad direction used by the other power policies. A stopped pack
+    /// may simply be between reads (including while AC is still disconnected).
+    /// Contradictory charge/full with an explicit offline supply is likewise
+    /// not proof of recovery. Preserve the original discharge and charge
+    /// evidence when it is known; missing AC alone does not negate a charge.
+    pub(crate) fn battery_alert_discharge_direction(&self) -> Option<bool> {
+        match self.health.battery {
+            Battery::Present { charge: Charge::Discharging, .. } => Some(true),
+            Battery::Present { charge: Charge::Charging | Charge::Full, details, .. }
+                if details.vpower_ac != Some(false) => Some(false),
+            _ => None,
+        }
+    }
+
     /// Returns `true` when the system battery is explicitly discharging.
     pub(crate) fn battery_discharging(&self) -> bool {
         self.battery_discharge_direction() == Some(true)
@@ -1775,6 +1790,13 @@ impl BatteryReadback {
         HUD_PACK_TICKET_AGE.checked_sub(age).filter(|d| !d.is_zero())
     }
 
+    // The performance profile shows pack power independently of percentage,
+    // but it must not outlive the exact same original battery observation.
+    fn profile_pack_at(self, now: Instant, wake_epoch: u64) -> Option<PackReadout> {
+        self.remaining_at(now, wake_epoch)?;
+        Some(self.battery.pack_readout())
+    }
+
     /// Pin every live HUD field to one immutable worker ticket and wake.
     /// The power projection does not require a percentage or a valid ETA.
     fn hud_at(self, now: Instant, wake_epoch: u64) -> Option<(HudBatteryValues, Duration)> {
@@ -1867,14 +1889,11 @@ impl SystemStatus {
         supplement_pack_fields(row, read_pack_field)
     }
 
-    /// The system worker normally refreshes every 15 seconds; do not replay an old
-    /// reading if it stops. This path only copies a sample and never touches sysfs.
+    /// Copy the same current worker ticket used by HUD/QAM, without any
+    /// sensor I/O, cache renewal or replay after a resume.
     pub(crate) fn latest_pack_readout() -> Option<PackReadout> {
-        let now = Instant::now();
-        PACK_CACHE.try_lock().ok()?.as_ref().and_then(|sample| {
-            sample_age(now, sample.stamp.started, Duration::from_secs(30))
-                .map(|_| sample.battery.pack_readout())
-        })
+        let sample = (*PACK_CACHE.try_lock().ok()?)?;
+        sample.profile_pack_at(Instant::now(), crate::odin_resume::recovery::global_wake_epoch())
     }
 
     /// Passive HUD value and remaining original battery-ticket lifetime.
@@ -2827,6 +2846,38 @@ pub(crate) fn read_armada_charging_eta_async(ctx: Option<&egui::Context>) -> Opt
 #[cfg(test)]
 mod pack_power_tests {
     #[test]
+    fn m55e_performance_draw_does_not_outlive_the_original_pack_ticket() {
+        use super::{Battery, BatteryReadback, Charge, Details, HostReadStamp, HUD_PACK_TICKET_AGE};
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let sample = |started, wake_epoch, battery| BatteryReadback {
+            stamp: HostReadStamp { started, wake_epoch },
+            battery,
+        };
+        let discharge = |power_mw| Battery::Present {
+            percent: None,
+            charge: Charge::Discharging,
+            details: Details { power_mw, vpower_ac: Some(false), ..Details::default() },
+        };
+        let old = sample(start, 7, discharge(Some(7_400)));
+        let power = |receipt: BatteryReadback, now, wake| receipt.profile_pack_at(now, wake)
+            .and_then(|p| p.system_power_watts);
+        let edge = start + HUD_PACK_TICKET_AGE;
+        assert_eq!(power(old, edge - Duration::from_millis(1), 7), Some(7.4));
+        assert_eq!(power(old, edge, 7), None);
+        assert_eq!(power(old, start, 8), None, "resume need not advance the monotonic clock");
+        let future = sample(start + Duration::from_millis(1), 7, discharge(Some(7_400)));
+        assert_eq!(power(future, start, 7), None);
+
+        let next = start + Duration::from_secs(1);
+        assert_eq!(power(sample(next, 8, discharge(None)), next, 8), None);
+        assert_eq!(power(sample(next, 8, Battery::Unknown), next, 8), None);
+        assert_eq!(power(sample(next, 8, discharge(Some(0))), next, 8), Some(0.0));
+        assert_eq!(power(sample(next, 8, discharge(Some(8_650))), next, 8), Some(8.65));
+    }
+
+    #[test]
     fn w52_hud_pack_ticket_expires_without_renewal_or_requiring_a_percentage() {
         use std::time::{Duration, Instant};
         let start = Instant::now();
@@ -3293,6 +3344,91 @@ mod pack_power_tests {
 #[cfg(test)]
 mod low_battery_direction_tests {
     use super::{Battery, Charge, Details, Health, SystemStatus};
+
+    #[test]
+    fn m55i_alert_direction_requires_recovery_evidence_without_changing_power_policy() {
+        for (charge, ac, direction, alert) in [
+            (Charge::Discharging, Some(false), Some(true), Some(true)),
+            (Charge::Discharging, Some(true), Some(true), Some(true)),
+            (Charge::Discharging, None, Some(true), Some(true)),
+            (Charge::Stopped, Some(false), Some(false), None),
+            (Charge::Stopped, Some(true), Some(false), None),
+            (Charge::Stopped, None, Some(false), None),
+            (Charge::Unknown, Some(false), None, None),
+            (Charge::Unknown, Some(true), None, None),
+            (Charge::Charging, Some(false), Some(false), None),
+            (Charge::Full, Some(false), Some(false), None),
+            (Charge::Charging, Some(true), Some(false), Some(false)),
+            (Charge::Full, Some(true), Some(false), Some(false)),
+            (Charge::Charging, None, Some(false), Some(false)),
+            (Charge::Full, None, Some(false), Some(false)),
+        ] {
+            let mut status = SystemStatus::default();
+            Health {
+                battery: Battery::Present {
+                    percent: Some(5),
+                    charge,
+                    details: Details { vpower_ac: ac, ..Details::default() },
+                },
+                ..Health::default()
+            }.apply(&mut status);
+            assert_eq!(status.battery_percent, Some(5));
+            assert_eq!(status.battery_discharge_direction(), direction);
+            assert_eq!(status.battery_alert_discharge_direction(), alert);
+            if let Some(ac) = ac {
+                assert_eq!(status.on_ac_power(), Some(ac));
+            }
+        }
+    }
+
+    #[test]
+    fn m55i_alert_cycle_preserves_cancel_across_stopped_and_recovers_only_with_charge() {
+        use crate::bigpicture::system::display_ergonomics::{
+            BatteryAlertAction as A, BatteryAlertLevel as L, BatteryGuard,
+        };
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        let mut guard = BatteryGuard::default();
+        let tick = |guard: &mut BatteryGuard, n, charge, ac| {
+            let mut status = SystemStatus::default();
+            Health {
+                battery: Battery::Present {
+                    percent: Some(5), charge,
+                    details: Details { vpower_ac: ac, ..Details::default() },
+                },
+                ..Health::default()
+            }.apply(&mut status);
+            let t = now + Duration::from_secs(n);
+            // Same evidence contract as the app alert entry; no device actions.
+            match status.battery_alert_discharge_direction() {
+                Some(known) => guard.update(t, status.battery_percent, known),
+                None => guard.update(t, None, false),
+            }
+        };
+        assert_eq!(tick(&mut guard, 0, Charge::Discharging, Some(false)), A::Toast(L::Critical5));
+        assert_eq!(tick(&mut guard, 1, Charge::Discharging, Some(false)), A::StartCriticalCountdown { secs_remaining: 15 });
+        assert!(guard.cancel_countdown());
+        for (n, phase, ac) in [
+            (2, Charge::Stopped, Some(false)), (4, Charge::Unknown, Some(false)),
+            (6, Charge::Stopped, None), (8, Charge::Charging, Some(false)),
+            (10, Charge::Full, Some(false)), (12, Charge::Stopped, Some(true)),
+        ] {
+            assert_eq!(tick(&mut guard, n, phase, ac), A::None);
+            assert_eq!(tick(&mut guard, n + 1, Charge::Discharging, Some(false)), A::None);
+        }
+        assert_eq!(guard.countdown_remaining_secs(now + Duration::from_secs(20)), None);
+        assert_eq!(tick(&mut guard, 21, Charge::Charging, Some(true)), A::None);
+        assert_eq!(tick(&mut guard, 22, Charge::Discharging, Some(false)), A::Toast(L::Critical5));
+        assert_eq!(tick(&mut guard, 23, Charge::Discharging, Some(false)), A::StartCriticalCountdown { secs_remaining: 15 });
+        assert_eq!(tick(&mut guard, 37, Charge::Discharging, Some(false)), A::None);
+        assert_eq!(tick(&mut guard, 38, Charge::Discharging, Some(false)), A::TriggerCriticalSleep);
+        assert!(guard.permits_pending_sleep(Some(5), Some(true)));
+        assert!(!guard.permits_pending_sleep(Some(5), None));
+        assert_eq!(tick(&mut guard, 39, Charge::Stopped, Some(false)), A::None);
+        assert_eq!(tick(&mut guard, 40, Charge::Discharging, Some(false)), A::None);
+        assert_eq!(guard.countdown_remaining_secs(now + Duration::from_secs(40)), None);
+    }
 
     #[test]
     fn w52_battery_direction_evidence_is_independent_of_real_level_and_ac() {

@@ -1114,6 +1114,7 @@ enum GroupPhase {
 }
 struct GroupControlInner {
     phase: std::sync::Mutex<GroupPhase>,
+    management: std::sync::Mutex<Option<chat_groups::GroupManagementTicket>>,
     running: std::sync::atomic::AtomicBool,
     deadline: std::time::Instant,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -1124,6 +1125,7 @@ impl GroupControl {
     fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
         Self(Arc::new(GroupControlInner {
             phase: std::sync::Mutex::new(GroupPhase::Queued),
+            management: Default::default(),
             running: std::sync::atomic::AtomicBool::new(false),
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
             wake: Arc::new(wake),
@@ -1189,10 +1191,26 @@ impl GroupControl {
         if self.live() { self.terminal(Some(receipt)); } else { self.revoke(); }
         self.0.running.store(false, std::sync::atomic::Ordering::Release);
     }
+    pub(crate) fn bind_management(&self, stamp: chat_groups::GroupManagementTicket) {
+        let mut bound = self.0.management.lock().unwrap_or_else(|e| e.into_inner());
+        if bound.is_none() { *bound = Some(stamp); }
+    }
+
     fn take(&self) -> Option<GroupReceipt> {
         if self.remaining().is_zero() { self.revoke(); }
-        let mut p = self.0.phase.lock().unwrap_or_else(|e| e.into_inner());
-        if let GroupPhase::Terminal { receipt, .. } = &mut *p { receipt.take() } else { None }
+        // Release the phase lock before consulting the actor registry, since
+        // its first-poll boundary can lock the phase to mark an actual write.
+        let receipt = {
+            let mut p = self.0.phase.lock().unwrap_or_else(|e| e.into_inner());
+            if let GroupPhase::Terminal { receipt, .. } = &mut *p { receipt.take() } else { None }
+        }?;
+        if matches!(receipt, GroupReceipt::InviteAccepted { .. } | GroupReceipt::VoiceChannelCreated { .. }) {
+            let stamp = self.0.management.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if stamp.as_ref().is_some_and(|original| !original.still_current()) {
+                return Some(GroupReceipt::Unknown("The original group or permission changed before delivery."));
+            }
+        }
+        Some(receipt)
     }
 }
 
@@ -3742,6 +3760,8 @@ pub enum Event {
     GroupMemberChanged { group_id: GroupChatId, member: ChatGroupMember, change: i32 },
     GroupRoomsChanged { group_id: GroupChatId, default_chat_id: ChatRoomId, rooms: Vec<ChatRoomChannel> },
     GroupInviteResolved { key: String, result: Result<GroupInviteInfo, String> },
+    /// Receipt tied to the original native management command, not a bare group ID.
+    GroupManagement(chat_groups::GroupManagementReceipt),
     GroupInviteLinks { group_id: GroupChatId, result: Result<Vec<GroupInviteLink>, String> },
     GroupBanList { group_id: GroupChatId, result: Result<Vec<GroupBanInfo>, String> },
     GroupMemberSearch { group_id: GroupChatId, results: Vec<Persona> },
@@ -5413,11 +5433,24 @@ impl Client {
     /// Supply the saved device preference before the engine can accept its first login.
     /// It seeds each new login; manual persona changes belong to that login across reconnects.
     pub fn spawn_with_friends_startup(rt: &tokio::runtime::Handle, sink: Sink, sign_in: bool) -> Self {
+        Self::spawn_engine(rt, sink, sign_in, None)
+    }
+
+    /// Startup injection for an independently authenticated, managed
+    /// local clientSettings provider. Existing startup paths deliberately
+    /// pass None; a Client clone or extension cannot install a host.
+    pub fn spawn_with_managed_peer_content(rt: &tokio::runtime::Handle, sink: Sink, sign_in: bool,
+        source: peer_content::ManagedPeerContentSource) -> Self {
+        Self::spawn_engine(rt, sink, sign_in, Some(source))
+    }
+
+    fn spawn_engine(rt: &tokio::runtime::Handle, sink: Sink, sign_in: bool,
+        peer_content_source: Option<peer_content::ManagedPeerContentSource>) -> Self {
         let initial_persona = if sign_in { PersonaState::Online } else { PersonaState::Offline };
         let (tx, rx) = mpsc::unbounded_channel();
         let inbox = session::CloudInbox::default();
         let voice_rooms = VoiceRooms::default();
-        rt.spawn(session::run(rx, sink, inbox.clone(), voice_rooms.clone(), initial_persona));
+        rt.spawn(session::run(rx, sink, inbox.clone(), voice_rooms.clone(), initial_persona, peer_content_source));
         Self { tx: ClientTx::Engine(tx, inbox), transfer_origin: Default::default(),
             legacy_link_origin: Default::default(), generations: Default::default(), voice_rooms, current_controller: Default::default(), invite_lane: Default::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5760,6 +5793,22 @@ impl Client {
         let (req, rx) = peer_content::PeerContentRequest::new(owner, login_epoch, request_id, op)?;
         tx.send(session::Queued::new(Command::PeerContentSettings(req), inbox)).ok()?;
         Some(rx)
+    }
+
+    /// The native Downloads view uses this typed receipt. A Set requires
+    /// the latest actor-issued writable read from the same managed lease.
+    /// Admission is not a confirmation. Request IDs are allocated across
+    /// view instances rather than reusing a canceled view's counter.
+    pub fn try_peer_content_view(&self, owner: SteamId, login_epoch: u64,
+        op: peer_content::PeerContentOp, reviewed: Option<peer_content::PeerContentObservation>)
+        -> Option<(u64, tokio::sync::oneshot::Receiver<peer_content::PeerContentViewReceipt>)> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let ClientTx::Engine(tx, inbox) = &self.tx else { return None; };
+        let id = NEXT.fetch_update(std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed, |n| n.checked_add(1)).ok()?;
+        let (req, rx) = peer_content::PeerContentRequest::new_view(owner, login_epoch, id, op, reviewed)?;
+        tx.send(session::Queued::new(Command::PeerContentSettings(req), inbox)).ok()?;
+        Some((id, rx))
     }
 
     /// Explicit user Read/Retry of chat filtering settings, never a write or

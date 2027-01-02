@@ -1443,4 +1443,106 @@ mod tests {
         assert_eq!(fixture_entry_with_rooms(&state, 22, live_room).unwrap().subtitle,
             Some(i18n::t!("{n} in voice channels", n = 1).to_string()));
     }
+
+    // One room, two independent route changes; stale route results and actor
+    // membership counts must not reanimate old call media after its retirement.
+    #[test]
+    fn m55k_two_route_changes_then_same_room_successor_are_independent() {
+        use model::{ChatGroup, ChatRoomChannel};
+        use model::voice::{Call, CallPhase, CallTarget, Participant, VoiceCallScope,
+            VoiceSessionScope, VoiceSettingsTicket, VoiceRoomTicket};
+        let session = VoiceSessionScope { account: 7, epoch: 8 };
+        let target = CallTarget::Room { group: 22, room: 8 };
+        let old = VoiceCallScope { session, generation: 9, target };
+        let next = VoiceCallScope { generation: 10, ..old };
+        let ticket = VoiceRoomTicket { session, group: 22, room: 8, lease: 1 };
+        let mut state = State::default();
+        state.account = "synthetic".into();
+        state.steam_id = session.account;
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.voice_session_scope = Some(session);
+        state.voice_call_scope = Some(old);
+        state.chat_groups.insert(22, ChatGroup { id: 22, rooms: vec![ChatRoomChannel {
+            id: 8, voice_allowed: true, members_in_voice: vec![7,9,9,0],
+            voice_roster_version: 1, ..Default::default()
+        }], ..Default::default() });
+        let people = vec![Participant { steam_id: session.account, talking: true, ..Default::default() },
+            Participant { steam_id: 9, stream_revision: 2, talking: true, ..Default::default() }];
+        state.voice.call = Some(Call { target, phase: CallPhase::InCall, people,
+            muted: false, deaf: false, mic_problem: None, speaker_problem: None });
+        state.voice_settings.input_volume = 1.0;
+        state.voice_settings.output_volume = 1.0;
+        state.voice_settings.push_to_talk = false;
+        state.voice_settings.readback.session = Some(session);
+        state.voice_settings.readback.capture = Some((old, 5));
+        state.voice_settings.readback.input_device.verified_route = Some((old, "old-in".into()));
+        state.voice_settings.readback.output_device.verified_route = Some((old, "old-out".into()));
+        let read = |s: &State, scope| current_call_media(s, scope, |owner,g,r|
+            owner == session && g == 22 && r == 8);
+        let activity = |s: &State, scope, witness| {
+            read(s, scope).unwrap().party_roster_confirmed(s, scope, witness)
+                .into_iter().map(|row| row.activity).collect::<Vec<_>>()
+        };
+        let count_calls = std::cell::Cell::new(0);
+        let subtitle = |s:&State| entry_with_rooms(s,22,|owner,g,r| owner==session && g==22 && r==8,
+            |_,_| { count_calls.set(count_calls.get()+1); Some(99) }).unwrap().subtitle.unwrap();
+        let talking = i18n::t!("Talking");
+        let idle = i18n::t!("In voice chat");
+        let pending = i18n::t!("Pending");
+        let no = i18n::t!("Not confirmed");
+        let speaker = i18n::t!("Speakers or headphones");
+        assert_eq!(activity(&state,old,Some((ticket,1))), vec![talking,talking]);
+        assert_eq!(subtitle(&state), format!("{idle} · {talking}"));
+        assert_eq!(count_calls.get(), 0, "call entry never reads unrelated member count");
+        let switch = |request| VoiceSettingsTicket { session, call: Some(old), revision: 1, request };
+        state.voice_settings.readback.input_device.pending = Some((switch(11),None));
+        state.voice_settings.readback.output_device.pending = Some((switch(12),None));
+        assert_eq!(read(&state,old).unwrap().mic_label(), pending);
+        assert_eq!(read(&state,old).unwrap().playback_label(), format!("{speaker}: {pending}"));
+        assert_eq!(activity(&state,old,Some((ticket,1))), vec![idle,idle]);
+        // Input returns first; stale output graph cannot become ready while its
+        // own ticket remains pending. A local mute is independent of playback.
+        state.voice_settings.readback.input_device.pending = None;
+        state.voice_settings.readback.input_device.verified_route = Some((old,"new-in".into()));
+        assert_eq!(activity(&state,old,Some((ticket,1))), vec![talking,idle]);
+        state.voice.call.as_mut().unwrap().muted = true;
+        assert_eq!(read(&state,old).unwrap().mic_label(), i18n::t!("Muted"));
+        assert_eq!(activity(&state,old,Some((ticket,1))), vec![i18n::t!("Muted"),idle]);
+        state.voice_settings.readback.output_device.pending = None;
+        state.voice_settings.readback.output_device.verified_route = Some((old,"new-out".into()));
+        assert_eq!(activity(&state,old,Some((ticket,1))), vec![i18n::t!("Muted"),talking]);
+        // Room roster changes while the displayed headcount is the same.
+        let room = &mut state.chat_groups.get_mut(&22).unwrap().rooms[0];
+        room.members_in_voice = vec![7,10,10,0];
+        room.voice_roster_version = 2;
+        assert_eq!(activity(&state,old,Some((ticket,1))), vec![i18n::t!("Muted"),no]);
+        assert_eq!(activity(&state,old,Some((ticket,2))), vec![i18n::t!("Muted"),no]);
+        let retired = read(&state,old).unwrap();
+        // Scope retirement independently hides media, even with raw InCall.
+        state.voice_call_scope = None;
+        assert!(read(&state, old).is_none());
+        assert!(retired.party_roster_confirmed(&state,old,Some((ticket,2))).is_empty());
+        assert_eq!(subtitle(&state), i18n::t!("{n} in voice channels", n=99).to_string());
+        assert_eq!(count_calls.get(), 1, "retired call has only passive count");
+        state.voice_call_scope = Some(next);
+        state.voice.call.as_mut().unwrap().muted = false;
+        state.voice.call.as_mut().unwrap().people[1] =
+            Participant { steam_id: 10, stream_revision: 3, talking: true, ..Default::default() };
+        // Old pending tickets and graph receipts cannot bind the next call.
+        state.voice_settings.readback.input_device.pending=Some((switch(11),None));
+        state.voice_settings.readback.output_device.pending=Some((switch(12),None));
+        assert_eq!(read(&state,next).unwrap().mic_label(), i18n::t!("Selected, not yet verified"));
+        assert_eq!(read(&state,next).unwrap().playback_label(), format!("{speaker}: {no}"));
+        assert_eq!(activity(&state,next,Some((ticket,2))), vec![idle,idle]);
+        assert_eq!(subtitle(&state), idle);
+        assert_eq!(count_calls.get(), 1, "new call does not adopt passive count");
+        assert!(retired.party_roster_confirmed(&state,next,Some((ticket,2))).is_empty());
+        state.voice_settings.readback.output_device.verified_route=Some((next,"next-out".into()));
+        assert_eq!(activity(&state,next,Some((ticket,2))), vec![idle,talking]);
+        state.voice_settings.readback.capture=Some((next,6));
+        state.voice_settings.readback.input_device.verified_route=Some((next,"next-in".into()));
+        assert_eq!(activity(&state,next,Some((ticket,2))), vec![talking,talking]);
+    }
+
 }

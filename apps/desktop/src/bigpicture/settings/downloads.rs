@@ -9,6 +9,262 @@ use crate::builtin::settings::{UpdateDefaultReview, automatic_gate_detail, autom
 use download_rate::{CAP_INPUT_MAX_BYTES, MAX_CAP_KIB, MIN_CAP_KIB, cap_input_is_bounded, rate_decimal_separator};
 pub(super) mod queue_readout;
 
+use client::peer_content::{
+    PeerContentMode as HostMode, PeerContentOp as HostOp, PeerContentObservation,
+    PeerContentReceipt, PeerContentResult, PeerContentViewReceipt,
+};
+
+const OUTBOUND_MODES: [HostMode; 4] = [
+    HostMode::Off, HostMode::SameUser, HostMode::Friends, HostMode::AnyUser,
+];
+
+fn host_mode_label(mode: HostMode) -> &'static str {
+    match mode {
+        HostMode::Off => t!("Off"),
+        HostMode::SameUser => t!("Only my own devices"),
+        HostMode::Friends => t!("Friends"),
+        HostMode::AnyUser => t!("Any user"),
+    }
+}
+
+fn outbound_receipt_matches(receipt: &PeerContentReceipt, owner: model::SteamId,
+    login: u64, id: u64, op: HostOp) -> bool {
+    receipt.owner == owner && receipt.login_epoch == login
+        && receipt.request_id == id && receipt.op == op
+}
+
+#[cfg(test)]
+#[test]
+fn m55b_outbound_receipt_must_match_exact_current_request() {
+    let good = PeerContentReceipt { owner: 7, login_epoch: 13, request_id: 24,
+        op: HostOp::Read, result: PeerContentResult::Unavailable(
+            client::peer_content::PeerContentReason::ManagedHostUnavailable) };
+    assert!(outbound_receipt_matches(&good,7,13,24,HostOp::Read));
+    assert!(!outbound_receipt_matches(&good,8,13,24,HostOp::Read));
+    assert!(!outbound_receipt_matches(&good,7,14,24,HostOp::Read));
+    assert!(!outbound_receipt_matches(&good,7,13,23,HostOp::Read));
+    assert!(!outbound_receipt_matches(&good,7,13,24,HostOp::Set(HostMode::Off)));
+}
+
+struct HostPanelPending {
+    id: u64,
+    op: HostOp,
+    reply: tokio::sync::oneshot::Receiver<PeerContentViewReceipt>,
+}
+
+struct HostTransferPanel {
+    scope: DownloadScope,
+    page: (u64, u64),
+    viewport: egui::ViewportId,
+    ctx: egui::Context,
+    seen_frame: u64,
+    lease: std::sync::Arc<()>,
+    revision: u64,
+    pending: Option<HostPanelPending>,
+    observation: Option<PeerContentObservation>,
+    draft: Option<HostMode>,
+    refresh_expected: Option<HostMode>,
+    verified_write: bool,
+    unavailable: bool,
+}
+
+thread_local! {
+    static OUTBOUND_HOST_PANEL: std::cell::RefCell<Option<HostTransferPanel>> =
+        const { std::cell::RefCell::new(None) };
+}
+fn host_panel_key() -> Id { Id::unique("dl-outbound-host-panel-context") }
+
+impl HostTransferPanel {
+    fn same_scope(&self, scope: DownloadScope) -> bool {
+        scope.region_ready() && (self.scope.owner,self.scope.login_epoch,self.scope.epoch)
+            == (scope.owner,scope.login_epoch,scope.epoch)
+    }
+    fn painted(&mut self, scope: DownloadScope) -> bool {
+        let frame = self.ctx.cumulative_frame_nr();
+        if !self.same_scope(scope) || self.ctx.viewport_id() != self.viewport
+            || !(frame == self.seen_frame || self.seen_frame.checked_add(1) == Some(frame))
+        { return false; }
+        self.seen_frame = frame;
+        true
+    }
+    fn current_action(&self, bp: &BigPicture, ctx: &egui::Context,
+        lease: &std::sync::Weak<()>, revision: u64) -> bool {
+        (bp.page_focus_epoch,bp.page_since.to_bits()) == self.page
+            && ctx.viewport_id() == self.viewport && ctx.cumulative_frame_nr() == self.seen_frame
+            && self.revision == revision && lease.ptr_eq(&std::sync::Arc::downgrade(&self.lease))
+            && ctx.data(|d| d.get_temp::<std::sync::Weak<()>>(host_panel_key()))
+                .is_some_and(|w| w.ptr_eq(lease))
+    }
+    fn start(&mut self, client: &client::Client, op: HostOp, reviewed: Option<PeerContentObservation>) {
+        self.observation = None;
+        self.draft = None;
+        self.verified_write = false;
+        self.revision = self.revision.wrapping_add(1);
+        self.pending = client.try_peer_content_view(self.scope.owner,self.scope.login_epoch,op,reviewed)
+            .map(|(id,reply)| HostPanelPending { id,op,reply });
+        self.unavailable = self.pending.is_none();
+    }
+    fn poll(&mut self, client: &client::Client) {
+        use tokio::sync::oneshot::error::TryRecvError;
+        if self.observation.as_ref().is_some_and(|obs| !obs.current()) {
+            self.observation = None;
+            self.draft = None;
+            self.verified_write = false;
+            self.unavailable = true;
+            self.revision = self.revision.wrapping_add(1);
+        }
+        if self.ctx.current_pass_index() != 0 || self.ctx.will_discard() { return; }
+        let Some(pending) = self.pending.as_mut() else { return; };
+        let reply = match pending.reply.try_recv() {
+            Err(TryRecvError::Empty) => {
+                self.ctx.request_repaint_after(Duration::from_millis(100));
+                return;
+            }
+            value => value.ok(),
+        };
+        let (id, op) = (pending.id, pending.op);
+        self.pending = None;
+        self.revision = self.revision.wrapping_add(1);
+        self.unavailable = true;
+        if let Some(reply) = reply.filter(|r| outbound_receipt_matches(
+            &r.receipt,self.scope.owner,self.scope.login_epoch,id,op)) {
+            match (op,reply.receipt.result) {
+                (HostOp::Read, PeerContentResult::Observed(mode)) => {
+                    // Only an actor-produced observation with both leases
+                    // still current can display a verified value or a picker.
+                    if let Some(obs) = reply.observation.filter(|o| o.current() && o.mode() == mode) {
+                        self.verified_write = self.refresh_expected.take() == Some(mode);
+                        self.observation = Some(obs);
+                        self.unavailable = false;
+                    }
+                }
+                (HostOp::Set(want), PeerContentResult::Applied(actual)) if actual == want => {
+                    // Distinct post-confirmation read, never show the selected
+                    // value or even Applied alone as the next displayed value.
+                    self.refresh_expected = Some(want);
+                    self.start(client,HostOp::Read,None);
+                }
+                _ => { self.refresh_expected = None; }
+            }
+        } else { self.refresh_expected = None; }
+        self.ctx.request_repaint();
+    }
+}
+
+fn host_row_action(scope: DownloadScope, bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> bool {
+    scope.region_ready() && scope.owns_row(bp,f) && !f.app.demo && !f.app.exiting
+        && ctx.current_pass_index() == 0 && !ctx.will_discard()
+}
+
+fn host_transfer_rows(f: &mut Frame, scope: DownloadScope, launcher: bool) -> Vec<Row> {
+    if !launcher || !scope.region_ready() || f.app.demo || f.app.exiting {
+        OUTBOUND_HOST_PANEL.with(|p| { p.borrow_mut().take(); });
+        return if launcher { vec![unavailable_download_choice("dl-outbound-scope",
+            t!("Allow transfers from this device to"),
+            t!("Sign in and connect to an authorized managed host to read this computer's outbound setting."),
+            t!("Not verified").into())] } else { Vec::new() };
+    }
+    let mut rows = Vec::new();
+    OUTBOUND_HOST_PANEL.with(|cell| {
+        let mut holder = cell.borrow_mut();
+        if holder.as_mut().is_some_and(|s| !s.painted(scope)) { holder.take(); }
+        if let Some(s) = holder.as_mut() {
+            s.poll(&f.app.client);
+            if s.observation.is_some() { s.ctx.request_repaint_after(Duration::from_millis(500)); }
+        }
+        let title = t!("Allow transfers from this device to");
+        let note = t!("Who can receive game files from this computer; not incoming download permission.");
+        if let Some(panel) = holder.as_ref() {
+            if let Some(observation) = panel.observation.as_ref() {
+                let current = observation.mode();
+                if observation.writable() {
+                    let selected = panel.draft.unwrap_or(current);
+                    let before = format!("{}: {}",t!("Last verified read"),host_mode_label(current));
+                    let lease = std::sync::Arc::downgrade(&panel.lease);
+                    let revision = panel.revision;
+                    let caption = if panel.verified_write { format!("{note} {before}. {}",t!("Verified")) }
+                        else { format!("{note} {before}") };
+                    rows.push(choice("dl-outbound-scope", title, &caption,
+                        host_mode_label(selected).into(), selected == OUTBOUND_MODES[0],
+                        selected == OUTBOUND_MODES[3], menu_step(OUTBOUND_MODES.map(host_mode_label),
+                            OUTBOUND_MODES.iter().position(|m| *m == selected),
+                            move |bp,f,ctx,change| {
+                                if !host_row_action(scope,bp,f,ctx) { return; }
+                                OUTBOUND_HOST_PANEL.with(|p| {
+                                    let mut p = p.borrow_mut();
+                                    let Some(p) = p.as_mut().filter(|p| p.current_action(bp,ctx,&lease,revision))
+                                        else { return; };
+                                    if p.pending.is_some() || p.observation.as_ref().is_none_or(|o| !o.writable() || o.mode()!=current) { return; }
+                                    let next = change.item(&OUTBOUND_MODES, selected);
+                                    p.draft = (next!=current).then_some(next);
+                                    p.revision=p.revision.wrapping_add(1);
+                                });
+                                ctx.request_repaint();
+                            })));
+                    if let Some(want) = panel.draft {
+                        let lease = std::sync::Arc::downgrade(&panel.lease);
+                        let revision = panel.revision;
+                        rows.push(action_row("dl-outbound-confirm",icons::DOWNLOAD,
+                            &format!("{}: {}", t!("Confirm"),host_mode_label(want)),
+                            act(move |bp,f,ctx| {
+                                if !host_row_action(scope,bp,f,ctx) { return; }
+                                OUTBOUND_HOST_PANEL.with(|p| {
+                                    let mut p=p.borrow_mut();
+                                    let Some(p)=p.as_mut().filter(|p|p.current_action(bp,ctx,&lease,revision)) else {return;};
+                                    if p.pending.is_some() || p.draft!=Some(want) { return; }
+                                    let Some(read)=p.observation.as_ref().filter(|r|r.writable() && r.mode()!=want).cloned() else {return;};
+                                    p.refresh_expected=None;
+                                    p.start(&f.app.client,HostOp::Set(want),Some(read));
+                                });
+                                ctx.request_repaint();
+                            })));
+                        let lease = std::sync::Arc::downgrade(&panel.lease);
+                        rows.push(action_row("dl-outbound-cancel",icons::DOWNLOAD,t!("Cancel"),act(move|bp,f,ctx|{
+                            if !host_row_action(scope,bp,f,ctx) {return;}
+                            OUTBOUND_HOST_PANEL.with(|p|{
+                                if let Some(p)=p.borrow_mut().as_mut().filter(|p|p.current_action(bp,ctx,&lease,revision)){
+                                    p.draft=None;p.revision=p.revision.wrapping_add(1);
+                                }
+                            });ctx.request_repaint();
+                        })));
+                    }
+                } else {
+                    rows.push(unavailable_download_choice("dl-outbound-scope",title,
+                        &format!("{note} {}",t!("Read-only")),host_mode_label(current).into()));
+                }
+            } else {
+                let value = if panel.pending.is_some() { t!("Loading…") }
+                    else { t!("Not verified") };
+                let caption = if panel.unavailable { format!("{note} {}",t!("Managed host unavailable or setting not confirmed.")) }
+                    else { note.to_owned() };
+                rows.push(unavailable_download_choice("dl-outbound-scope",title,&caption,value.into()));
+            }
+        } else {
+            rows.push(unavailable_download_choice("dl-outbound-scope",title,
+                &format!("{note} {}",t!("No verified managed host read; read required.")),t!("Not verified").into()));
+        }
+        if holder.as_ref().is_none_or(|p| p.pending.is_none()) {
+            rows.push(action_row("dl-outbound-read",icons::REFRESH,t!("Read local network transfer setting"),
+                act(move |bp,f,ctx| {
+                    if !host_row_action(scope,bp,f,ctx) { return; }
+                    OUTBOUND_HOST_PANEL.with(|cell|{
+                        let lease=std::sync::Arc::new(());
+                        ctx.data_mut(|d|d.insert_temp(host_panel_key(),std::sync::Arc::downgrade(&lease)));
+                        let mut panel=HostTransferPanel {
+                            scope,page:(bp.page_focus_epoch,bp.page_since.to_bits()),viewport:ctx.viewport_id(),
+                            ctx:ctx.clone(),seen_frame:ctx.cumulative_frame_nr(),lease,revision:0,
+                            pending:None,observation:None,draft:None,refresh_expected:None,verified_write:false,unavailable:false,
+                        };
+                        panel.start(&f.app.client,HostOp::Read,None);
+                        *cell.borrow_mut()=Some(panel);
+                    });
+                    ctx.request_repaint();
+                })));
+        }
+    });
+    rows
+}
+
 pub(super) fn downloads_rows(f: &mut Frame, flags: AppFlags, steam_launcher: bool) -> Vec<Row> {
     let read_queue = steam_launcher && client::STANDALONE_ARM;
     let demo = f.app.demo;
@@ -58,6 +314,7 @@ pub(super) fn downloads_rows(f: &mut Frame, flags: AppFlags, steam_launcher: boo
                 ctx.request_repaint();
             })));
     }
+    rows.extend(host_transfer_rows(f, view, steam_launcher));
     if read_queue {
         rows.extend(queue_rows.unwrap_or_else(queue_readout::unavailable));
     }

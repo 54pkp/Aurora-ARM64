@@ -10932,6 +10932,13 @@ impl SteamApp {
         let discharging =
             Some(battery_percent.is_some() && !self.bigpicture.sys_status.battery_charging);
 
+        // Alert hysteresis needs stronger recovery evidence than the general
+        // power-direction projection. Keep idle/deferred sleep policy unchanged.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let alert_discharging = self.bigpicture.sys_status.battery_alert_discharge_direction();
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let alert_discharging = discharging;
+
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let (trusted_source, deferred_discharge) = (self.bigpicture.sys_status.on_ac_power(), discharging);
         // The portable snapshot folds Unknown and Discharging into the same false bit.
@@ -11020,12 +11027,12 @@ impl SteamApp {
         // Re-establish any current inhibition immediately when a pending cause retires.
         if !periodic_due && !rev_changed && !sleep_release_started && !transfer_changed && !pending_ended {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if discharging.is_none()
+            if alert_discharging.is_none()
                 && update_low_battery_guard(
                     &mut self.battery_guard,
                     now,
                     battery_percent,
-                    discharging,
+                    alert_discharging,
                 ) == BatteryAlertAction::CancelCriticalCountdown
             {
                 // Do not keep a stale deadline visible until the next policy tick.
@@ -11106,7 +11113,7 @@ impl SteamApp {
 
         // Low-battery hysteresis alerts & cancellable 15s critical-battery auto-sleep.
         let now_f64 = ctx.input(|i| i.time);
-        match update_low_battery_guard(&mut self.battery_guard, now, battery_percent, discharging) {
+        match update_low_battery_guard(&mut self.battery_guard, now, battery_percent, alert_discharging) {
             BatteryAlertAction::Toast(BatteryAlertLevel::Low15) => {
                 self.toast(now_f64, i18n::t!("Low battery"), i18n::t!("Battery at 15%"));
             }

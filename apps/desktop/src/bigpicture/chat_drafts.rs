@@ -134,7 +134,12 @@ fn sanitize_in_place(text: &mut String) {
 }
 
 pub(super) fn has_visible_content(text: &str) -> bool {
-    text.chars().any(|ch| !ch.is_whitespace() && !is_disallowed_control(ch))
+    // Joining and presentation selectors are meaningful inside visible text,
+    // but on their own they do not make an empty body sendable. Keep them in
+    // the draft so a valid emoji, ideograph or joined script is not rewritten.
+    text.chars().any(|ch| !ch.is_whitespace() && !is_disallowed_control(ch)
+        && !matches!(ch, '\u{200C}' | '\u{200D}' | '\u{FE00}'..='\u{FE0F}'
+            | '\u{E0020}'..='\u{E007F}' | '\u{E0100}'..='\u{E01EF}'))
 }
 
 /// Optional local recovery. A file belongs to one signed-in owner and one target.
@@ -4437,5 +4442,155 @@ mod quick_chat_regressions {
             });
             textures.finish(&mut out);
         }
+    }
+}
+
+#[cfg(test)]
+mod m55k_draft_target_regression {
+    use super::*;
+    use ChatTarget::{Friend, Group};
+
+    #[test]
+    fn m55k_format_fragments_alone_cannot_arm_or_park_a_send() {
+        for target in [Friend(7), Group(7, 7)] {
+            let other = if target == Friend(7) { Group(7, 7) } else { Friend(7) };
+            let mut d = Drafts::default();
+            d.bind(99);
+            d.select(Some(target));
+            for body in ["", " \t\n", "\u{200d}", "\u{200c}\u{fe0f}",
+                " \u{e0067}\u{e007f}\n", "\u{e0101} \u{fe00}"] {
+                d.text = body.into();
+                d.render_connected(target, true);
+                d.request(target);
+                assert!(d.pending.is_none(), "format-only body armed: {body:?}");
+                assert!(d.take_send(99, target, true, false).is_none());
+                assert!(!d.has(target));
+                assert!(d.try_select(Some(other)));
+                assert!(d.text.is_empty() && !d.has(target));
+                assert!(d.try_select(Some(target)));
+                assert!(d.text.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn m55k_complete_emoji_and_joined_text_keep_every_scalar_and_target() {
+        for target in [Friend(7), Group(7, 7)] {
+            for body in ["\u{1f469}\u{200d}\u{1f4bb}",
+                "\u{2764}\u{fe0f}", "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
+                "\u{5c71}\u{e0101}", "\u{628}\u{200c}\u{627}", "\u{1f3fb}"] {
+                let mut d = Drafts::default();
+                d.bind(99);
+                d.select(Some(target));
+                d.text = body.into();
+                d.render_connected(target, true);
+                d.request(target);
+                let (cmd, original) = d.take_send(99, target, true, false).expect("visible body");
+                match (target, cmd) {
+                    (Friend(id), client::Command::SendMessage { to, text }) => {
+                        assert_eq!(to, id); assert_eq!(text, body);
+                    }
+                    (Group(group, room), client::Command::SendGroupMessage { group_id, chat_id, text }) => {
+                        assert_eq!((group_id, chat_id), (group, room)); assert_eq!(text, body);
+                    }
+                    _ => panic!("wrong target command"),
+                }
+                assert_eq!(original, body);
+                assert!(d.take_send(99, target, true, false).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn m55k_back_and_late_ime_reconnect_do_not_move_draft_or_old_send() {
+        let first = Friend(7);
+        // Identical numeric IDs deliberately stress identity, not labels.
+        let next = Group(7, 7);
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut d = Drafts::default();
+        d.bind(99);
+        d.select(Some(first));
+        let mut scope = ComposerScope {
+            owner: 99, target: Some(first), login: 10, epoch: 3, visit: 2,
+            wake: composer_wake_epoch(), viewport: egui::ViewportId::ROOT,
+            online: true, focused: true, keyboard_open: true, keyboard_epoch: 0,
+        };
+        let reader = |s: ComposerScope| ReaderView { target: s.target.unwrap(), owner: s.owner,
+            login: s.login, epoch: s.epoch, visit: s.visit, online: s.online };
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(!d.observe_composer_input(ui.ctx(), scope));
+            d.wake = Some(ui.ctx().clone());
+            d.observe_reader_frame(reader(scope), ui.ctx().cumulative_frame_nr(), false);
+            d.text = "\u{4f60}\u{1f469}\u{200d}\u{1f4bb}".into();
+            d.render_connected(first, true);
+        });
+        textures.finish(&mut out);
+        let original = d.text.clone();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            d.observe_composer_input(ui.ctx(), scope);
+            d.observe_reader_frame(reader(scope), ui.ctx().cumulative_frame_nr(), false);
+            d.render_connected(first, true);
+            d.request(first);
+            assert!(d.pending.is_some());
+            d.system_preedit(true);
+            // The caller's real close_osk -> restore_overlay_focus invokes
+            // retire_chat_handoff before the next scope observation.
+            d.retire_chat_handoff();
+            scope.keyboard_open = false;
+            scope.keyboard_epoch += 1;
+            assert!(d.observe_composer_input(ui.ctx(), scope));
+            assert!(d.take_send(99, first, true, false).is_none());
+            assert!(d.composer_input.retired_ime);
+            assert_eq!(d.text, original);
+        });
+        textures.finish(&mut out);
+        d.tracked.push(TrackedSend { key: d.key(first), id: 44,
+            original: "unconfirmed synthetic".into(), status: SendStatus::Unconfirmed, receipt: None });
+        assert!(d.try_select(Some(next)));
+        scope.target = Some(next); scope.visit += 1; scope.online = false;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(d.observe_composer_input(ui.ctx(), scope));
+            d.observe_reader_frame(reader(scope), ui.ctx().cumulative_frame_nr(), false);
+            d.text = "\u{1f642}".into();
+            d.render_connected(next, false);
+            d.request(next);
+            assert!(d.pending.is_none());
+            assert!(d.restore_offer(next).is_none());
+        });
+        textures.finish(&mut out);
+        scope.online = true;
+        let mut out = ctx.run_ui(egui::RawInput {
+            events: vec![egui::Event::Ime(egui::ImeEvent::Commit("stale".into())),
+                egui::Event::Text("stale echo".into())],
+            ..Default::default()
+        }, |ui| {
+            assert!(d.observe_composer_input(ui.ctx(), scope));
+            assert!(ui.input(|i| i.events.is_empty()));
+            d.observe_reader_frame(reader(scope), ui.ctx().cumulative_frame_nr(), false);
+            d.render_connected(next, true);
+            d.request(next);
+            assert!(d.take_send(99, next, true, false).is_none());
+            assert_eq!(d.text, "\u{1f642}");
+            assert!(d.restore_offer(next).is_none());
+        });
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            d.observe_composer_input(ui.ctx(), scope);
+            d.observe_reader_frame(reader(scope), ui.ctx().cumulative_frame_nr(), false);
+            d.render_connected(next, true);
+            assert!(d.take_send(99, next, true, false).is_none());
+            d.request(next);
+            assert!(matches!(d.take_send(99, next, true, false),
+                Some((client::Command::SendGroupMessage { group_id: 7, chat_id: 7, text }, _))
+                if text == "\u{1f642}"));
+        });
+        textures.finish(&mut out);
+        assert!(d.try_select(Some(first)));
+        assert_eq!(d.text, original);
+        assert_eq!(d.delivery_status(first, true), Some(SendStatus::Unconfirmed));
+        assert_eq!(d.restore_offer(first), Some((44, false)));
+        assert!(!d.restore_unconfirmed(99, first, 44));
+        assert!(d.pending.is_none());
     }
 }

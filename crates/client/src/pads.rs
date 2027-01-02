@@ -2148,6 +2148,39 @@ fn live_slot_models(
     counts
 }
 
+/// Remember the same observed conflicts for each production backend and the
+/// settings inventory. No real device is queried here; only the caller's
+/// existing discovery rows participate.
+pub fn observe_slot_identity_conflicts(discovered: &[reorder::DiscoveredDevice]) -> reorder::IdentityConflicts {
+    static CONFLICTS: OnceLock<Mutex<reorder::IdentityConflicts>> = OnceLock::new();
+    let mut current = CONFLICTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    current.observe(discovered);
+    current.clone()
+}
+
+fn live_slot_inventory(
+    rows: impl IntoIterator<Item = (u16, u16, String, String)>,
+    source: reorder::InputSourceKind,
+) -> Vec<reorder::DiscoveredDevice> {
+    rows.into_iter().enumerate().map(|(index, (vendor_id, product_id, id, name))| {
+        let physical_key = reorder::PhysicalDeviceKey::from_hardware(vendor_id, product_id, Some(&id), &name);
+        let transport = reorder::TransportKind::classify(&name, Some(&id), ConnectionKind::Unknown);
+        reorder::DiscoveredDevice {
+            stream_id: (index as u32).saturating_add(1), physical_key, name, vendor_id, product_id,
+            transport, source, device_path: Some(id),
+        }
+    }).collect()
+}
+
+fn slot_order_rank_for_inventory(
+    preferred: &[reorder::PhysicalDeviceKey], vendor: u16, product: u16,
+    conn_id: &str, name: &str, model_is_unique: bool, conflicts: &reorder::IdentityConflicts,
+) -> usize {
+    let exact = reorder::PhysicalDeviceKey::from_hardware(vendor, product, Some(conn_id), name);
+    if conflicts.blocks(&exact) { return usize::MAX; }
+    slot_order_rank_for_live(preferred, vendor, product, conn_id, name, model_is_unique)
+}
+
 fn slot_order_rank_for_live(
     preferred: &[reorder::PhysicalDeviceKey],
     vendor: u16,
@@ -6594,12 +6627,18 @@ mod platform {
             let (game_cfg, game_deadzone, game_trigger_curve) = crate::input_config::game_controller_config_with_deadzone(game_id);
             let paddle_mapping = super::runtime_paddles().effective_mapping(game_id);
             let preferred_slots = super::slot_order();
-            if !preferred_slots.is_empty() && pads.len() > 1 {
-                let models = super::live_slot_models(pads.iter().map(|pad| (pad.vendor, pad.product)));
-                pads.sort_by_key(|o| {
-                    super::slot_order_rank_for_live(&preferred_slots, o.vendor, o.product, &o.conn_id, &o.name,
-                        models.get(&(o.vendor, o.product)) == Some(&1))
-                });
+            if pads.len() > 1 {
+                let inventory = super::live_slot_inventory(pads.iter().filter(|pad| unsafe { (sdl.connected)(pad.gp) })
+                    .map(|pad| (pad.vendor, pad.product, pad.conn_id.clone(), pad.name.clone())),
+                    super::reorder::InputSourceKind::Sdl3);
+                let conflicts = super::observe_slot_identity_conflicts(&inventory);
+                if !preferred_slots.is_empty() {
+                    let models = super::live_slot_models(inventory.iter().map(|pad| (pad.vendor_id, pad.product_id)));
+                    pads.sort_by_key(|o| {
+                        super::slot_order_rank_for_inventory(&preferred_slots, o.vendor, o.product, &o.conn_id, &o.name,
+                            models.get(&(o.vendor, o.product)) == Some(&1), &conflicts)
+                    });
+                }
             }
             if last_families != Some(cfg.families) {
                 last_families = Some(cfg.families);
@@ -9181,12 +9220,18 @@ mod platform {
                 && !pair.defer_input(pad.kernel_input.as_deref())).count() == 1;
             let paddle_mapping = super::runtime_paddles().effective_mapping(game_id);
             let preferred_slots = super::slot_order();
-            if !preferred_slots.is_empty() && pads.len() > 1 {
-                let models = super::live_slot_models(pads.iter().filter(|pad| !pair.defer_input(pad.kernel_input.as_deref()))
-                    .map(|pad| (pad.vendor, pad.product)));
-                pads.sort_by_key(|o| super::slot_order_rank_for_live(&preferred_slots, o.vendor, o.product,
-                    &o.scoped_id(&pair), &o.name,
-                    models.get(&(o.vendor, o.product)) == Some(&1)));
+            if pads.len() > 1 {
+                let inventory = super::live_slot_inventory(pads.iter().filter(|pad| unsafe { (sdl.connected)(pad.gp) }
+                    && !pair.defer_input(pad.kernel_input.as_deref()))
+                    .map(|pad| (pad.vendor, pad.product, pad.scoped_id(&pair).into_owned(), pad.name.clone())),
+                    super::reorder::InputSourceKind::Sdl3);
+                let conflicts = super::observe_slot_identity_conflicts(&inventory);
+                if !preferred_slots.is_empty() {
+                    let models = super::live_slot_models(inventory.iter().map(|pad| (pad.vendor_id, pad.product_id)));
+                    pads.sort_by_key(|o| super::slot_order_rank_for_inventory(&preferred_slots, o.vendor, o.product,
+                        &o.scoped_id(&pair), &o.name,
+                        models.get(&(o.vendor, o.product)) == Some(&1), &conflicts));
+                }
             }
             if last_families != Some(cfg.families) {
                 last_families = Some(cfg.families);
@@ -11114,12 +11159,19 @@ mod platform {
                 pair.aux.imu.as_mut().and_then(OdinMotion::sample)
             } else { None };
             let preferred = super::slot_order();
-            if !preferred.is_empty() && nodes.len() > 1 {
-                let models = super::live_slot_models(nodes.iter().map(|(pad, _)| (pad.vendor_id, pad.product_id)));
-                nodes.sort_by_key(|(pad, _)| pad_keys.get(&pad.launcher_id).map_or(usize::MAX, |(_, id)|
-                    super::slot_order_rank_for_live(&preferred, pad.vendor_id, pad.product_id,
-                        &pair.bound_id(pad.kernel_path.as_deref(), id), &pad.name,
-                        models.get(&(pad.vendor_id, pad.product_id)) == Some(&1))));
+            if nodes.len() > 1 {
+                let inventory = super::live_slot_inventory(nodes.iter().filter_map(|(pad, _)| {
+                    let (_, id) = pad_keys.get(&pad.launcher_id)?;
+                    Some((pad.vendor_id, pad.product_id, pair.bound_id(pad.kernel_path.as_deref(), id).to_string(), pad.name.clone()))
+                }), super::reorder::InputSourceKind::Evdev);
+                let conflicts = super::observe_slot_identity_conflicts(&inventory);
+                if !preferred.is_empty() {
+                    let models = super::live_slot_models(nodes.iter().map(|(pad, _)| (pad.vendor_id, pad.product_id)));
+                    nodes.sort_by_key(|(pad, _)| pad_keys.get(&pad.launcher_id).map_or(usize::MAX, |(_, id)|
+                        super::slot_order_rank_for_inventory(&preferred, pad.vendor_id, pad.product_id,
+                            &pair.bound_id(pad.kernel_path.as_deref(), id), &pad.name,
+                            models.get(&(pad.vendor_id, pad.product_id)) == Some(&1), &conflicts)));
+                }
             }
             let mut list = if ui_on { Vec::with_capacity(nodes.len()) } else { Vec::new() };
             let mut launcher_pads = Vec::with_capacity(nodes.len());
@@ -14097,4 +14149,138 @@ fn w52_stick_ring_live_route_menu_gap_collision_and_receipt_gate(){
     let unbound=Some(((1,2,3,4),Some(8),Some((&scope,None)),&empty_entries,&empty_commands));
     assert_eq!(sample(&mut gate,unbound,[0;4],0,470).buttons,0);
     assert_eq!(sample(&mut gate,unbound,pair,0,480).buttons,0);
+}
+
+#[cfg(test)]
+#[test]
+fn m55e_relaunch_drops_old_tap_and_latches_only_the_still_held_source() {
+    use std::collections::BTreeMap;
+    use NativeSource::{LeftStickClick, RightStickClick};
+    use NativeTarget::{B, X};
+    let entries = BTreeMap::from([(LeftStickClick, B)]);
+    let programs = NativeCommandBank::from([(
+        RightStickClick,
+        NativeCommandProgram {
+            commands: vec![NativeCommand {
+                id: 1, target: X, activator: NativeActivator::DoublePress { window_ms: 200 },
+                subcommands: vec![],
+            }],
+        },
+    )]);
+    // Same controller, settings and active AppId; only the launch instance changes.
+    let generation = |instance| ((9, instance, 5, 7), Some(3), None, &entries, &programs);
+    let old = Some(generation(11));
+    let new = Some(generation(12));
+    let mut gate = NativeSourceGate::default();
+    let now = ActionDeviceInstant::now();
+    let mut frame = |route, raw, ms| {
+        let sources = native_source_sample(raw, Default::default(), Default::default(), [None; 2]);
+        let out = gate.project_programs(route, sources, 0, now + ActionDeviceDuration::from_millis(ms));
+        assert_eq!(out.consumed_buttons & shm::GUIDE, 0, "a game cannot consume Guide");
+        let mut written = crate::vpad::VirtualPadState {
+            buttons: raw & !out.consumed_buttons,
+            ..Default::default()
+        };
+        out.apply(&mut written);
+        written.buttons
+    };
+    let (left, right, guide) = (0x0040, 0x0080, shm::GUIDE);
+    assert_eq!(frame(old, 0, 0), 0);
+    assert_eq!(frame(old, right, 10), 0);
+    assert_eq!(frame(old, left, 20), B.mask()); // old right release seeded a double tap
+    assert_eq!(frame(new, left, 30), 0); // the held left press did not start in this launch
+    assert_eq!(frame(new, right, 40), 0); // simultaneous old left lift and new right down
+    assert_eq!(frame(new, left, 50), B.mask()); // rearmed left is independent of the right timer
+    assert_eq!(frame(new, right, 60), X.mask()); // two right presses *in the new launch*
+
+    // No admitted Steam publication (e.g. only a non-Steam shortcut is running).
+    // Physical bits still exist; game-authored output, including prior X, must not.
+    assert_eq!(frame(None, guide | right, 70), guide | right);
+    assert_eq!(frame(None, guide, 80), guide);
+    let returned = Some(generation(13));
+    assert_eq!(frame(returned, guide, 90), guide);
+    assert_eq!(frame(returned, guide | right, 100), guide); // no pre-shortcut tap
+    assert_eq!(frame(returned, 0, 110), 0); // Guide release is never a game action
+    assert_eq!(frame(returned, right, 120), X.mask());
+    assert_eq!(frame(returned, 0, 130), 0);
+    assert_eq!(frame(returned, guide, 140), guide); // fresh bare Guide after the route is armed
+    assert_eq!(frame(returned, 0, 150), 0);
+}
+
+#[cfg(test)]
+mod m55i_identity_regressions {
+use super as pads;
+use pads::reorder::{IdentityConflicts,InputSourceKind,PhysicalDeviceKey,TransportKind,ControllerSlotManager,DiscoveredDevice};
+fn twin(id:u32, typ:TransportKind, source:InputSourceKind)->DiscoveredDevice{
+ let path=pads::with_hardware_token(format!("endpoint-{source:?}-{id}-7"),Some("identical firmware serial"));
+ DiscoveredDevice{stream_id:id,physical_key:PhysicalDeviceKey::from_hardware(42,2,Some(&path),"Twin"),name:"Twin".into(),vendor_id:42,product_id:2,transport:typ,source,device_path:Some(path)}
+}
+fn ranked(d:&DiscoveredDevice, pref:&[PhysicalDeviceKey], c:&IdentityConflicts)->usize{pads::slot_order_rank_for_inventory(pref,d.vendor_id,d.product_id,d.device_path.as_deref().unwrap(),&d.name,false,c)}
+#[test]
+fn duplicate_firmware_tag_probe(){
+ let a=twin(10,TransportKind::Bluetooth,InputSourceKind::Sdl3);let b=twin(20,TransportKind::Usb,InputSourceKind::Sdl3);
+ let pref=[a.physical_key.clone()];let mut c=IdentityConflicts::default(); c.observe(&[a.clone(),b.clone()]);
+ let ranks=[ranked(&a,&pref,&c),ranked(&b,&pref,&c)];
+ let mut mgr=ControllerSlotManager::with_saved_order(pref.to_vec());
+ let got=mgr.reconcile_with_conflicts(&[a.clone(),b],&c);
+ assert_eq!((ranks,got.slots.len()),([usize::MAX,usize::MAX],2),"a non-unique explicit hardware tag must not identify a single owner");
+ assert!(got.slots.iter().all(|s|s.physical_key.is_session_endpoint()));
+ assert!(got.suppressed_stream_ids.is_empty());
+ assert_eq!(mgr.preferred_order(),&pref);
+ let got=mgr.reconcile(&[a.clone()]);
+ assert!(got.slots[0].physical_key.is_session_endpoint());
+ assert_eq!(ranked(&a,&pref,&c),usize::MAX);
+}
+#[test]
+fn real_cross_backend_alias_and_independent_transport(){
+ let a=twin(10,TransportKind::Bluetooth,InputSourceKind::Sdl3);let e=twin(11,TransportKind::Bluetooth,InputSourceKind::Evdev);let b=twin(20,TransportKind::Usb,InputSourceKind::Sdl3);
+ let mut mgr=ControllerSlotManager::default();
+ let mut c=IdentityConflicts::default();c.observe(&[a.clone(),e.clone()]); assert!(!c.blocks(&a.physical_key));
+ let x=mgr.reconcile(&[a.clone(),e.clone()]);
+ assert_eq!(x.slots.len(),1);assert_eq!(x.slots[0].stream_id,10);assert_eq!(x.suppressed_stream_ids,vec![11]);
+ let x=mgr.reconcile(&[b,a,e]);assert_eq!(x.slots.iter().map(|s|s.stream_id).collect::<Vec<_>>(),vec![20,10]);assert_eq!(x.suppressed_stream_ids,vec![11]);
+}
+#[test]
+fn same_transport_twins_and_exact_duplicate_rows(){
+ let a=twin(10,TransportKind::Usb,InputSourceKind::Sdl3);let b=twin(20,TransportKind::Usb,InputSourceKind::Sdl3);let mut mgr=ControllerSlotManager::default();
+ let one=mgr.reconcile(&[a.clone(),a.clone()]);assert_eq!(one.slots.len(),1);assert!(!one.slots[0].physical_key.is_session_endpoint());
+ let two=mgr.reconcile(&[a,b]);assert_eq!(two.slots.len(),2);assert!(two.slots.iter().all(|s|s.physical_key.is_session_endpoint()));
+}
+#[test]
+fn fresh_manager_inherits_disproved_token_not_seat(){
+ let a=twin(10,TransportKind::Usb,InputSourceKind::Sdl3);let b=twin(20,TransportKind::Usb,InputSourceKind::Sdl3);let raw=a.physical_key.clone();
+ let mut conflicts=IdentityConflicts::default();conflicts.observe(&[a.clone(),b]);let mut fresh=ControllerSlotManager::with_saved_order(vec![raw.clone()]);
+ let x=fresh.reconcile_with_conflicts(&[a],&conflicts);assert_ne!(x.slots[0].physical_key,raw);assert_eq!(fresh.preferred_order(),&[raw]);assert!(x.slots[0].physical_key.is_session_endpoint());
+}
+#[test]
+fn runtime_live_projection_and_manual_priority_use_same_identity_conflicts() {
+    let id = |n| pads::with_hardware_token(format!("sdl-{n}-7"), Some("twins"));
+    let stable_id = pads::with_hardware_token("sdl-9-7".to_string(), Some("verified different hardware"));
+    let input = pads::live_slot_inventory([
+        (42,2,id(1),"Twin Bluetooth".into()),
+        (42,2,id(2),"Twin USB".into()),
+        (42,2,stable_id,"Other".into())
+    ],InputSourceKind::Sdl3);
+    assert_eq!(input[0].physical_key,input[1].physical_key);
+    let preferences=[input[2].physical_key.clone(),input[0].physical_key.clone()];
+    let mut c=IdentityConflicts::default();c.observe(&input);
+    assert_eq!([ranked(&input[0],&preferences,&c),ranked(&input[1],&preferences,&c),ranked(&input[2],&preferences,&c)],[usize::MAX,usize::MAX,0]);
+    let mut mgr=ControllerSlotManager::with_saved_order(preferences.to_vec());
+    let slots=mgr.reconcile_with_conflicts(&input,&c).slots;
+    assert_eq!(slots.len(),3);assert_eq!(slots[0].physical_key,preferences[0]);
+    assert!(mgr.capture_reorder(0,1).is_none());assert!(!mgr.reorder(0,1));assert_eq!(mgr.preferred_order(),&preferences);
+}
+#[test]
+fn explicit_owner_pinned_composite_keeps_verified_cross_backend_alias() {
+    let id_s="sdl-17-8#ip=odin-0".to_string();let id_e="linux-event21-7#ip=odin-0".to_string();
+    let mut a=twin(10,TransportKind::BuiltIn,InputSourceKind::Sdl3);
+    let mut e=twin(11,TransportKind::Usb,InputSourceKind::Evdev);
+    a.device_path=Some(id_s.clone());a.physical_key=PhysicalDeviceKey::from_hardware(42,2,Some(&id_s),"Twin");
+    e.device_path=Some(id_e.clone());e.physical_key=PhysicalDeviceKey::from_hardware(42,2,Some(&id_e),"Twin");
+    assert_eq!(a.physical_key,e.physical_key);assert_eq!(a.physical_key.as_str(),"inputplumber:odin-0");
+    let mut c=IdentityConflicts::default();c.observe(&[a.clone(),e.clone()]);assert!(!c.blocks(&a.physical_key));
+    let mut m=ControllerSlotManager::default();let x=m.reconcile_with_conflicts(&[a,e],&c);
+    assert_eq!(x.slots.len(),1);assert_eq!(x.slots[0].stream_id,10);assert_eq!(x.suppressed_stream_ids,[11]);
+}
+
 }

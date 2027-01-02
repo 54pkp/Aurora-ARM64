@@ -338,4 +338,87 @@ mod tests {
         assert_eq!(muted.streams[0].observed_pulse_mute(), Some(true));
         assert_eq!(restored.streams[0].observed_pulse_mute(), Some(false));
     }
+
+    #[test]
+    fn m55e_reconnect_with_same_process_sibling_preserves_only_live_levels() {
+        use super::super::{parse_pulse_stream_sample, set_stream_mute, PulseStreamSample};
+
+        // Same process and title, separate playback streams. A Bluetooth
+        // profile change can replace a sink at the same numeric index.
+        let raw = |id, serial, sink, map: &str, volume: &str, mute: &str| {
+            format!(
+                "Sink Input #{id}\nSink: {sink}\nMute: {mute}\nChannel Map: {map}\n\
+                 Volume: {volume}\nProperties:\n\
+                 \t\tapplication.name = \"Game\"\n\t\tapplication.process.binary = \"player\"\n\
+                 \t\tsteam.app_id = \"42\"\n\t\tpipewire.sec.pid = \"19\"\n\
+                 \t\tobject.serial = \"{serial}\"\n"
+            )
+        };
+        let sample = |target: String, peer: String, sink_serial| {
+            let mut sample = parse_pulse_stream_sample(&format!("{peer}{target}"));
+            for row in &mut sample.streams {
+                let receipt = row.pulse_receipt.as_mut().unwrap();
+                receipt.track_owner = Some(PulseTrackOwner {
+                    daemon_cookie: 7,
+                    process_start: 99,
+                    sink_serial: if receipt.sink == 9 { sink_serial } else { 502 },
+                });
+            }
+            sample
+        };
+        fn snapshot(sample: &PulseStreamSample, id: &str) -> (Option<u8>, Option<bool>) {
+            let row = sample.streams.iter().find(|row| row.stream_id == id).unwrap();
+            (row.observed_pulse_volume(), row.observed_pulse_mute())
+        }
+        let stereo = "front-left,front-right";
+        let skewed = "front-left: 16384 / 25% / 0 dB, front-right: 49152 / 75% / 0 dB";
+        let peer = raw(42, 74, 11, stereo, skewed, "yes");
+        let before = sample(raw(41, 73, 9, stereo, skewed, "no"), peer.clone(), 501);
+        let capture = |serial, volume, mute| {
+            sample(raw(41, serial, 9, "mono", volume, mute), peer.clone(), 601)
+        };
+
+        let moved = capture(73, "mono: 32768 / 50% / 0 dB", "no");
+        let old_proof = before.streams[1].pulse_receipt.unwrap();
+        let moved_proof = moved.streams[1].pulse_receipt.unwrap();
+        assert_eq!(snapshot(&before, "41"), snapshot(&moved, "41"));
+        assert_eq!(old_proof.focus_identity(), moved_proof.focus_identity());
+        assert!(!old_proof.same_track(moved_proof));
+        let loss = lost_proven_tracks(&before.streams, &moved.streams);
+        assert_eq!(loss.lost_ids, BTreeSet::from([41]));
+        assert!(!loss.unparseable);
+
+        // A torn first gain sample on the new profile must not replace the
+        // mute observation with a fallback, or revoke the intact peer.
+        let torn = capture(73, "front-left: 32768 / 50% / 0 dB", "no");
+        assert_eq!(snapshot(&torn, "41"), (None, Some(false)));
+        assert!(!torn.gains.contains_key("41"));
+        assert_eq!(lost_proven_tracks(&moved.streams, &torn.streams).lost_ids, BTreeSet::from([41]));
+        let recovered = capture(73, "mono: 32768 / 50% / 0 dB", "no");
+        assert!(!lost_proven_tracks(&torn.streams, &recovered.streams).any());
+
+        let reused = capture(91, "mono: 32768 / 50% / 0 dB", "no");
+        assert_eq!(snapshot(&recovered, "41"), snapshot(&reused, "41"));
+        assert_eq!(lost_proven_tracks(&recovered.streams, &reused.streams).lost_ids, BTreeSet::from([41]));
+        assert!(!moved_proof.same_track(reused.streams[1].pulse_receipt.unwrap()));
+
+        // The fresh track takes a mono write, not the retired stereo shape.
+        let (argv, expected) = reused.gains["41"].command("41", 25, 100).unwrap();
+        assert_eq!(argv.args, ["set-sink-input-volume", "41", "16384"]);
+        let softer = capture(91, "mono: 16384 / 25% / 0 dB", "no");
+        assert_eq!(softer.gains["41"], expected);
+        assert_eq!(set_stream_mute("41", true).unwrap().args, ["set-sink-input-mute", "41", "1"]);
+        let muted = capture(91, "mono: 16384 / 25% / 0 dB", "yes");
+        assert_eq!(muted.gains["41"], softer.gains["41"]);
+        let (argv, expected) = muted.gains["41"].command("41", 75, 100).unwrap();
+        assert_eq!(argv.args, ["set-sink-input-volume", "41", "49152"]);
+        let louder = capture(91, "mono: 49152 / 75% / 0 dB", "yes");
+        assert_eq!(louder.gains["41"], expected);
+        assert_eq!(snapshot(&louder, "41"), (Some(75), Some(true)));
+        for (prior, current) in [(&reused, &softer), (&softer, &muted), (&muted, &louder)] {
+            assert!(!lost_proven_tracks(&prior.streams, &current.streams).any());
+            assert_eq!(snapshot(current, "42"), (Some(50), Some(true)));
+            assert_eq!(current.gains["42"], before.gains["42"]);
+        }
+    }
 }

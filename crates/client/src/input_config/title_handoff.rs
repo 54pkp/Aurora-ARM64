@@ -362,4 +362,78 @@ mod tests {
             43, &walk, "Run", &old, &edited, &old_b, &new_b, &[],
         ).unwrap(), vec![]);
     }
+
+    #[test]
+    fn m54w_relaunch_receipts_require_current_epoch_copy_and_manual_menu_owner() {
+        let app = 42;
+        let owner = 76561197960265735_u64;
+        let choice = BindingChoice::Custom(LayoutId::try_from("12345678901234567890123456789012".to_owned()).unwrap());
+        let mut old = LayoutDocument::automatic();
+        let walk = old.add_action_set("Walk").unwrap();
+        let mut renamed = old.clone();
+        renamed.rename_action_set(&walk, "Run").unwrap();
+        let device = serde_json::json!({"backend":"SDL3","id":"fixture-sdl","generation":5,
+            "epoch":"current-pad","vendor":1,"product":2});
+        let scope = |game, epoch, copy: &str, doc: &LayoutDocument, dev: &serde_json::Value| {
+            let mut base = scoped_native_base(owner, epoch, game, &choice, &layout_sha256(doc), Path::new(copy), dev).unwrap();
+            let (_, sets) = summarize_layout_document(doc);
+            base["set"] = walk.clone().into();
+            base["index"] = sets.iter().position(|set| set.name == walk).unwrap().into();
+            base
+        };
+        let base = |game, doc:&LayoutDocument| scoped_native_base(owner, 7, game, &choice, &layout_sha256(doc),
+            Path::new("current-copy"), &device).unwrap();
+        let current = NativeBindingGroup {
+            scope: scope(app, 7, "current-copy", &old, &device),
+            entries: BTreeMap::from([(NativeSource::LtSoft, NativeTarget::Unbound)]),
+            commands: BTreeMap::from([(NativeSource::RtSoft, NativeCommandProgram {
+                commands: vec![NativeCommand { id:1, target:NativeTarget::B,
+                    activator:NativeActivator::LongPress { hold_ms:300 }, subcommands:vec![NativeTarget::Y] }]
+            })]),
+            menus: BTreeMap::from([(NativeMenuPage::Radial, NativeMenuBinding {
+                source:Some(NativeSource::LeftStickClick),
+                targets:vec![NativeTarget::A,NativeTarget::B,NativeTarget::X,NativeTarget::Y]
+            })]),
+        };
+        let retired = |identity| {
+            let mut row = current.clone();
+            row.scope = identity;
+            row.entries.insert(NativeSource::LtSoft, NativeTarget::A);
+            row.commands.get_mut(&NativeSource::RtSoft).unwrap().commands[0].target = NativeTarget::X;
+            row
+        };
+        let mut old_device = device.clone();
+        old_device["generation"] = 4.into();
+        old_device["epoch"] = "retired-pad".into();
+        let old_login = retired(scope(app, 6, "current-copy", &old, &device));
+        let old_copy = retired(scope(app, 7, "retired-copy", &old, &device));
+        let old_pad = retired(scope(app, 7, "current-copy", &old, &old_device));
+        let original = vec![old_login, old_copy, old_pad, current.clone()];
+        assert!(NativeBindingGroup::validate(app, &original));
+        let rename = |rows: &[NativeBindingGroup]| ActionSetSummary::title_rename_native_groups(
+            app, &walk, "Run", &old, &renamed, &base(app,&old), &base(app,&renamed), rows);
+        // A current edit cannot adopt a stale same-label, same-app record.
+        for stale in &original[..3] {
+            assert_eq!(rename(std::slice::from_ref(stale)).unwrap(), vec![stale.clone()]);
+        }
+        let mut foreign = current.clone();
+        foreign.scope = scope(43, 7, "current-copy", &old, &device);
+        assert!(rename(&[foreign]).is_err()); // caller must partition games.
+        let carried = rename(&original).unwrap();
+        assert_eq!(&carried[..original.len()], &original);
+        assert_eq!(carried.len(), original.len()+1);
+        let new_scope = scope(app, 7, "current-copy", &renamed, &device);
+        let new_row = carried.last().unwrap();
+        assert_eq!(new_row.scope, new_scope);
+        assert_eq!(new_row.entries, current.entries); // manual unbound shadows older mappings
+        assert_eq!(new_row.commands, current.commands);
+        assert!(new_row.menus.is_empty()); // independent menu ownership cannot transfer
+        assert_eq!(carried[3].menus, current.menus);
+        let wire = serde_json::json!({"native_bindings":carried});
+        let bank = NativeBindingGroup::from_entry(app, &wire).unwrap();
+        assert_eq!(bank, carried);
+        // Existing destination is not proof that the old editor receipt can replay.
+        assert_eq!(rename(&bank).unwrap_err(), "destination native binding already exists");
+        assert_eq!(&bank[..original.len()], &original);
+    }
 }
