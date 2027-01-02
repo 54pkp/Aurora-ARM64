@@ -403,9 +403,27 @@ class Contract(unittest.TestCase):
             "letstamp=TrimSourceStamp::read(&part)?;",
             'ifstamp.len==0||stamp.len>remaining{returnErr(', "Ok((stamp,receipt))",
         )
+        # Native finish_frames closes/drains exactly once and returns the
+        # real finalized frame count or its error. External capture has no
+        # exact count: only a successful finish may produce frames: None.
         self.assert_steps_in_order(
-            close, "if!self.finish(){returnErr(", "worker.finalized_frames()",
-            ".ok_or(", "Ok(ManualCaptureReceipt{audio,frames})",
+            close, "letaudio=self.audio_expected();",
+            '#[cfg(target_arch="aarch64")]ifletSelf::Native(worker)=self{',
+            "returnOk(ManualCaptureReceipt{audio,frames:Some(worker.finish_frames()?)})",
+            "if!self.finish(){returnErr(", "Ok(ManualCaptureReceipt{audio,frames:None})",
+        )
+        # Anchor both branches: ordered substrings alone could be present in
+        # unreachable code after a premature success, or behind a fallback
+        # that silently fabricates a frame count instead of returning Err.
+        self.assertRegex(
+            close,
+            r"^&mutself\)->Result<ManualCaptureReceipt,&'staticstr>\{"
+            r'letaudio=self\.audio_expected\(\);#\[cfg\(target_arch="aarch64"\)\]'
+            r"ifletSelf::Native\(worker\)=self\{"
+            r"returnOk\(ManualCaptureReceipt\{audio,frames:Some\(worker\.finish_frames\(\)\?\)\}\);\}"
+            r'if!self\.finish\(\)\{returnErr\("[^"]+"\);\}'
+            r"Ok\(ManualCaptureReceipt\{audio,frames:None\}\)\}$",
+            "close_manual must return native finish_frames result or finish the external encoder; no early success/fallback",
         )
         self.assertRegex(after, r'^\|_\|"[^"]*"\)\?;')
         self.assert_steps_in_order(
@@ -425,6 +443,35 @@ class Contract(unittest.TestCase):
             "record_scoped_save_receipt(",
         )
         self.assertEqual(save.count("publish_closed_manual("), 1)
+
+    def running_cover_regions(self, source):
+        return {
+            "observe": self.rust_region(source, "fn observe_running_scope(", "fn observe_covered_scope("),
+            "ring": self.rust_region(source, "fn poll_ring_start_at(", "fn start_background_capture("),
+            "budget": self.rust_region(source, "fn set_budget(", "fn limit_segments("),
+        }
+
+    def assert_running_cover_contract(self, observe, ring, budget):
+        # The returning-cover exception is now explicitly scoped and expires.
+        # Loss/mismatch or stale sealed content must still clear the offer.
+        self.assert_steps_in_order(
+            observe, "letnext=scope.filter(RecordingScope::valid);",
+            "letreturning_to_live_cover=self.covered.as_ref().is_some_and(|cover|"
+            "next.as_ref()==Some(&cover.scope)&&now<cover.expires);",
+            "letstale_offer=self.cover_offer.as_ref().is_some_and(|offer|"
+            "now>=offer.expires||next.as_ref()!=Some(&offer.scope));",
+            "letstale_manual=self.sealed_manual.as_ref().is_some_and(|sealed|"
+            "now>=sealed.expires||next.as_ref()!=Some(&sealed.scope));",
+            "ifnext.is_none()||(!returning_to_live_cover&&(self.covered.is_some()"
+            "||self.cover_offer.is_some()||self.sealed_manual.is_some()))"
+            "||stale_offer||stale_manual{self.clear_sealed_replay();}",
+            "ifnext.is_some()&&self.cover_offer.as_ref().is_some_and(|o|o.source.is_some())"
+            "{self.cancel_cover_offer();}",
+        )
+        self.assertIn("Ok(ring)ifself.background_armed&&self.consent.as_ref().is_some_and(|g|"
+                      "g.valid()&&g.budget()>0&&Arc::ptr_eq(&g.ring_limits,&ring.limits)"
+                      "&&self.capture_scope.as_ref()==Some(&g.scope))=>{", ring)
+        self.assertIn("self.max_bytes.fetch_min(bytes,Ordering::AcqRel);", budget)
 
     def test_cover_api_has_no_automatic_publication_path(self):
         source = (ROOT / "apps/desktop/src/bigpicture/system/recording.rs").read_text(encoding="utf-8")
@@ -454,9 +501,7 @@ class Contract(unittest.TestCase):
             "manager.discard_sealed_manual(&scope,ticket)", "}else{",
             "manager.save_sealed_manual(&scope,ticket)?;",
         )
-        self.assertIn("if next.is_none() || self.covered", source)
-        self.assertIn("g.valid() && g.budget()>0 && Arc::ptr_eq", source)
-        self.assertIn("self.max_bytes.fetch_min(bytes", source)
+        self.assert_running_cover_contract(**self.running_cover_regions(source))
 
     def test_manual_cover_contract_rejects_protection_regressions(self):
         source = (ROOT / "apps/desktop/src/bigpicture/system/recording.rs").read_text(encoding="utf-8")
@@ -471,6 +516,26 @@ class Contract(unittest.TestCase):
              "publish_closed_manual(receipt);Ok((stamp,receipt))", "automatic publication"),
             ("ignored encoder finish failure", "close", "if!self.finish(){returnErr(",
              "if!self.finish(){Ok(", "self.finish"),
+            ("native finish failure swallowed", "close", "worker.finish_frames()?",
+             "worker.finish_frames().unwrap_or(0)", "finish_frames"),
+            ("native success fabricates frame count", "close", "Some(worker.finish_frames()?)",
+             "Some({worker.finish_frames()?;1})", "finish_frames"),
+            ("native error falls through to external finish", "close",
+             "returnOk(ManualCaptureReceipt{audio,frames:Some(worker.finish_frames()?)});",
+             "ifletOk(frames)=worker.finish_frames(){returnOk(ManualCaptureReceipt{audio,frames:Some(frames)});}",
+             "finish_frames"),
+            ("native finish skipped", "close", "Some(worker.finish_frames()?)",
+             "Some(worker.finalized_frames().ok_or(\"no count\")?)", "finish_frames"),
+            ("external count fabricated", "close", "Ok(ManualCaptureReceipt{audio,frames:None})",
+             "Ok(ManualCaptureReceipt{audio,frames:Some(0)})", "frames:None"),
+            ("early success bypasses both close paths", "close", "letaudio=self.audio_expected();",
+             "letaudio=self.audio_expected();returnOk(ManualCaptureReceipt{audio,frames:None});",
+             "close_manual must return"),
+            ("native double finish", "close", "ifletSelf::Native(worker)=self{",
+             "ifletSelf::Native(worker)=self{worker.finish();", "close_manual must return"),
+            ("native error relabelled success before branch", "close", "letaudio=self.audio_expected();",
+             "letaudio=self.audio_expected();if!self.finish(){returnOk(ManualCaptureReceipt{audio,frames:None});}",
+             "close_manual must return"),
             ("missing expiry-bound permission", "save", "PublicationPermit::through(Some(frozen.expires))",
              "PublicationPermit::new()", "PublicationPermit"),
             ("unchecked worker result", "save", ")??;", ")?;", "frozen"),
@@ -487,6 +552,38 @@ class Contract(unittest.TestCase):
                 self.assertNotEqual(changed[region], good[region])
                 with self.assertRaisesRegex(AssertionError, reason):
                     self.assert_manual_cover_contract(**changed)
+
+        cover_good = self.running_cover_regions(source)
+        self.assert_running_cover_contract(**cover_good)
+        cover_cases = (
+            ("lost cover scope", "observe",
+             "letreturning_to_live_cover=self.covered.as_ref().is_some_and(|cover|"
+             "next.as_ref()==Some(&cover.scope)&&now<cover.expires);",
+             "letreturning_to_live_cover=self.covered.as_ref().is_some_and(|cover|now<cover.expires);",
+             "returning_to_live_cover"),
+            ("expired cover incorrectly retained", "observe",
+             "letreturning_to_live_cover=self.covered.as_ref().is_some_and(|cover|"
+             "next.as_ref()==Some(&cover.scope)&&now<cover.expires);",
+             "letreturning_to_live_cover=self.covered.as_ref().is_some_and(|cover|next.as_ref()==Some(&cover.scope));",
+             "returning_to_live_cover"),
+            ("missing no-scope revocation", "observe", "ifnext.is_none()||(!returning_to_live_cover",
+             "if(!returning_to_live_cover", "next.is_none"),
+            ("stale replay offer survives", "observe", "||stale_offer||stale_manual{self.clear_sealed_replay();}",
+             "||stale_manual{self.clear_sealed_replay();}", "stale_offer"),
+            ("stale manual survives", "observe", "||stale_offer||stale_manual{self.clear_sealed_replay();}",
+             "||stale_offer{self.clear_sealed_replay();}", "stale_manual"),
+            ("zero budget accepted", "ring", "g.valid()&&g.budget()>0&&Arc::ptr_eq",
+             "g.valid()&&g.budget()>=0&&Arc::ptr_eq", "budget"),
+            ("budget may increase", "budget", "self.max_bytes.fetch_min(bytes,Ordering::AcqRel);",
+             "self.max_bytes.fetch_max(bytes,Ordering::AcqRel);", "fetch_min"),
+        )
+        for label, region, original, replacement, reason in cover_cases:
+            with self.subTest(regression=label):
+                self.assertEqual(cover_good[region].count(original), 1)
+                changed = {**cover_good, region: cover_good[region].replace(original, replacement, 1)}
+                self.assertNotEqual(changed[region], cover_good[region])
+                with self.assertRaisesRegex(AssertionError, reason):
+                    self.assert_running_cover_contract(**changed)
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "offline fixture needs FFmpeg")
     def test_silent_synthetic_mkv_is_an_actual_decodable_path(self):
