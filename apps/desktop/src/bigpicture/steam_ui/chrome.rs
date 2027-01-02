@@ -4394,18 +4394,18 @@ fn draw_gap6_keyboard_footer(
         else { return false; };
         Some(footer)
     } else { None };
-    let options = if overlay { false } else if home {
+    let (options, select) = if overlay { (false, true) } else if home {
         match bp.steam_home_navigation.footer_with_select(&bp.focus, ui.ctx()) {
-            HomeFooter::Carousel { options } => options,
-            // The fixed slot layout always allocates Enter. Use the ordinary
-            // contextual footer for a no-Select layout, so neither cap ink nor
-            // a pointer hit survives instead of just hiding the label.
-            HomeFooter::CarouselWithoutSelect { .. }
-            | HomeFooter::LowerTabs | HomeFooter::LowerTabsWithoutSelect => return false,
+            HomeFooter::Carousel { options } => (options, true),
+            // No current Home action means no Enter ink or hit. It does not
+            // retire the keyboard's independently routed Menu and Back.
+            HomeFooter::CarouselWithoutSelect { options } => (options, false),
+            // The contextual lower-tab footer also owns the shoulder hints.
+            HomeFooter::LowerTabs | HomeFooter::LowerTabsWithoutSelect => return false,
         }
     } else if library {
-        library_footer.and_then(super::library::Gap6LibraryFooter::options).is_some()
-    } else { true };
+        (library_footer.and_then(super::library::Gap6LibraryFooter::options).is_some(), true)
+    } else { (true, true) };
     let bar = launcher_footer_rect(screen, bar_h);
     let p = ui.painter().with_clip_rect(bar);
     let home_chord = home.then_some(home_menu_chord).flatten();
@@ -4467,6 +4467,7 @@ fn draw_gap6_keyboard_footer(
     let x = |v| screen.left() + v * u;
     let last = bp.flash.filter(|(_, at)| (0.0..0.3).contains(&(now - at))).map(|(press,_)| press);
     for (key,l,kw,tx,r) in slots {
+        if key == Key::Select && !select { continue; }
         let detail_select_key = key == Key::Select && detail_select.is_some();
         if detail_select_key && detail_select == Some(false) { continue; }
         let (cap,label,press) = command(key);
@@ -6676,6 +6677,12 @@ mod tests {
                     if text.galley.job.text == part)), "missing cap {part}");
             }
             let scope = footer_action_scope(&bp, &ctx);
+            // This frame drew no selectable Home control. Keep its real Menu
+            // binding, but do not register a stray Enter target or paint its ink.
+            let enter = Id::unique(("w195-gap6-footer", &scope, "Enter", Option::<Id>::None));
+            assert!(crate::test_textures::last_pass_widget(&ctx, enter).is_none());
+            assert!(!caps.iter().any(|s| matches!(s, egui::Shape::Text(text)
+                if text.galley.job.text == "Enter" || text.galley.job.text == t!("Select"))));
             let id = Id::unique(("w195-gap6-footer", &scope, "Shift+Tab", Option::<Id>::None));
             let target = ctx.read_response(id).expect("Menu has one live target").rect;
             assert!(screen.contains_rect(target));

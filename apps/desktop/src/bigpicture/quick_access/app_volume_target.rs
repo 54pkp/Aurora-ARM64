@@ -2936,6 +2936,7 @@ impl Gate {
         let same_surface = self.surface == Some(surface);
         let label_overflows = track_label_overflows(rows, name, steam_skin);
         let gain_height = if steam_skin { 64.0 } else { 80.0 };
+        let gain_control = control_rect(rows, gain_height);
         let gain_geometry = control_geometry(rows, gain_height);
         let needs_whole_gain = self.group_member || presentation.as_ref()
             .is_some_and(|b| matches!(&b.kind, BindingKind::Shortcut(_)));
@@ -2951,7 +2952,7 @@ impl Gate {
         }
         let gain_enabled = gain_present && binding.is_some();
         let focus_before_gain = (rows.focus.current, rows.focus.by_pointer);
-        let proposed = level(
+        let proposed = super::level_with_contact_rect(
             rows,
             level_step,
             &key,
@@ -2960,6 +2961,7 @@ impl Gate {
             current,
             0,
             gain_present,
+            Some(gain_control),
         );
         // A retained egui response from a previously actionable slider
         // is not a current gain observation. Retire the gain lease even
@@ -3636,9 +3638,8 @@ fn control_geometry(rows: &DrawerRows<'_>, height: f32) -> Option<egui::Rect> {
     // Focus::item clips its Response.rect first; it cannot prove that the
     // original row is fully visible in both the drawer and the UI clip.
     let rect = control_rect(rows, height);
-    (rows.active && rows.ui.is_enabled() && !rows.ui.ctx().will_discard()
-        && rect.is_positive() && rect.is_finite()
-        && rows.clip.intersect(rows.ui.clip_rect()).contains_rect(rect)).then_some(rect)
+    super::quick_settings::quick_row_current(rows.ui, rect, rows.clip, rows.active)
+        .then_some(rect)
 }
 
 // Adjacent Steam fields share a painted edge. Rect::contains/intersects are
@@ -10939,4 +10940,103 @@ use crate::test_textures::FrameTextures;
         }
     }
 
+}
+
+#[cfg(test)]
+mod m60r_real_slice {
+use super::*;
+use crate::bigpicture::focus::{Focus, Place};
+use super::super::{is_steam_skin, level_with_contact_rect};
+use egui::{Rangef, Rect, pos2, vec2};
+use ui::{Theme, icons};
+fn track_level(rows: &mut DrawerRows<'_>, step: Step, key: &str, value: u8, writable: bool) -> Option<u8> {
+    let gain_control = control_rect(rows, if is_steam_skin(rows.ui.ctx()) { 64.0 } else { 80.0 });
+    level_with_contact_rect(rows, step, key, icons::SPEAKER_HIGH, "Synthetic tail", Some(value), 0, writable, Some(gain_control))
+}
+use egui::{Event, PointerButton, Modifiers};
+use crate::test_textures::FrameTextures;
+#[test]
+fn mixer_19th_track_inner_clip_retains_layout_and_admits_fresh_step() {
+    for s in [1.0_f32,1.25,1.42,1.5] {
+        let ctx=egui::Context::default(); let mut tex=FrameTextures::default();
+        let mut focus=Focus::default(); let theme=Theme::default();
+        ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let clip=Rect::from_min_size(pos2(25.,40.),vec2(500.*s,120.*s));
+        let screen=Rect::from_min_size(pos2(0.,0.),vec2(1000.,800.));
+        let tail=qa_id("app-volume-59");
+        let mut frame=|offset:f32,delta:i32,clip_now:Rect,events:Vec<Event>,active:bool,popup:bool|{
+            let mut result=(None,false,0.0);
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),events,..Default::default()},|ui|{
+                if popup{egui::Popup::open_id(&ctx,Id::new("popup"))}else{egui::Popup::close_all(&ctx)}
+                ui.set_clip_rect(clip_now);
+                focus.current=Some(tail);
+                focus.begin(ui,None,false);
+                let mut rows=DrawerRows{ui,theme:&theme,focus:&mut focus,clip:clip_now,span:Rangef::new(clip.left()+20.,clip.right()-20.),y:clip.top()-offset,s,active,place:Place::Page,open_style:true};
+                for n in 41..=59 {
+                    let key=format!("app-volume-{n}");
+                    let geometry=control_geometry(&rows,64.0);
+                    let live=geometry.is_some();
+                    if !live && active {let rect=control_rect(&rows,64.0);let _=rows.focus.item(rows.ui,qa_id(&key),rect,Rect::NOTHING,rows.place);}
+                    let proposed=track_level(&mut rows,Step{item:Some(tail),delta},&key,38,live);
+                    if n==59 {result=(proposed,live,rows.y-(clip.top()-offset));}
+                    else {assert!(proposed.is_none());}
+                }
+            });
+            tex.finish(&mut out);result
+        };
+        let far=frame(0.,1,clip,vec![],true,false);
+        assert_eq!(far.0,None);assert!(!far.1);
+        let off=18.*64.*s;
+        let seen=frame(off,0,clip,vec![],true,false);assert!(seen.1);
+        assert!((seen.2-far.2).abs()<0.01);
+        let step=frame(off,1,clip,vec![],true,false);
+        assert_eq!(step.0,Some(43),"fresh on exact wholly visible tail, scale {s}");
+        let short=Rect::from_min_max(clip.min,pos2(clip.right(),clip.top()+63.*s));
+        assert_eq!(frame(off,1,short,vec![],true,false).0,None);
+        assert_eq!(frame(off,1,clip,vec![],true,true).0,None);
+        assert_eq!(frame(off,1,clip,vec![],false,false).0,None);
+    }
+}
+#[test]
+fn mixer_single_tail_tracks_inner_not_bleed_at_150_percent() {
+    let ctx=egui::Context::default();let mut tex=FrameTextures::default();
+    ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());ui::install_fonts(&ctx);
+    let theme=Theme::default();let mut focus=Focus::default();let s=1.5;
+    let pane=Rect::from_min_size(pos2(300.,20.),vec2(430.,660.));
+    let screen=Rect::from_min_size(pos2(0.,0.),vec2(960.,720.));
+    let key="app-volume-42";let gain=qa_id(key);
+    let mut frame=|selected:Id,delta:i32,active:bool,cover:bool,events:Vec<Event>,pane_clip:Rect,enabled:bool|{
+        let mut result=(None,false);
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),events,..Default::default()},|ui|{
+            if cover{egui::Popup::open_id(&ctx,Id::new("cover"))}else{egui::Popup::close_all(&ctx)}
+            let mut body=ui.new_child(egui::UiBuilder::new().max_rect(pane));
+            body.set_clip_rect(pane_clip);if !enabled {body.disable();}
+            focus.current=Some(selected);focus.begin(&body,None,false);
+            let mut rows=DrawerRows{ui:&body,focus:&mut focus,theme:&theme,clip:pane_clip,span:Rangef::new(pane.left()+16.,pane.right()-16.),y:pane.top()+10.,s,active,place:Place::Page,open_style:true};
+            let geometry=control_geometry(&rows,64.);
+            if delta!=0 {stamp_gain_direction(&ctx,delta);}
+            let step=Step{item:Some(gain),delta};
+            let proposed=track_level(&mut rows,step,key,26,true);
+            result=(proposed,geometry.is_some());
+        });
+        tex.finish(&mut out); result
+    };
+    assert_eq!(frame(gain,0,true,false,vec![],pane,true).0,None);
+    assert_eq!(frame(gain,1,true,false,vec![],pane,true),(Some(31),true));
+    let bleed=pos2(pane.left()+6.,pane.top()+35.);let inside=pos2(pane.center().x,pane.top()+45.);
+    let edge=|pos,pressed|Event::PointerButton{pos,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+    assert_eq!(frame(gain,0,true,false,vec![Event::PointerMoved(bleed),edge(bleed,true)],pane,true).0,None);
+    assert_eq!(frame(gain,0,true,false,vec![edge(bleed,false)],pane,true).0,None);
+    frame(gain,0,true,false,vec![],pane,true);
+    assert!(frame(gain,0,true,false,vec![Event::PointerMoved(inside),edge(inside,true)],pane,true).0.is_some());
+    assert_eq!(frame(gain,0,true,true,vec![Event::PointerMoved(inside+vec2(70.,0.))],pane,true).0,None);
+    assert_eq!(frame(gain,0,true,false,vec![Event::PointerMoved(inside+vec2(90.,0.))],pane,true).0,None);
+    assert_eq!(frame(gain,1,true,false,vec![edge(inside,false)],pane,true).0,None);
+    assert_eq!(frame(gain,1,true,false,vec![],pane,true),(Some(31),true));
+    assert_eq!(frame(Id::new("wrong"),1,true,false,vec![],pane,true).0,None);
+    let short=Rect::from_min_max(pane.min,pos2(pane.right(),pane.top()+105.));
+    assert_eq!(frame(gain,1,true,false,vec![],short,true),(None,false));
+    assert_eq!(frame(gain,1,true,false,vec![],pane,false),(None,false));
+}
 }

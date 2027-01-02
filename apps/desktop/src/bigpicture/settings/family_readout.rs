@@ -1257,7 +1257,7 @@ mod tests {
         let rows = english(|| page.rows(&ctx, &state, now));
         assert!(rows.contains(&("Outgoing invitations".into(), "Unavailable".into())));
         assert!(rows.contains(&(format!("(1) {prefix}…"), "2 copies · Copy use not verified".into())));
-        assert!(rows.contains(&(format!("(2) {prefix}…"), "1 copy · 1 in use by other family members\nCopies not in use by other family members: 0 of 1".into())));
+        assert!(rows.contains(&(format!("(2) {prefix}…"), "1 copy · 1 in use by other family members\nCopies not in use by other family members: 0 of 1\nBorrowed copy in use".into())));
         status.family.as_mut().unwrap().shared_available = false;
         apply(&mut page, &mut state, Event::Family { steam_id: 7, result: Ok(status) }, Some(now), now);
         let rows = english(|| page.rows(&ctx, &state, now));
@@ -2669,7 +2669,7 @@ mod tests {
         )));
         assert!(rows.contains(&(
             "Solo Borrowed Game".into(),
-            "1 copy · 1 in use by other family members\nCopies not in use by other family members: 0 of 1".into(),
+            "1 copy · 1 in use by other family members\nCopies not in use by other family members: 0 of 1\nBorrowed copy in use".into(),
         )));
 
         // Offline switches to read-only status, clears previous occupancy/counts, and disallows refresh.

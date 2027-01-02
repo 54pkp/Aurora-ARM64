@@ -2130,12 +2130,35 @@ mod tests {
                         if label == t!("Status") && *value == status_text(ChatPolicyStatus::Restricted))));
                     old_retry = Some(find(projected, READ));
                 });
-                render(bp, app, vec![], &mut |bp, _, _| {
+                // The first native Back dismisses the unconfirmed edit. It must
+                // not exit the visit or restore the parent's scroll prematurely.
+                render(bp, app, vec![], &mut |bp, f, ctx| {
+                    let scroll = bp.scroller("rows");
+                    (scroll.pos, scroll.target) = (71.0, 82.0);
                     assert!(back(bp));
+                    let visit = bp.settings.chat_filter.current.as_ref()
+                        .expect("first Back must keep the original visit");
+                    assert_eq!(visit.visit.scope().visit, old_visit);
+                    assert!(visit.attempt.is_none() && visit.draft.is_none());
+                    assert_eq!(bp.focus.current, Some(row_id(BACK)));
+                    assert_eq!(bp.preferred, Some(row_id(BACK)));
+                    let scroll = bp.scroller("rows");
+                    assert_eq!((scroll.pos, scroll.target), (71.0, 82.0));
+                    let projected = rows(bp, f, ctx).expect("same-frame retained visit");
+                    assert!(!projected.iter().any(|row| matches!(row,
+                        Row::Button { key, .. } if *key == CANCEL || *key == CONFIRM)));
+                });
+                // A separate Back now returns to the parent in this frame.
+                render(bp, app, vec![], &mut |bp, f, ctx| {
+                    assert!(back(bp));
+                    assert!(bp.settings.chat_filter.current.is_none());
+                    assert!(rows(bp, f, ctx).is_none());
                     assert_eq!(bp.focus.current, Some(row_id(MANAGE)));
+                    assert_eq!(bp.preferred, Some(row_id(MANAGE)));
                     let scroll = bp.scroller("rows");
                     assert_eq!((scroll.pos, scroll.target), (23.0, 24.0));
                 });
+                assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
                 render(bp, app, vec![], &mut |bp, f, ctx| {
                     let _ = manage_row(bp, f, ctx);
                 });

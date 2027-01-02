@@ -21330,17 +21330,37 @@ fn level(
     minimum: u8,
     writable: bool,
 ) -> Option<u8> {
+    level_with_contact_rect(rows, step, key, icon, label, current, minimum, writable, None)
+}
+
+// The mixer owns an exact inner control rectangle. Steam's decoration may
+// bleed beyond it; keep that paint/row layout unchanged, but register and
+// validate edits on the same complete control used by the track lease.
+fn level_with_contact_rect(
+    rows: &mut DrawerRows<'_>,
+    step: Step,
+    key: &str,
+    icon: &str,
+    label: &str,
+    current: Option<u8>,
+    minimum: u8,
+    writable: bool,
+    control: Option<Rect>,
+) -> Option<u8> {
     let s = rows.s;
     let writable = writable && current.is_some();
     let steam_skin = is_steam_skin(rows.ui.ctx());
     let rect = if steam_skin { steam_qam_field_rect(rows, 64.0) } else { rows.next_rect(80.0) };
+    let contact_rect = control.unwrap_or(rect);
     let item = qa_id(key);
     if writable {
         rows.focus.mark_steppable(item);
     }
     let value = level_readout(current);
     let (hit, bar) = if steam_skin {
-        let clip = if quick_settings::quick_row_current(rows.ui, rect, rows.clip, rows.active) { rows.clip } else { Rect::NOTHING };
+        let clip = if quick_settings::quick_row_current(rows.ui, contact_rect, rows.clip, rows.active) {
+            rows.clip.intersect(contact_rect)
+        } else { Rect::NOTHING };
         let hit = writable.then(|| rows.focus.item(rows.ui, item, rect, clip, rows.place));
         let focused = hit.as_ref().is_some_and(|h| h.focused);
         let palette = SteamSkinPalette::steam_deck_dark();
@@ -21407,7 +21427,7 @@ fn level(
         d.remove::<(u64, Rect, Rect)>(hold_key);
         last
     });
-    let current_row = quick_settings::quick_row_current(rows.ui, rect, rows.clip, rows.active);
+    let current_row = quick_settings::quick_row_current(rows.ui, contact_rect, rows.clip, rows.active);
     let hit = hit.filter(|_| current_row)?;
     let (down, pressed, released, origin) = rows.ui.input(|i| (i.pointer.primary_down(),
         i.pointer.button_pressed(egui::PointerButton::Primary),
@@ -21417,14 +21437,14 @@ fn level(
                 _ => None,
             })
         })));
-    let started_here = pressed && origin.is_some_and(|p| rect.contains(p))
+    let started_here = pressed && origin.is_some_and(|p| contact_rect.contains(p))
         && hit.response.as_ref().is_some_and(|r| r.is_pointer_button_down_on() || r.clicked_by(egui::PointerButton::Primary));
     let continued = prev.is_some_and(|(old, face, travel)| old.checked_add(1) == Some(frame)
-        && face == rect && travel == bar);
+        && face == contact_rect && travel == bar);
     let owns = if pressed { started_here } else { continued };
-    let pointer_dragging = down && owns && rows.ui.rect_contains_pointer(rect);
+    let pointer_dragging = down && owns && rows.ui.rect_contains_pointer(contact_rect);
     if pointer_dragging {
-        ctx.data_mut(|d| d.insert_temp(hold_key, (frame, rect, bar)));
+        ctx.data_mut(|d| d.insert_temp(hold_key, (frame, contact_rect, bar)));
     }
     let pointer = hit
         .response
@@ -21433,7 +21453,7 @@ fn level(
         .and_then(|r| r.interact_pointer_pos())
         .or_else(|| pointer_dragging.then(|| rows.ui.input(|i| i.pointer.interact_pos())).flatten());
     if let Some(pointer) = pointer
-        && rect.contains(pointer)
+        && contact_rect.contains(pointer)
     {
         let frac = ((pointer.x - bar.left()) / bar.width().max(1.0)).clamp(0.0, 1.0);
         let percent = (frac * 100.0).round() as u8;

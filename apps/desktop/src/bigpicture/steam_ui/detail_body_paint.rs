@@ -1028,9 +1028,27 @@ pub(super) fn paint_detail_news_label_row(p: &Painter, row: &DetailNewsLabelLayo
 pub(super) fn detail_news_visible_hit(rect: Rect, clip: Rect) -> bool {
     if !primitives::rect_is_finite(rect) || !rect.is_positive()
         || !primitives::rect_is_finite(clip) || !clip.is_positive() { return false; }
-    let hit = Rect::from_center_size(rect.center(), vec2(
-        rect.width().max(paint::MIN_HIT_TARGET_PX), rect.height().max(paint::MIN_HIT_TARGET_PX)));
-    clip.contains_rect(hit)
+    // Keep measured edges on axes already large enough. Rebuilding them via
+    // the center can move a scrolled edge by one ULP in either direction.
+    let pad = vec2(
+        (paint::MIN_HIT_TARGET_PX - rect.width()).max(0.0) * 0.5,
+        (paint::MIN_HIT_TARGET_PX - rect.height()).max(0.0) * 0.5,
+    );
+    clip.contains_rect(rect.expand2(pad))
+}
+
+#[cfg(test)]
+#[test]
+fn m60r_detail_news_small_actions_still_require_the_whole_minimum_hit_target() {
+    let center = pos2(96.0, 128.0);
+    for size in [vec2(18.0, 74.0), vec2(71.0, 12.0), vec2(18.0, 12.0)] {
+        let action = Rect::from_center_size(center, size);
+        let minimum = egui::Vec2::splat(paint::MIN_HIT_TARGET_PX);
+        let target = Rect::from_center_size(center, size.max(minimum));
+        assert!(detail_news_visible_hit(action, target));
+        assert!(!detail_news_visible_hit(action, action));
+        assert!(!detail_news_visible_hit(action, target.shrink(1.0)));
+    }
 }
 
 fn paint_detail_playing_heading(p: &Painter, rect: Rect, label: &str, scale: f32) {
@@ -2437,6 +2455,19 @@ fn m55q_detail_long_link_reflow_keeps_action_and_successor_paint_disjoint() {
                     let visible=Rect::from_min_max(pos2(scrolled.action.left()-1.0,scrolled.action.top()+if crop {1.0} else {-1.0}),following.card.max+vec2(1.0,1.0)).intersect(view);
                     assert_eq!(detail_news_visible_hit(scrolled.action,visible),!crop);
                     assert!(detail_news_visible_hit(following.action,visible));
+                    // The fully scrolled-in successor remains actionable even flush
+                    // with the clip. Losing a single representable edge is a crop.
+                    let r = following.action;
+                    assert!(visible.contains_rect(r));
+                    assert!(detail_news_visible_hit(r, visible.intersect(r)));
+                    for cut in [
+                        Rect::from_min_max(pos2(r.left().next_up(), r.top()), r.max),
+                        Rect::from_min_max(pos2(r.left(), r.top().next_up()), r.max),
+                        Rect::from_min_max(r.min, pos2(r.right().next_down(), r.bottom())),
+                        Rect::from_min_max(r.min, pos2(r.right(), r.bottom().next_down())),
+                    ] {
+                        assert!(!detail_news_visible_hit(r, visible.intersect(cut)));
+                    }
                     paint_detail_news_label_row(ui.painter(),&scrolled,visible,true,1.0);
                     paint_detail_news_label_row(ui.painter(),&following,visible,false,0.0);
                     assert!(!detail_news_visible_hit(scrolled.action,following.action));
