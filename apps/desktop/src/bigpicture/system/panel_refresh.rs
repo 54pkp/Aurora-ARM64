@@ -2888,6 +2888,176 @@ mod tests {
         }
     }
 
+    fn m57m_refresh_pick_fixture(rotation: &str) -> Value {
+        use serde_json::json;
+        let mode = |w, h, mhz| json!({"width": w, "height": h, "refresh": mhz});
+        json!([
+            {
+                "name": "DP-1", "id": 23, "active": true, "power": true,
+                "non_desktop": false, "model": "Same name", "transform": "normal",
+                "current_mode": mode(1080, 1920, 60_000),
+                "modes": [mode(1080, 1920, 60_000), mode(1080, 1920, 59_940),
+                    mode(1080, 1920, 119_880), mode(1080, 1920, 120_000)]
+            },
+            {
+                "name": "DSI-1", "id": 17, "active": true, "power": true,
+                "non_desktop": false, "model": "Same name", "transform": rotation,
+                "current_mode": mode(1080, 1920, 60_090),
+                "modes": [mode(1080, 1920, 60_090), mode(1920, 1080, 120_000),
+                    mode(1080, 1920, 119_880)]
+            }
+        ])
+    }
+
+    #[test]
+    fn m57m_refresh_pick_reordered_rotated_panel_keeps_only_its_exact_modes() {
+        use OdinRefreshRate::{Hz60, Hz120};
+
+        for rotation in ["90", "flipped-270"] {
+            let mut outputs = m57m_refresh_pick_fixture(rotation);
+            assert_eq!(observed_native_panel_mhz(&outputs), Some(60_090));
+            let ticket = SettingsPanelTicket::fixture(&outputs, 7, 1).unwrap();
+            assert_eq!(ticket.mhz(), 60_090);
+            assert!(ticket.allows(Hz60) && ticket.allows(Hz120));
+            // A rotated logical size and the peer's equal raw raster do not
+            // make their 120.000 Hz modes eligible for the panel's 120 Hz row.
+            assert_eq!(
+                native_panel_oriented_pixels((1080, 1920, ticket.mhz()), Some(rotation)),
+                Some((1920, 1080))
+            );
+            outputs.as_array_mut().unwrap().reverse();
+            outputs[0]["modes"].as_array_mut().unwrap().reverse();
+            outputs[1]["modes"].as_array_mut().unwrap().reverse();
+            let fence = SwayRefreshFence {
+                reviewed: Some(ticket.clone()),
+                ..Default::default()
+            };
+            let ready = fence
+                .accept(SwayPanelReadback::from_outputs(&outputs))
+                .unwrap();
+            let target = ready.refresh_target(Hz120).unwrap();
+            let selected = outputs[0]["modes"][0].clone();
+            fence
+                .issue_with(
+                    ready,
+                    Hz120,
+                    || true,
+                    |command| {
+                        assert_eq!(command, "output DSI-1 mode 1080x1920@119.880Hz");
+                        outputs[0]["current_mode"] = selected;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            let seen = fence
+                .accept(SwayPanelReadback::from_outputs(&outputs))
+                .unwrap();
+            assert_eq!(seen.current, target);
+            assert_eq!(seen.transaction_rate(), Some(Hz120));
+            let fresh = SettingsPanelTicket::fixture(&outputs, 7, 2).unwrap();
+            assert_eq!(fresh.mhz(), 119_880);
+            assert!(fresh.allows(Hz60) && fresh.allows(Hz120));
+            let stale = SwayRefreshFence {
+                reviewed: Some(ticket),
+                ..Default::default()
+            };
+            assert!(
+                stale
+                    .accept(SwayPanelReadback::from_outputs(&outputs))
+                    .is_none()
+            );
+            assert_eq!(outputs[1]["current_mode"]["refresh"].as_u64(), Some(60_000));
+        }
+    }
+
+    #[test]
+    fn m57m_refresh_pick_ambiguous_or_absent_panel_target_never_uses_peer_modes() {
+        use OdinRefreshRate::{Hz60, Hz120};
+
+        for competing in [Some(119_880), Some(120_000), None] {
+            let mut rows = m57m_refresh_pick_fixture("90");
+            let roster = rows[1]["modes"].as_array_mut().unwrap();
+            if let Some(mhz) = competing {
+                let mut mode = roster[2].clone();
+                mode["refresh"] = serde_json::json!(mhz);
+                roster.insert(0, mode);
+            } else {
+                roster.pop();
+            }
+            let observed = SwayPanelReadback::from_outputs(&rows).unwrap();
+            let constrained = SettingsPanelTicket::fixture(&rows, 7, 1).unwrap();
+            assert!(constrained.allows(Hz60) && !constrained.allows(Hz120));
+            assert_eq!(observed.transaction_rate(), Some(Hz60));
+            let fence = SwayRefreshFence {
+                reviewed: Some(constrained),
+                ..Default::default()
+            };
+            let live = fence.accept(Some(observed)).unwrap();
+            assert_eq!(
+                fence.issue_with(
+                    live,
+                    Hz120,
+                    || true,
+                    |_| panic!("ambiguous or absent mode issued")
+                ),
+                Err("exact same-geometry panel timing unavailable")
+            );
+        }
+    }
+
+    #[test]
+    fn m57m_refresh_pick_post_issue_current_needs_its_own_roster_witness() {
+        use OdinRefreshRate::Hz120;
+
+        let mut rows = m57m_refresh_pick_fixture("90");
+        let ticket = SettingsPanelTicket::fixture(&rows, 7, 1).unwrap();
+        let fence = SwayRefreshFence {
+            reviewed: Some(ticket),
+            ..Default::default()
+        };
+        let ready = fence
+            .accept(SwayPanelReadback::from_outputs(&rows))
+            .unwrap();
+        let target = rows[1]["modes"][2].clone();
+        fence
+            .issue_with(
+                ready,
+                Hz120,
+                || true,
+                |command| {
+                    assert_eq!(command, "output DSI-1 mode 1080x1920@119.880Hz");
+                    rows[1]["current_mode"] = target.clone();
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        // That exact timing remains in DP-1's roster, but a temporarily
+        // inconsistent DSI-1 sample cannot publish it as Current.
+        rows[1]["modes"].as_array_mut().unwrap().pop();
+        assert_eq!(observed_native_panel_mhz(&rows), None);
+        assert_eq!(
+            parse_sway_get_outputs_refresh(&rows.to_string(), ODIN3_SWAY_OUTPUT),
+            None
+        );
+        assert!(
+            fence
+                .accept(SwayPanelReadback::from_outputs(&rows))
+                .is_none()
+        );
+
+        rows[1]["modes"].as_array_mut().unwrap().insert(0, target);
+        assert_eq!(observed_native_panel_mhz(&rows), Some(119_880));
+        assert!(
+            fence
+                .accept(SwayPanelReadback::from_outputs(&rows))
+                .is_none()
+        );
+        let fresh = SettingsPanelTicket::fixture(&rows, 7, 2).unwrap();
+        assert_eq!(fresh.mhz(), 119_880);
+        assert!(fresh.allows(Hz120));
+    }
+
     #[test]
     fn w52_read_only_panel_timing_uses_the_exact_current_native_roster() {
         use serde_json::json;

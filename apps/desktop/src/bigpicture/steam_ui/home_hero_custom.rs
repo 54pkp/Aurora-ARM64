@@ -2934,3 +2934,164 @@ fn home_neighbor_warm_does_not_rewind_visible_shared_texture() {
     let State::Ready(Some(cold)) = &*cold else { panic!("lost preload") };
     assert!(cold.gpu.is_none());
 }
+
+#[test]
+fn m57m_cold_return_wakes_only_selected_hero_and_never_the_exited_view() {
+    use crate::test_textures::FrameTextures;
+    use std::{cell::RefCell, sync::atomic::{AtomicUsize, Ordering}};
+
+    static POOL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let ctx = Context::default();
+    let key = |app| (std::path::PathBuf::from("fixture"), 7, app);
+    let jobs = RefCell::new(VecDeque::<Box<dyn FnOnce() + Send>>::new());
+    let wakes = Arc::new(Mutex::new(Vec::new()));
+    ctx.set_request_repaint_callback({
+        let wakes = wakes.clone();
+        move |info| wakes.lock().unwrap().push((info.viewport_id, info.delay))
+    });
+    let take_wakes = || std::mem::take(&mut *wakes.lock().unwrap());
+    let loads = Arc::new(AtomicUsize::new(0));
+    let sample = |app, revision, color| {
+        let loads = loads.clone();
+        frame_with_refresh_sample(
+            &ctx, key(app), Paint::EntryPoster, [Some(41), Some(42)], &POOL,
+            |job| jobs.borrow_mut().push_back(job),
+            move |key, _, _, _, _| {
+                loads.fetch_add(1, Ordering::SeqCst);
+                Some(Load::New(Asset {
+                    uri: format!("fixture:{}", key.2),
+                    source_digest: [revision; 32],
+                    clip: Clip {
+                        samples: vec![Sample {
+                            image: Arc::new(egui::ColorImage::filled([12, 5], color)),
+                            delay: 100,
+                        }],
+                        total: 100,
+                        can_play: false,
+                    },
+                    phase: Phase::default(),
+                    gpu: None,
+                }))
+            },
+        )
+    };
+    let mut textures = FrameTextures::default();
+    let pass = |textures: &mut FrameTextures, paint: &mut dyn FnMut()| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| paint());
+        textures.finish(&mut out);
+    };
+    let idle = |textures: &mut FrameTextures| {
+        // Drain egui's own first-pass and follow-up repaints before inspecting
+        // what the queued worker actually requests at the host callback.
+        for _ in 0..3 {
+            pass(textures, &mut || {});
+        }
+        take_wakes();
+    };
+    let run_job = |index| {
+        let job = jobs.borrow_mut().remove(index).expect("original queued job");
+        job();
+    };
+    pass(&mut textures, &mut || {
+        assert!(sample(41, 1, egui::Color32::RED).is_err());
+        assert!(sample(42, 2, egui::Color32::BLUE).is_err());
+        assert!(sample(41, 1, egui::Color32::RED).is_err());
+        assert_eq!(jobs.borrow().len(), 2, "both selections must reuse their pending jobs");
+    });
+
+    idle(&mut textures);
+    run_job(1); // B returns before A, now selected again.
+    assert_eq!(loads.load(Ordering::SeqCst), 1);
+    assert!(take_wakes().is_empty(), "B's late completion must not wake A");
+    run_job(0);
+    assert_eq!(take_wakes(), vec![(egui::ViewportId::ROOT, Duration::ZERO)]);
+    assert_eq!(loads.load(Ordering::SeqCst), 2);
+    let mut a_id = None;
+    pass(&mut textures, &mut || {
+        let a = sample(41, 1, egui::Color32::RED).unwrap().unwrap();
+        assert_eq!(a.uri, "fixture:41");
+        assert!(a.next_frame.is_none(), "a static poster has no animation deadline");
+        a_id = Some(a.handle.id());
+    });
+    let a_id = a_id.unwrap();
+    assert_eq!(textures.image(a_id).unwrap().pixels[0], egui::Color32::RED);
+
+    // Use the production cover mesh at actual egui densities. The fixture is
+    // deliberately wider than the stage, so stretch, aspect and an exposed
+    // edge cannot hide behind a same-aspect 1920x1080 test plate.
+    let stage = egui::Rect::from_min_size(egui::pos2(11.0, 23.0), egui::vec2(602.0, 380.0));
+    for density in [1.0, 1.5] {
+        ctx.set_pixels_per_point(density);
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(stage.expand(20.0)), ..Default::default() },
+            |ui| {
+                assert!((ctx.pixels_per_point() - density).abs() < 0.001);
+                let a = sample(41, 1, egui::Color32::RED).unwrap().unwrap();
+                assert_eq!(a.handle.id(), a_id);
+                let art = super::Art {
+                    app: 41, uri: a.uri,
+                    texture: egui::load::SizedTexture::from_handle(&a.handle),
+                    _owner: Some(a.handle),
+                };
+                for z in [1.0, 1.1] {
+                    let mesh = super::art_mesh(
+                        &art, stage, stage, z, density, super::SwitchLayer::SETTLED,
+                    ).unwrap();
+                    assert_eq!(mesh.texture_id, a_id);
+                    let mut bounds = egui::Rect::NOTHING;
+                    for v in &mesh.vertices {
+                        bounds.extend_with(v.pos);
+                        assert!((0.0..=1.0).contains(&v.uv.x));
+                        assert!((0.0..=1.0).contains(&v.uv.y));
+                    }
+                    for edge in [bounds.left() - stage.left(), bounds.right() - stage.right(),
+                        bounds.top() - stage.top(), bounds.bottom() - stage.bottom()] {
+                        assert!(edge.abs() < 0.01, "settled cover cannot expose an edge");
+                    }
+                    ui.painter().add(egui::Shape::mesh(mesh));
+                }
+            },
+        );
+        textures.with_frame(&mut out, |frame, out| {
+            assert_eq!(frame.image(a_id).unwrap().pixels[0], egui::Color32::RED);
+            assert!(!out.textures_delta.set.contains_key(&a_id), "rescale cannot reload A");
+        });
+    }
+
+    let a_cache = ctx.data(|d| d.get_temp::<CacheCell>(cache_id())).unwrap();
+    let expire_a = || {
+        a_cache.lock().unwrap().entries.iter_mut().find(|e| e.key == key(41)).unwrap().stamp =
+            Some(Instant::now() - VISIBLE_RECHECK - Duration::from_secs(1));
+    };
+    expire_a();
+    pass(&mut textures, &mut || {
+        let a = sample(41, 3, egui::Color32::GREEN).unwrap().unwrap();
+        assert_eq!(a.handle.id(), a_id, "recheck must keep the exact resident");
+    });
+    retire_repaint(&ctx);
+    idle(&mut textures);
+    run_job(0);
+    assert_eq!(loads.load(Ordering::SeqCst), 3, "hidden worker may finish caching");
+    assert!(take_wakes().is_empty(), "offscreen completion must not wake Home");
+
+    expire_a();
+    let mut green_id = None;
+    pass(&mut textures, &mut || {
+        let a = sample(41, 4, egui::Color32::YELLOW).unwrap().unwrap();
+        green_id = Some(a.handle.id());
+    });
+    let green_id = green_id.unwrap();
+    assert_ne!(green_id, a_id);
+    assert_eq!(textures.image(green_id).unwrap().pixels[0], egui::Color32::GREEN);
+    assert!(textures.image(a_id).is_none());
+    // Model a worker having already upgraded the old cache's weak pointer:
+    // clear must revoke its wake even before that strong owner is dropped.
+    clear(&ctx);
+    idle(&mut textures);
+    run_job(0);
+    assert_eq!(loads.load(Ordering::SeqCst), 4, "the old worker actually returned");
+    assert!(take_wakes().is_empty(), "old view must remain asleep after exit");
+    drop(a_cache);
+    pass(&mut textures, &mut || {});
+    assert!(textures.image(green_id).is_none(), "exit retires the last texture");
+}

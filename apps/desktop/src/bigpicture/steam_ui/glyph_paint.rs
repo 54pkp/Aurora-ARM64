@@ -803,7 +803,8 @@ pub(crate) fn paint_glyph(
         SteamGlyph::Steam => {
             p.rect_filled(rect, corner_radius(h * 0.5), fill);
             let font = w::font_bold((h * 0.42).max(6.0));
-            draw_fitted_badge_text(p, rect, steam_pill_label(family), font, ink);
+            // Center the visible mark in the shallow pill, including compact rows.
+            draw_fitted_badge_text_aligned(p, rect, steam_pill_label(family), font, ink, true);
         }
         SteamGlyph::XboxGuide => {
             let r = h.min(w) * 0.5;
@@ -928,7 +929,9 @@ pub(crate) fn paint_glyph(
             let bumper = Rect::from_center_size(c, vec2(w, h * 0.86));
             p.rect_filled(bumper, cr, fill);
             let font = w::font_bold((h * 0.46).max(6.0));
-            draw_fitted_badge_text(p, bumper, shoulder_label(glyph, family), font, ink);
+            // The cap is vertically shallower than the cell. Center real ink
+            // rather than the line box so both shoulders share a visual baseline.
+            draw_fitted_badge_text_aligned(p, bumper, shoulder_label(glyph, family), font, ink, true);
         }
         SteamGlyph::Lt | SteamGlyph::Rt => {
             paint_trigger(

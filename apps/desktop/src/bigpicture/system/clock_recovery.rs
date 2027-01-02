@@ -178,7 +178,12 @@ pub(crate) fn classify_clock_sync(
         return Err(Failure::HttpDateSkew);
     }
     let step = measured_clock_step(evidence.before_utc, evidence.after_utc, evidence.elapsed_secs);
-    if step > DEFAULT_CLOCK_JUMP_THRESHOLD_SECS {
+    // A manual wall-clock change can happen while every recovery command
+    // fails, even in the same wake. A measured step alone is not proof that
+    // an attempt recovered time; require a successful command or aligned Date.
+    if step > DEFAULT_CLOCK_JUMP_THRESHOLD_SECS
+        && (evidence.ntp_command_ok || evidence.http_utc.is_some())
+    {
         return Ok(ClockSyncSuccess::Stepped(i64::try_from(step).unwrap_or(i64::MAX)));
     }
     if evidence.http_utc.is_some() { return Ok(ClockSyncSuccess::HttpDateAligned); }
@@ -636,6 +641,43 @@ pub(crate) mod wake_readback {
         }
 
         #[test]
+        fn m57m_new_monotonic_origin_retires_old_clock_witness_without_cm_step() {
+            use super::super::ClockJumpDetector;
+            let start = Instant::now();
+            let mut cache = Cache::default();
+            let mut detector = ClockJumpDetector::default();
+            let wall = 1_800_000_000;
+            let (event, retired) = detector.observe_sample(wall, 10_000, 8);
+            assert_eq!((event, retired), (None, false));
+            let first = cache.poll(8, retired, start).unwrap();
+            cache.finish(first, Some((true, "UTC".into())), start);
+            assert!(cache.request_witness(8, start).unwrap().value.0);
+            let refresh_at = start + REFRESH_AFTER;
+            let (event, retired) = detector.observe_sample(wall + 15, 25_000, 8);
+            assert_eq!((event, retired), (None, false));
+            let refresh = cache.poll(8, retired, refresh_at).unwrap();
+
+            // A re-established monotonic origin is not evidence for a CM
+            // reconnect. But the pre-origin preference read is no longer current.
+            let reset_at = refresh_at + Duration::from_secs(1);
+            let (event, retired) = detector.observe_sample(wall + 16, 1_000, 8);
+            assert_eq!((event, retired), (None, true));
+            assert_eq!(cache.poll(8, retired, reset_at), None);
+            assert_eq!(cache.request_witness(8, reset_at), None);
+            let latest = cache.finish(refresh, Some((true, "UTC".into())), reset_at).unwrap();
+            assert_ne!(latest, refresh);
+            assert_eq!(cache.request_witness(8, reset_at), None);
+            cache.finish(latest, Some((false, "Asia/Kathmandu".into())), reset_at);
+            let exact = cache.request_witness(8, reset_at).unwrap();
+            assert_eq!(exact.value, (false, "Asia/Kathmandu".into()));
+            let later = reset_at + Duration::from_secs(1);
+            let (event, retired) = detector.observe_sample(wall + 17, 2_000, 8);
+            assert_eq!((event, retired), (None, false));
+            assert_eq!(cache.poll(8, retired, later), None);
+            assert_eq!(cache.request_witness(8, later), Some(exact));
+        }
+
+        #[test]
         fn same_wake_refresh_expires_old_success_and_recovers_half_hour_zone() {
             let boot = Instant::now();
             let mut c = Cache::default();
@@ -958,9 +1000,12 @@ impl ClockJumpDetector {
             // epoch, not a fabricated clock-step notification.
             return (None, false);
         }
+        // A reset of the monotonic origin retires diagnostic receipts just
+        // like a wall discontinuity, but must not fabricate a reconnect step.
         let readback_discontinuity = self.last_wall_utc.zip(self.last_monotonic_ms)
-            .and_then(|(w, m)| monotonic_ms.checked_sub(m).map(|d| w.saturating_add(d / 1000)))
-            .is_some_and(|expected| expected.abs_diff(wall_utc) > self.threshold_secs);
+            .is_some_and(|(w, m)| monotonic_ms.checked_sub(m).is_none_or(|d| {
+                w.saturating_add(d / 1000).abs_diff(wall_utc) > self.threshold_secs
+            }));
         let event = self.observe_wall_step(wall_utc, monotonic_ms);
         (event, readback_discontinuity)
     }
@@ -1599,6 +1644,35 @@ mod tests {
         assert_eq!(measured_clock_step(100, 100 + 1800, 1800), 0);
         assert_eq!(measured_clock_step(1000, 500, 20), 520);
         assert_eq!(classify_clock_sync(8, 8, anchor, Err(Failure::WorkerUnavailable)), Err(Failure::WorkerUnavailable));
+    }
+
+    #[test]
+    fn m57m_manual_step_without_a_time_source_does_not_confirm_sync() {
+        use ClockSyncFailure as Failure;
+        use ClockSyncSuccess as Success;
+        let anchor = BUILD_FLOOR_UTC_SECS + 100_000;
+        let before = anchor + 5_000;
+        let attempt = ClockSyncEvidence {
+            end_wake_epoch: 9,
+            before_utc: before,
+            after_utc: before + 1,
+            elapsed_secs: 1,
+            http_utc: None,
+            ntp_command_ok: false,
+        };
+        for after in [before + 601, before - 599] {
+            let manual = ClockSyncEvidence { after_utc: after, ..attempt };
+            assert!(measured_clock_step(before, after, 1) > DEFAULT_CLOCK_JUMP_THRESHOLD_SECS);
+            assert_eq!(classify_clock_sync(9, 9, anchor, Ok(manual)), Err(Failure::NoTimeSource),
+                "a same-wake manual change cannot certify a failed NTP command");
+            let proven = ClockSyncEvidence { http_utc: Some(after), ..manual };
+            assert_eq!(classify_clock_sync(9, 9, anchor, Ok(proven)), Ok(Success::Stepped(600)));
+            assert_eq!(classify_clock_sync(9, 10, anchor, Ok(proven)), Err(Failure::WakeChanged));
+            let skewed = ClockSyncEvidence { http_utc: Some(after + 61), ..manual };
+            assert_eq!(classify_clock_sync(9, 9, anchor, Ok(skewed)), Err(Failure::HttpDateSkew));
+            let genuine = ClockSyncEvidence { ntp_command_ok: true, ..manual };
+            assert_eq!(classify_clock_sync(9, 9, anchor, Ok(genuine)), Ok(Success::Stepped(600)));
+        }
     }
 
     #[test]

@@ -3784,6 +3784,44 @@ fn hard_row_text_layout(p: &Painter, mut job: egui::text::LayoutJob, lane: f32)
     measured
 }
 
+// Store Manage measures the same full caption it paints. Its actual face
+// (including the area passed to body input) grows only when that text needs it.
+struct StoreManageCaption {
+    galley: std::sync::Arc<egui::Galley>,
+    bounds: Rect,
+}
+
+impl StoreManageCaption {
+    fn new(p: &Painter, label: &str, font: egui::FontId, face_width: f32, scale: f32) -> Self {
+        let galley = SettingsPageLayout::layout_wrapped(
+            p, label, font, Color32::PLACEHOLDER, (face_width - 12.0 * scale).max(1.0), usize::MAX,
+        );
+        let bounds = hard_row_text_bounds(&galley);
+        Self { galley, bounds }
+    }
+
+    fn height(&self, scale: f32) -> f32 {
+        (self.bounds.height() + 12.0 * scale).max(40.0 * scale)
+    }
+
+    fn face(&self, measured: Rect, scale: f32) -> Rect {
+        Rect::from_center_size(measured.center(), vec2(measured.width(), self.height(scale)))
+    }
+
+    fn origin(&self, face: Rect) -> egui::Pos2 {
+        face.center() - self.bounds.center().to_vec2()
+    }
+
+    fn paint(&self, p: &Painter, face: Rect, label: &str, ink: Color32) {
+        // Keep the ordinary redacted QA label along with the measured galley.
+        paint::line_galley(
+            &p.with_clip_rect(face),
+            self.origin(face) + self.galley.rect.min.to_vec2(),
+            Align2::LEFT_TOP, label, self.galley.clone(), ink,
+        );
+    }
+}
+
 fn hard_row_text_origin(g: &egui::Galley, lane: Rect, align_right: bool) -> egui::Pos2 {
     let bounds = hard_row_text_bounds(g);
     let margin = (lane.width() - bounds.width()).max(0.0).min(2.0) * 0.5;
@@ -4459,6 +4497,69 @@ fn w50_store_manage_geometry_keeps_descriptions_separate_and_right_core_visible(
     assert!(!title.is_empty()&&!note.is_empty()&&title!=note);
     assert!(host::account::store_manage_card_content("store-management-invalid-discovery").is_none());
     assert!(host::account::store_manage_card_content("store-preference-1-0-back").is_none());
+}
+
+#[test]
+fn m57q_store_manage_caption_preserves_long_and_chinese_labels_at_150_percent() {
+    let ctx = egui::Context::default();
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert("m57q-inter".into(), egui::FontData::from_static(
+        include_bytes!("../../../../../crates/ui/assets/fonts/Inter-Regular.ttf"),
+    ).into());
+    fonts.font_data.insert("m57q-cjk".into(), egui::FontData::from_static(
+        include_bytes!("sort_font_w52/DroidSansFallback-W52.ttf"),
+    ).into());
+    let proportional = fonts.families.get_mut(&egui::FontFamily::Proportional).unwrap();
+    proportional.insert(0, "m57q-inter".into());
+    proportional.insert(1, "m57q-cjk".into());
+    ctx.set_fonts(fonts);
+    let mut painted = Vec::new();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        painted.clear();
+        let u = 1.42;
+        for (label, width, factor, multiline) in [
+            ("Управление", 250.0, 1.5, true),
+            ("Управление", 480.0, 1.5, false),
+            ("Administrar", 250.0, 1.5, true),
+            ("管理", 250.0, 1.5, false),
+            ("Verwalten und weitere Shop-Einstellungen anzeigen", 250.0, 1.5, true),
+            ("Manage", 480.0, 1.0, false),
+        ] {
+            let font = settings_paint::with_text_scale(w::font(16.0 * u), factor);
+            let make_row = |height| Rect::from_min_size(pos2(40.0, 20.0), vec2(width * u, height));
+            let measurement = SettingsPageLayout::store_manage_geometry(make_row(64.0 * u), u).unwrap().1;
+            let caption = StoreManageCaption::new(ui.painter(), label, font.clone(), measurement.width(), u);
+            let row = make_row((caption.height(u) + 12.0 * u).max(64.0 * u));
+            let (titles, measured) = SettingsPageLayout::store_manage_geometry(row, u).unwrap();
+            let button = caption.face(measured, u);
+            let ink = caption.bounds.translate(caption.origin(button).to_vec2());
+            assert!(!caption.galley.elided && button.shrink(4.0 * u).contains_rect(ink));
+            assert!(row.contains_rect(button) && !button.intersects(titles));
+            assert!((button.width() - measurement.width()).abs() < 0.01);
+            assert_eq!(caption.galley.rows.len() > 1, multiline);
+            let visible: String = caption.galley.rows.iter().flat_map(|r| r.row.glyphs.iter())
+                .map(|glyph| glyph.chr).filter(|ch| !ch.is_whitespace()).collect();
+            let expected: String = label.chars().filter(|ch| !ch.is_whitespace()).collect();
+            assert_eq!(visible, expected);
+            if factor == 1.0 {
+                assert!((button.height() - 40.0 * u).abs() < 0.01);
+            }
+            if multiline {
+                assert!(button.height() > 40.0 * u);
+            }
+            caption.paint(ui.painter(), button, label, Color32::WHITE);
+            painted.push((label, button));
+        }
+    });
+    crate::test_textures::finish_frame(&ctx, &mut output);
+    assert_eq!(painted.len(), 6);
+    for (label, face) in painted {
+        let text = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if shape.clip_rect == face && text.galley.text() == label => Some(text),
+            _ => None,
+        }).expect("exactly measured Manage face owns caption paint");
+        assert!(face.contains_rect(hard_row_text_bounds(&text.galley).translate(text.pos.to_vec2())));
+    }
 }
 
 #[test]
@@ -11140,7 +11241,7 @@ mod row_renderer {
                         }
                         if steam_skin && steam_launcher && section==STORE_SETTINGS
                             && let Some((title,note))=account::store_manage_card_content(&key)
-                            && let Some((measured_text,_))=SettingsPageLayout::store_manage_geometry(
+                            && let Some((measured_text,measured_button))=SettingsPageLayout::store_manage_geometry(
                                 Rect::from_min_size(pos2(x,y),vec2(width,64.0*control_scale)),control_scale)
                         {
                             let u=control_scale;
@@ -11149,28 +11250,34 @@ mod row_renderer {
                             let title_g=layout_wrapped(&q,&title,field_label_font.clone(),title_ink,measured_text.width(),usize::MAX);
                             let note_g=layout_wrapped(&q,&note,field_note_font.clone(),note_ink,measured_text.width(),usize::MAX);
                             let content_h=title_g.size().y+3.0*u+note_g.size().y;
-                            let h=(content_h+18.0*u).max(64.0*u).max(paint::MIN_HIT_TARGET_PX);
+                            let manage = t!("Manage");
+                            let caption = StoreManageCaption::new(
+                                &q, &manage, field_label_font.clone(), measured_button.width(), u,
+                            );
+                            let h = (content_h + 18.0 * u)
+                                .max(caption.height(u) + 12.0 * u)
+                                .max(64.0 * u)
+                                .max(paint::MIN_HIT_TARGET_PX);
                             let r=column.next(&mut y,h,row_gap);
                             // One semantic row and one original scoped Act.
                             // The right button is its real visible core, not
                             // another focus item, response or RPC.
                             let (id,hit,shown)=register_row(bp,&child,&mut rendered_rows,&mut first_row,&mut reveal,&key,r,&title);
                             if let Some(response)=&hit.response {
-                                let accessible=format!("{} · {}",title,t!("Manage"));
+                                let accessible = format!("{title} · {manage}");
                                 response.widget_info(||egui::WidgetInfo::labeled(
                                     egui::Role::Button,child.is_enabled(),&accessible));
                             }
                             let primary=SettingsPageLayout::store_manage_geometry(shown,u);
-                            if let Some((text,button))=primary {
+                            if let Some((text,measured))=primary {
+                                let button = caption.face(measured, u);
                                 let p=q.with_clip_rect(shown.intersect(row_clip));
                                 let label_p=p.with_clip_rect(text.intersect(row_clip));
                                 let top=text.center().y-content_h*0.5;
                                 label_p.galley(pos2(text.left(),top),title_g.clone(),title_ink);
                                 label_p.galley(pos2(text.left(),top+title_g.size().y+3.0*u),note_g,note_ink);
                                 let ink=settings_paint::paint_action_button_face(&p,button,hit.focused,u);
-                                paint::line(&p.with_clip_rect(button.intersect(row_clip)),button.center(),
-                                    Align2::CENTER_CENTER,t!("Manage"),field_label_font.clone(),ink,
-                                    (button.width()-12.0*u).max(1.0));
+                                caption.paint(&p, button, &manage, ink);
                                 dispatch_body(&child,&mut picked,f.actions,id,&hit,r,Some(button),
                                     !skin_overlay && child.is_enabled() && !child.ctx().will_discard(),None,act);
                             }

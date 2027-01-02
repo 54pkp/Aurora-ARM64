@@ -163,6 +163,7 @@ fn pin_row_action(prefix: &str, key: &str, next: &str, purpose: crate::bigpictur
         bp.open_pin_modal(purpose, net_diag::current_unix_secs().unwrap_or(0));
         if let Some(modal) = bp.pin_modal.as_mut() {
             modal.remember_settings_row(owner, section, opener, successor);
+            preserve_security_pin_opener(ctx, section, &from);
         }
     })
 }
@@ -513,6 +514,7 @@ fn family_policy_action(prefix: &str, suffix: &str, change: FamilyChange,
                 net_diag::current_unix_secs().unwrap_or(0));
             if let Some(modal) = bp.pin_modal.as_mut() {
                 modal.remember_settings_row(owner, section, opener, opener);
+                preserve_security_pin_opener(ctx, section, &key);
             }
             return;
         }
@@ -1448,11 +1450,26 @@ pub(super) fn gap19_security_order(row: &Row) -> u8 {
     }
 }
 
+fn security_local_option_key(key: &str) -> bool {
+    matches!(key, "sec-pin-set" | "sec-pin-lock" | "sec-pin-unlock"
+        | "sec-pin-remove" | "sec-pin-login" | "sec-pin-restrict")
+}
+
+fn preserve_security_pin_opener(ctx: &egui::Context, section: usize, key: &str) {
+    if section == SECURITY && security_local_option_key(key) {
+        // The flat accessible layout exposes these rows without a disclosure.
+        // If the reference layout returns while the PIN sheet covers it, keep
+        // the opener (or its PIN-state successor) in the body, not under a
+        // closed disclosure. This is presentation state, not PIN authority.
+        let disclosure = Id::unique("bp-w201-security-local-options");
+        ctx.data_mut(|data| data.insert_temp(disclosure, true));
+    }
+}
+
 // Do not fold a new/unknown warning or action under the local disclosure.
 pub(super) fn w201_security_role(row: &Row) -> u8 {
     match gap19_security_order(row) {
-        3 if !matches!(gap8_download_key(row), "sec-pin-set" | "sec-pin-lock" | "sec-pin-unlock"
-            | "sec-pin-remove" | "sec-pin-login" | "sec-pin-restrict") => 4,
+        3 if !security_local_option_key(gap8_download_key(row)) => 4,
         role => role,
     }
 }
@@ -1469,6 +1486,33 @@ pub(super) fn project<T>(rows: &mut Vec<T>, open: bool, rank: impl Fn(&T) -> u8)
     rows.sort_by_key(&rank);
     if !open { rows.retain(|row| rank(row) < 3); }
     true
+}
+
+#[cfg(test)]
+#[test]
+fn m57q_pin_origin_keeps_only_owned_local_options_in_reference_layout() {
+    let disclosure = Id::unique("bp-w201-security-local-options");
+    let open = |ctx: &egui::Context| ctx.data(|data| data.get_temp::<bool>(disclosure).unwrap_or(false));
+    for (section, origin, returns_to, should_open) in [
+        (SECURITY, "sec-pin-unlock", "sec-pin-lock", true),
+        (SECURITY, "sec-pin-restrict", "sec-pin-restrict", true),
+        (SECURITY, "sec-pin-wake", "sec-pin-wake", false),
+        (ACCOUNT, "acct-pin-unlock", "sec-pin-lock", false),
+    ] {
+        let ctx = egui::Context::default();
+        preserve_security_pin_opener(&ctx, section, origin);
+        assert_eq!(open(&ctx), should_open);
+        let mut rows = vec![
+            toggle("sec-pin-restrict", "", "", false, act(|_, _, _| {})),
+            toggle("sec-pin-desktop", "", "", false, act(|_, _, _| {})),
+            action_row("sec-pin-lock", icons::LOCK, "", act(|_, _, _| {})),
+            Row::Info { label: String::new(), value: String::new() },
+            toggle("sec-pin-wake", "", "", false, act(|_, _, _| {})),
+        ];
+        assert!(project(&mut rows, open(&ctx), w201_security_role));
+        assert_eq!(rows.iter().any(|row| gap8_download_key(row) == returns_to),
+            should_open || returns_to == "sec-pin-wake");
+    }
 }
 
 pub(super) fn summary_height(unit: f32, wrapped_text_height: f32) -> f32 {

@@ -498,6 +498,45 @@
                 && value.is_finite() && (0.0..=1.0).contains(value)))
         }
 
+        // An AppID-level legacy receipt is not evidence for a disconnected or
+        // unpublished installation. Retain the receipt itself, but do not paint
+        // its file counts until the current copy and inventory are available.
+        fn installed_legacy_verify_report(
+            report: Option<(usize, usize, bool)>,
+            disk: InstalledDiskState,
+            scan: InstalledScanState,
+            transfer: manage::PropertiesTransferState,
+        ) -> Option<(usize, usize, bool)> {
+            report.filter(|_| {
+                disk == InstalledDiskState::Ready
+                    && scan == InstalledScanState::Idle
+                    && transfer == manage::PropertiesTransferState::Idle
+            })
+        }
+
+        #[cfg(test)]
+        #[test]
+        fn w53_m57v_legacy_verify_report_needs_current_inventory() {
+            use manage::PropertiesTransferState as Transfer;
+            let done = Some((18, 18, true));
+            let incomplete = Some((11, 18, false));
+            let show = installed_legacy_verify_report;
+            for report in [done, incomplete] {
+                assert_eq!(show(report, InstalledDiskState::Ready, InstalledScanState::Idle, Transfer::Idle), report);
+                for disk in [InstalledDiskState::Missing, InstalledDiskState::Changed,
+                    InstalledDiskState::ReadOnly, InstalledDiskState::Incomplete, InstalledDiskState::Unknown] {
+                    assert_eq!(show(report, disk, InstalledScanState::Idle, Transfer::Idle), None);
+                }
+                for scan in [InstalledScanState::Requested, InstalledScanState::Unconfirmed] {
+                    assert_eq!(show(report, InstalledDiskState::Ready, scan, Transfer::Idle), None);
+                }
+                for transfer in [Transfer::Active, Transfer::Recovery] {
+                    assert_eq!(show(report, InstalledDiskState::Ready, InstalledScanState::Idle, transfer), None);
+                }
+            }
+            assert_eq!(show(None, InstalledDiskState::Ready, InstalledScanState::Idle, Transfer::Idle), None);
+        }
+
         fn installed_verify_action_reason<'a>(hold: bool, caption: &str, disabled: Option<&'a str>)
             -> Option<&'a str> {
             // Pending Verify uses the same status for its caption and lock
@@ -2563,12 +2602,11 @@
                     }
                 }
 
+                let legacy_report = installed_legacy_verify_report(
+                    snap.verify_report, disk_state, scan_state, transfer_state,
+                );
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                let legacy_report = snap.verify_report.filter(|_| snap.qa_verify_seq.is_some()
-                    && transfer_state == manage::PropertiesTransferState::Idle);
-                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                let legacy_report = snap.verify_report.filter(|_|
-                    transfer_state == manage::PropertiesTransferState::Idle);
+                let legacy_report = legacy_report.filter(|_| snap.qa_verify_seq.is_some());
                 if let Some((ok, total, _healthy)) = legacy_report {
                     let msg = t!("Last check: {ok} of {total} files OK", ok = ok, total = total);
                     let checked_row = Rect::from_min_size(pos2(left, y), vec2(width, if odin_body { card_single_h } else { row_h }));

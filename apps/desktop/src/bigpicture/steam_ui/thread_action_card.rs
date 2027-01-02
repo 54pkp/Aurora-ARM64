@@ -17,6 +17,7 @@ pub(in crate::bigpicture) struct Editor {
     input: Option<(u64, osk::OskInput)>,
     opened: u64,
     target: Id,
+    scope: Id,
     viewport: egui::ViewportId,
     // Local to this exact editor. Retained across keyboard reflow, not visits.
     scroll_y: f32,
@@ -50,6 +51,20 @@ fn clear_reply_ime(ctx: &Context) {
     if ctx.current_pass_index() == 0 {
         ctx.output_mut(|out| out.ime = None);
     }
+}
+
+
+// A context witness proves the editor was created here, not that this draw
+// still belongs to its activity. Retire the old local input at a real pass;
+// a discarded pass never transfers a draft or focus to the replacement.
+fn reject_reassigned_reply(ctx: &Context, opened_scope: Id, painted_scope: Id, target: Id) -> bool {
+    if opened_scope == painted_scope { return false; }
+    if ctx.current_pass_index() == 0 && !ctx.will_discard() {
+        drain_reply_events(ctx);
+        clear_reply_ime(ctx);
+        ctx.data_mut(|d| d.remove::<bool>(context_witness(target)));
+    }
+    true
 }
 
 impl Editor {
@@ -227,7 +242,7 @@ impl Actions {
         keyboard.bind_activity_cursor(target, &self.draft, self.cursor);
         keyboard.discard_presses();
         ctx.data_mut(|d| d.insert_temp(context_witness(target), true));
-        self.editor = Some(Editor { keyboard, input: None, opened: ctx.cumulative_frame_nr(), target,
+        self.editor = Some(Editor { keyboard, input: None, opened: ctx.cumulative_frame_nr(), target, scope,
             viewport: ctx.viewport_id(), scroll_y: 0.0, blurred: None, concealed: false });
     }
     pub(in crate::bigpicture) fn pause_editor_focus(&mut self, ctx: &Context) {
@@ -282,6 +297,20 @@ impl Actions {
             || ctx.data(|d| d.get_temp::<bool>(context_witness(ed.target))) != Some(true)
         {
             ed.input = None;
+            return;
+        }
+        if reject_reassigned_reply(ctx, ed.scope, scope, ed.target) {
+            ed.input = None;
+            if ctx.current_pass_index() == 0 && !ctx.will_discard() {
+                // The old activity's draft/availability and return row are
+                // not authority to edit, review, or focus the new activity.
+                self.cancel();
+                self.availability = (None, None);
+                self.return_tag = None;
+                bp.focus.take_press();
+                bp.recording_fresh_a = false;
+                ctx.request_repaint();
+            }
             return;
         }
         let frame = ctx.cumulative_frame_nr();
@@ -2398,6 +2427,101 @@ fn m54o_reply_placeholder_clears_old_scroll_and_reopens_with_real_visible_ink() 
             assert!(clip.contains_rect(cursor)&&cursor.is_positive());
             if draft==text.as_str() {assert!(scroll>0.0);}
             else {assert_eq!(scroll,0.0,"placeholder or short new content cannot retain old offset");}
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m57m_reassigned_reply_retires_only_old_context_and_private_events() {
+    use egui::{Event, ImeEvent, Key, Modifiers, RawInput};
+    let ctx = Context::default();
+    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0));
+    let old_scope = Id::unique(("reply-activity", 1));
+    let new_scope = Id::unique(("reply-activity", 2));
+    let old_target = old_scope.with(("thread-local-reply", 7_u64));
+    let new_target = new_scope.with(("thread-local-reply", 8_u64));
+    let mut textures = crate::test_textures::FrameTextures::default();
+    for (idx, scope) in [old_scope, new_scope, new_scope].into_iter().enumerate() {
+        let events = vec![Event::Text("synthetic".into()), Event::Ime(ImeEvent::Commit("old".into())),
+            Event::Paste("local".into()), Event::Key { key: Key::Backspace, physical_key: Some(Key::Backspace),
+                pressed: true, repeat: false, modifiers: Modifiers::NONE }];
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), focused: true, events,
+            ..Default::default() }, |ui| {
+            let ctx = ui.ctx();
+            if idx == 0 {
+                ctx.data_mut(|d| {
+                    d.insert_temp(context_witness(old_target), true);
+                    d.insert_temp(context_witness(new_target), true);
+                });
+            }
+            ctx.output_mut(|o| o.ime = Some(egui::output::IMEOutput {
+                purpose: egui::IMEPurpose::Normal, rect: screen,
+                cursor_rect: Rect::from_min_size(screen.min, vec2(2.0, 20.0)),
+                should_interrupt_composition: false,
+            }));
+            assert_eq!(reject_reassigned_reply(ctx, old_scope, scope, old_target), idx != 0);
+            assert_eq!(ctx.data(|d| d.get_temp::<bool>(context_witness(new_target))), Some(true));
+            assert_eq!(ctx.data(|d| d.get_temp::<bool>(context_witness(old_target))),
+                (idx == 0).then_some(true));
+            assert_eq!(ctx.input(|i| i.events.iter().any(|e| matches!(e,
+                Event::Text(_) | Event::Ime(_) | Event::Paste(_) | Event::Key { key: Key::Backspace, .. }))), idx == 0);
+            assert_eq!(ctx.output(|o| o.ime.is_some()), idx == 0);
+        });
+        textures.finish(&mut out);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m57m_reassigned_reply_full_card_never_moves_focus_or_transfers_draft() {
+    use crate::bigpicture::{osk_prefs::{OskPositionMode, OskPreferences}, steam_skin_switch::ActiveSkin};
+    use egui::{Event, ImeEvent, RawInput};
+    for (scale, preference) in [(1.0, OskPositionMode::AutoAvoidFocus), (1.5, OskPositionMode::DockBottom)] {
+        for detail in [false, true] {
+            let ctx = Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            ui::install_fonts(&ctx);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut bp = BigPicture::default();
+            bp.skin.set_skin(ActiveSkin::SteamGameMode);
+            bp.sync_skin_with_ctx(&ctx);
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let theme = ui::Theme::default();
+            let bounds = Rect::from_min_size(pos2(0.0,0.0),vec2(1120.0,800.0));
+            let old_scope = Id::unique(("m57m-reply", 1));
+            let new_scope = Id::unique(("m57m-reply", 2));
+            let reading = new_scope.with("heading");
+            let mut reply = Actions::default();
+            reply.draft = "synthetic old draft".into();
+            reply.availability.0 = Some(true);
+            for step in 0..4 {
+                let scope = if step < 2 { old_scope } else { new_scope };
+                let events = if step == 2 { vec![Event::Ime(ImeEvent::Commit("old".into())), Event::Text("late".into())] } else { vec![] };
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(bounds), focused: true,
+                    time: Some(1.0 + step as f64), events, ..Default::default() }, |ui| {
+                    if step == 0 {
+                        reply.open_editor(&ctx, old_scope);
+                        reply.editor.as_mut().unwrap().keyboard.apply_preferences(OskPreferences { position: preference, ..Default::default() });
+                    }
+                    if step == 2 {
+                        bp.focus.current = Some(reading);
+                    }
+                    let mut presses = if step == 2 { vec![(Press::Rt, false)] } else { vec![] };
+                    reply.route_editor(&ctx, &mut presses);
+                    reply.draw_reply_frame(&mut bp, ui, bounds, scale, &theme, 1.0+step as f64, scope, detail, false);
+                    assert!(reply.offer.is_none() && reply.pending.is_none() && !reply.sending);
+                    if step < 2 { assert_eq!(reply.draft, "synthetic old draft"); }
+                    else {
+                        assert!(reply.editor.is_none() && reply.draft.is_empty() && reply.cursor.is_none());
+                        assert_eq!(bp.focus.current, Some(reading));
+                        assert_eq!(reply.availability, (None, None));
+                        assert!(!ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Text(_) | Event::Ime(_)))));
+                    }
+                });
+                textures.finish(&mut out);
+            }
         }
     }
 }

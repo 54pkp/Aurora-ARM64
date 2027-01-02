@@ -200,7 +200,9 @@ impl FamilyReadout {
 
     fn current_failure(&mut self, state: &State, now: FamilyReceiptStamp) -> bool {
         if self.failure.is_some_and(|stamp| remaining(stamp, now).is_some())
-            && state.family.as_ref().is_some_and(Result::is_err)
+            // In scoped mode, failure is the exact Settings request's own
+            // generic terminal receipt, not the shared passive roster.
+            && (self.scoped_mode || state.family.as_ref().is_some_and(Result::is_err))
         {
             true
         } else {
@@ -379,7 +381,7 @@ impl FamilyReadout {
             self.receipt = None;
             self.failure = None;
             if let Some(received) = admitted {
-                if result.is_err() && state.family.as_ref().is_some_and(Result::is_err) {
+                if result.is_err() && (scoped || state.family.as_ref().is_some_and(Result::is_err)) {
                     // Keep only generic failure + freshness; never raw text.
                     self.failure = Some(received);
                 } else if let Some(snapshot) = result.as_ref().ok()
@@ -2168,6 +2170,110 @@ mod tests {
         for scale in [1.0, 1.25, 1.42, 1.5] {
             assert!(!paint_count(&rows, scale));
         }
+    }
+
+    #[test]
+    fn w53_scoped_family_failure_is_not_erased_by_interleaved_passive_success() {
+        let ctx = egui::Context::default();
+        let start = FamilyReceiptStamp::now();
+        let at = |n| advance(start, Duration::from_secs(n));
+        let mut page = FamilyReadout::default();
+        let mut state = State::default();
+        for event in [login(7), Event::Link(Link::Online),
+            Event::LaunchEpoch { owner: 7, epoch: 12 },
+            Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) }] {
+            apply(&mut page, &mut state, event, None, start);
+        }
+        let enqueue = |page: &mut FamilyReadout, state: &State, now, manual| {
+            let mut request = None;
+            assert!(page.submit_refresh(state, now, manual, |r| { request = Some(r); true }));
+            request.unwrap()
+        };
+        let read = |page: &mut FamilyReadout, state: &State, now| english(|| page.rows(&ctx, state, now));
+        let single = |status: &str| vec![("Family data".to_owned(), status.to_owned())];
+
+        let first = enqueue(&mut page, &state, at(0), false);
+        assert_eq!(read(&mut page, &state, at(0)), single("Loading"));
+        // The request's passive error was delivered, but a separate passive
+        // success arrives before the exact Settings failure. It cannot claim
+        // the finished Settings action, even if it supplies a complete roster.
+        apply(&mut page, &mut state, Event::Family {
+            steam_id: 7, result: Err("synthetic request failure".into()),
+        }, Some(at(1)), at(1));
+        apply(&mut page, &mut state, Event::Family {
+            steam_id: 7, result: Ok(fixture("Stale family title", 7)),
+        }, Some(at(2)), at(2));
+        assert_eq!(read(&mut page, &state, at(2)), single("Loading"));
+        apply(&mut page, &mut state, Event::SettingsFamilyReadback {
+            request: first.clone(), result: Err("synthetic request failure".into()),
+        }, Some(at(3)), at(3));
+        assert_eq!(read(&mut page, &state, at(3)), single("Could not verify your Steam Family."));
+        assert!(page.retry.is_none() && page.receipt.is_none());
+        assert!(state.family.as_ref().is_some_and(Result::is_ok), "readout must not modify the shared roster");
+        apply(&mut page, &mut state, Event::Family {
+            steam_id: 7, result: Ok(fixture("Another passive roster", 7)),
+        }, Some(at(4)), at(4));
+        assert_eq!(read(&mut page, &state, at(4)), single("Could not verify your Steam Family."));
+
+        let second = enqueue(&mut page, &state, at(5), true);
+        apply(&mut page, &mut state, Event::SettingsFamilyReadback {
+            request: first, result: Ok(fixture("Late old roster", 7)),
+        }, Some(at(6)), at(6));
+        assert_eq!(read(&mut page, &state, at(6)), single("Loading"));
+        let empty = FamilyStatus::default();
+        apply(&mut page, &mut state, Event::Family {
+            steam_id: 7, result: Ok(empty.clone()),
+        }, Some(at(7)), at(7));
+        assert_eq!(read(&mut page, &state, at(7)), single("Loading"));
+        apply(&mut page, &mut state, Event::SettingsFamilyReadback {
+            request: second, result: Ok(empty),
+        }, Some(at(8)), at(8));
+        assert_eq!(read(&mut page, &state, at(8)), vec![
+            ("Steam Family".into(), "Not a member".into()),
+            ("Incoming invitations".into(), "0".into()),
+        ]);
+        assert!(page.failure.is_none() && page.retry.is_none());
+    }
+
+    #[test]
+    fn w53_exact_failure_is_bounded_and_revoked_by_connection_or_owner() {
+        let start = FamilyReceiptStamp::now();
+        let at = |n| advance(start, Duration::from_secs(n));
+        let ctx = egui::Context::default();
+        let mut page = FamilyReadout::default();
+        let mut state = State::default();
+        for event in [login(7), Event::Link(Link::Online),
+            Event::LaunchEpoch { owner: 7, epoch: 12 },
+            Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) }] {
+            apply(&mut page, &mut state, event, None, start);
+        }
+        let read = |page: &mut FamilyReadout, state: &State, now| english(|| page.rows(&ctx, state, now));
+        let single = |status: &str| vec![("Family data".to_owned(), status.to_owned())];
+        let mut request = None;
+        assert!(page.submit_refresh(&state, start, true, |r| { request = Some(r); true }));
+        let request = request.unwrap();
+        let error = || Event::SettingsFamilyReadback { request: request.clone(), result: Err("private sample".into()) };
+        apply(&mut page, &mut state, error(), None, at(1));
+        assert_eq!(read(&mut page, &state, at(1)), single("Loading"));
+        apply(&mut page, &mut state, error(), Some(at(2)), at(2));
+        assert_eq!(read(&mut page, &state, at(2)), single("Could not verify your Steam Family."));
+        assert!(page.retry.is_none());
+        assert_eq!(read(&mut page, &state, at(122)), single("Not verified for this session"));
+        // Receipt cannot be revived by repeated request or new connection.
+        apply(&mut page, &mut state, error(), Some(at(123)), at(123));
+        assert_eq!(read(&mut page, &state, at(123)), single("Not verified for this session"));
+        let mut current = None;
+        assert!(page.submit_refresh(&state, at(124), true, |r| { current = Some(r); true }));
+        apply(&mut page, &mut state, Event::SettingsFamilyReadback {
+            request: current.unwrap(), result: Err("private sample".into()),
+        }, Some(at(125)), at(125));
+        assert_eq!(read(&mut page, &state, at(125)), single("Could not verify your Steam Family."));
+        apply(&mut page, &mut state, Event::InventoryAccess {
+            owner: 7, key: std::sync::Arc::new(()),
+        }, None, at(126));
+        assert_eq!(read(&mut page, &state, at(126)), single("Not verified for this session"));
+        apply(&mut page, &mut state, login(8), None, at(127));
+        assert!(page.failure.is_none());
     }
 
     #[test]

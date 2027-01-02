@@ -13401,6 +13401,18 @@ impl BigPicture {
             return None;
         };
         let old=ctx.data(|d|d.get_temp::<LauncherAchievementVisit>(key));
+        // A read-state change retires every old row/action receipt, but it
+        // must not eat Back from the exact still-current detail child.
+        let detail_offline_back = !scope.online && scope.friend.is_none()
+            && self.steam_detail_tab == steam_ui::detail::DetailTab::YourStuff
+            && self.stack.iter().rev().nth(1) == Some(&Page::Game(scope.app))
+            && old.as_ref().is_some_and(|prior| {
+                prior.scope.online
+                    && (LauncherAchievementScope { online: false, ..prior.scope }) == scope
+                    && prior.enabled && !prior.compare_open && !prior.editing
+                    && prior.contact.is_none()
+                    && prior.painted.and_then(|previous| previous.checked_add(1)) == Some(frame)
+            });
         if old.as_ref().is_none_or(|v|v.scope!=scope){
             ctx.data_mut(|d|{d.remove::<LauncherAchievementSearchResult>(result_key);});
         }
@@ -13420,12 +13432,13 @@ impl BigPicture {
         let edges:Vec<_>=presses.iter().filter(|(p,_)|reserved(*p)).map(|(p,_)|*p).collect();
         let other=presses.iter().any(|(p,_)|!reserved(*p));
         presses.retain(|(p,_)|!reserved(*p));
-        let stable=v.enabled && v.painted.is_some_and(|old|old.checked_add(1)==Some(frame))
-            && !ctx.input(|i|i.pointer.any_down()||i.pointer.any_pressed()||i.pointer.any_released());
+        let pointer_idle = !ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
+        let stable = v.painted.and_then(|previous| previous.checked_add(1)) == Some(frame);
+        let back = edges.contains(&Press::B);
         let mut cue=None;
         if !v.enabled {v.visible.clear();v.painted=None;v.focused=None;v.contact=None;}
-        else if stable && !other {
-            if edges.contains(&Press::B){
+        else if pointer_idle && !other && (stable || (detail_offline_back && back)) {
+            if back {
                 if v.compare_open{v.compare_open=false;v.focused=Some(LauncherAchievementControl::Compare);
                     v.visible.clear();v.painted=None;cue=Some(nav_sound::Cue::Back);}
                 else if v.editing{v.cancel_search=true;v.confirm=None;v.focused=Some(LauncherAchievementControl::Search);}
@@ -18405,6 +18418,101 @@ fn isolated_root_paint_fixture(child_flag: &str, name: &str, success: &str) -> b
     let out = child.output().unwrap();
     assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(success), "{out:?}");
     false
+}
+
+#[test]
+fn m57q_detail_achievement_back_survives_the_first_offline_frame() {
+    const DONE: &str = "M57Q_DETAIL_BACK_OK";
+    if !isolated_root_paint_fixture("AURORA_M57Q_DETAIL_BACK_CHILD",
+        "m57q_detail_achievement_back_survives_the_first_offline_frame", DONE) {
+        return;
+    }
+    let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+    store::disable_for_preview().unwrap();
+    const APP: AppId = 4_000_057;
+    for disposition in ["detail", "account", "login", "overlay", "other-parent", "compare", "confirm-only"] {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut app = SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+        assert!(app.demo && app.local.games.is_empty());
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        app.client = client::Client::from_sender(tx);
+        app.demo = false;
+        app.state = client::State::default();
+        app.state.apply(&client::Event::LoggedIn { steam_id: 7, account: "m57q-synthetic".into() });
+        app.state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 41 });
+        app.state.apply(&client::Event::Link(client::Link::Online));
+
+        let mut bp = BigPicture { active: true, tab: Tab::Library, ..Default::default() };
+        bp.surface = PictureSurface::Launcher;
+        bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
+        let parent = if disposition == "other-parent" { APP + 1 } else { APP };
+        bp.open(Page::Game(parent), 1.0);
+        bp.steam_detail_tab = steam_ui::detail::DetailTab::YourStuff;
+        let opener = Id::new(("m57q-synthetic-detail-opener", parent));
+        bp.focus.current = Some(opener);
+        let child = Page::Embedded("achievements".into(), Some(APP.to_string()));
+        bp.open(child.clone(), 1.5);
+        let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 540.0));
+
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport),
+            time: Some(2.0), focused: true, ..Default::default() }, |ui| {
+            assert!(bp.capture_launcher_achievement(ui.ctx(), &app, &mut vec![], false, 2.0, 1.0).is_none());
+            bp.publish_launcher_achievement_frame(ui.ctx(), &app, true);
+            assert!(launcher_achievement_input(ui, &app.state, APP, None).is_some_and(|i| i.allowed));
+            let response = ui.button("Synthetic achievement");
+            assert!(!launcher_achievement_control(ui, &response,
+                LauncherAchievementControl::Row(Id::new("m57q-synthetic-row"))));
+            let _ = bp.finish_launcher_achievement_frame(ui.ctx(), &app.state);
+            if disposition == "compare" {
+                launcher_achievement_compare(ui, true);
+                let key = launcher_achievement_key(ui.ctx(), "visit");
+                ui.ctx().data_mut(|d| {
+                    let mut old = d.get_temp::<LauncherAchievementVisit>(key).unwrap();
+                    old.compare_open = true;
+                    d.insert_temp(key, old);
+                });
+            }
+        });
+        textures.finish(&mut out);
+
+        if disposition == "account" {
+            app.state.apply(&client::Event::LoggedIn { steam_id: 8, account: "m57q-synthetic-other".into() });
+        }
+        let owner = if disposition == "account" { 8 } else { 7 };
+        app.state.apply(&client::Event::LaunchEpoch { owner, epoch: if disposition == "login" { 42 } else { 41 } });
+        app.state.apply(&client::Event::Link(client::Link::Offline));
+        let mut edges = if disposition == "confirm-only" {
+            vec![(Press::A, false)]
+        } else {
+            vec![(Press::B, false), (Press::A, false), (Press::B, true)]
+        };
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport),
+            time: Some(2.017), focused: true, ..Default::default() }, |ui| {
+            let cue = bp.capture_launcher_achievement(ui.ctx(), &app, &mut edges,
+                disposition == "overlay", 2.017, 1.0);
+            if disposition == "detail" {
+                assert!(matches!(cue, Some(nav_sound::Cue::Back)));
+                assert!(edges.is_empty(), "the old child owns and drains the entire batch");
+                assert_eq!(bp.stack.as_slice(), &[Page::Game(APP)]);
+                assert_eq!(bp.steam_detail_tab, steam_ui::detail::DetailTab::YourStuff);
+                assert_eq!(bp.focus.current, Some(opener));
+                bp.open(Page::Game(APP + 1), 3.0);
+                assert_ne!(bp.focus.current, Some(opener), "another game cannot reuse the anchor");
+            } else {
+                assert!(cue.is_none(), "unwitnessed Back or confirm: {disposition}");
+                assert_eq!(bp.page(), child);
+                let key = launcher_achievement_key(ui.ctx(), "visit");
+                assert!(ui.ctx().data(|d| d.get_temp::<LauncherAchievementVisit>(key))
+                    .is_none_or(|visit| visit.confirm.is_none()));
+            }
+        });
+        textures.finish(&mut out);
+        assert!(commands.try_recv().is_err(), "synthetic navigation must not enqueue a native command");
+    }
+    println!("{DONE}");
 }
 
 #[test]
