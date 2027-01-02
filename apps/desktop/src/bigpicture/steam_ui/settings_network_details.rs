@@ -1594,6 +1594,7 @@ pub(super) fn check_cached_back_reveal(
 #[cfg(test)]
 #[test]
 fn w52_cached_back_reveals_and_activates_in_short_scaled_body() {
+    crate::builtin::with_language(i18n::Lang::English, || {
     let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(480.0, 360.0));
     let pane = Rect::from_min_size(pos2(250.0, 170.0), egui::vec2(132.0, 54.0));
     let caption = "Details of the most recent locally cached status publication".repeat(3);
@@ -1641,11 +1642,13 @@ fn w52_cached_back_reveals_and_activates_in_short_scaled_body() {
             }
         }
     }
+    });
 }
 
 #[cfg(test)]
 #[test]
 fn w52_cached_back_short_body_keeps_a_real_pointer_target() {
+    crate::builtin::with_language(i18n::Lang::English, || {
     use egui::{Event, Modifiers, PointerButton};
     let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(480.0, 360.0));
     let pane = Rect::from_min_size(pos2(250.0, 170.0), egui::vec2(132.0, 54.0));
@@ -1681,6 +1684,7 @@ fn w52_cached_back_short_body_keeps_a_real_pointer_target() {
     assert!(!frame(tiny, vec![]));
     assert!(!frame(tiny, vec![click(true)]));
     assert!(!frame(tiny, vec![click(false)]));
+    });
 }
 
 #[cfg(test)]
@@ -2131,6 +2135,7 @@ mod tests {
 
     #[test]
     fn w51_wireless_status_rejects_old_identity_and_keeps_only_current_proxy() {
+        crate::builtin::with_language(i18n::Lang::English, || {
         let dns=vec!["2001:db8::53".to_owned()];
         let mut cached=fixture(&dns);
         let connected=t!("Connected");
@@ -2160,10 +2165,12 @@ mod tests {
         cached.cache_unsettled=true;
         assert_eq!(project(&cached)[0].value,t!("Unknown"));
         assert!(project(&cached)[1..5].iter().all(|field|field.value==t!("Unknown")));
+        });
     }
 
     #[test]
     fn w52_wifi_reachability_suffix_and_link_local_zone_are_current_group_only() {
+        crate::builtin::with_language(i18n::Lang::English, || {
         let dns = vec!["fe80::53".to_owned(), "2001:db8::53".to_owned()];
         let mut wifi = fixture(&dns);
         let status = format!("{} · ExampleWiFi (74%) · {}: {} · {} · {}: {}",
@@ -2190,10 +2197,12 @@ mod tests {
         assert!(project_ipv6(&wifi, v6).iter().all(|r| r.value == t!("Unknown")));
         wifi.cache_unsettled = true;
         assert_eq!(project_with_device(&wifi, Some("wlan-fixture"))[0].value, t!("Unknown"));
+        });
     }
 
     #[test]
     fn w52_wifi_readout_preserves_connected_link_and_independent_family_recovery() {
+        crate::builtin::with_language(i18n::Lang::English, || {
         let mut wifi = fixture(&[]);
         let status = |reach: &str| format!("{} · {} · {}: {reach}", t!("Connected"), t!("Wi-Fi"), t!("Internet"));
         let reported_full = status(t!("Connected"));
@@ -2224,10 +2233,12 @@ mod tests {
         wifi.address_receipt_current = true;
         wifi.addresses.as_mut().unwrap().ipv4 = "192.0.2.27/24";
         assert_eq!(project(&wifi)[0].value, reported_full);
+        });
     }
 
     #[test]
     fn w52_roam_details_keep_portal_local_and_global_routes_independent() {
+        crate::builtin::with_language(i18n::Lang::English, || {
         let dns = vec!["2001:db8::53".into()];
         let mut wifi = fixture(&dns);
         let status = |reach: &str| format!("{} · ExampleWiFi (66%) · {} · {}: {reach}",
@@ -2272,10 +2283,12 @@ mod tests {
             assert_eq!(retired_route_focus(Some(info_id(key)), true, Some(&wired), false), Some(info_id("status")));
             assert_eq!(retired_route_focus(Some(info_id(key)), true, Some(&wired), true), None);
         }
+        });
     }
 
     #[test]
     fn w52_m27e_detail_retires_entire_previous_group_across_same_name_reconnect() {
+        crate::builtin::with_language(i18n::Lang::English, || {
         let old_dns = vec!["192.0.2.53".to_owned(), "fe80::53".to_owned()];
         let new_dns = vec!["2001:db8:ffff:aaaa:bbbb:cccc:dddd:53".to_owned(), "fe80::54".to_owned()];
         let old = CachedIpv6 {
@@ -2326,6 +2339,7 @@ mod tests {
         assert_eq!(dns.value, "2001:db8:ffff:aaaa:bbbb:cccc:dddd:53, fe80::54%wlan-new");
         assert_eq!(project_ipv6(&wifi, new)[1].value, "fe80::2%wlan-new");
         assert_eq!(wifi_rate_readout(&wifi, Some(120_000), None).value, "120 Mbit/s");
+        });
     }
 
     #[test]
@@ -2358,6 +2372,7 @@ mod tests {
 
     #[test]
     fn w52_link_rates_are_scoped_read_only_and_retire_without_stale_values() {
+        crate::builtin::with_language(i18n::Lang::English, || {
         use crate::bigpicture::system::net_diag::EthernetRoutes;
         let dns = Vec::new();
         let mut cached = fixture(&dns);
@@ -2384,10 +2399,12 @@ mod tests {
         assert_eq!(retired_route_focus(Some(info_id("wired-rate")), true, None, true), Some(back_id()));
         let ambiguous = EthernetReadback { routes: None, ..wired };
         assert_eq!(ethernet_readouts(&ambiguous).last().unwrap().value, t!("Unknown"));
+        });
     }
 
     #[test]
     fn w52_m24r_invalid_link_addresses_and_resolvers_never_occupy_valid_tail() {
+        crate::builtin::with_language(i18n::Lang::English, || {
         use crate::bigpicture::system::net_diag::EthernetRoutes;
         let mut dns=vec!["ff02::1".into(),"::1".into(),"::ffff:192.0.2.4".into(),
             "::".into(),"ff05::53".into(),"::1".into(),"invalid".into(),"fe80::53%foreign".into()];
@@ -2409,10 +2426,12 @@ mod tests {
             "2001:db8:ffff:abcf:1234:5678:9abc:ff, fe80::53%wlan-fixture, 127.0.0.53");
         wired.status=EthernetStatus::Disconnected;
         assert_eq!(ethernet_readouts(&wired).len(),1);
+        });
     }
 
     #[test]
     fn w51_wired_routes_validate_both_families_and_rebind_only_retired_focus(){
+        crate::builtin::with_language(i18n::Lang::English, || {
         use crate::bigpicture::system::net_diag::EthernetRoutes;
         let invalid=EthernetReadback{status:EthernetStatus::Connected,routes:Some(EthernetRoutes{
             device: None,
@@ -2456,10 +2475,12 @@ mod tests {
         assert_eq!(retired_route_focus(Some(info_id("wired-dns")),true,Some(&ambiguous),true),None);
         assert_eq!(retired_route_focus(Some(info_id("dns")),true,None,true),None);
         assert_eq!(retired_route_focus(Some(info_id("gw6")),false,None,true),Some(info_id("status")));
+        });
     }
 
     #[test]
     fn w51_expired_ethernet_rebind_does_not_activate_back_or_network(){
+        crate::builtin::with_language(i18n::Lang::English, || {
         let dns=Vec::new();
         let cached=fixture(&dns);
         let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(960.0,640.0));
@@ -2478,10 +2499,12 @@ mod tests {
                 }));
             }
         }
+        });
     }
 
     #[test]
     fn w52_withdrawn_default_route_cannot_activate_back(){
+        crate::builtin::with_language(i18n::Lang::English, || {
         let cached=fixture(&[]);
         let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(960.0,640.0));
         let ctx=egui::Context::default();
@@ -2496,10 +2519,12 @@ mod tests {
                 assert!(focus.moved);
             }));
         }
+        });
     }
 
     #[test]
     fn w51_wired_long_dns_wraps_in_the_same_read_only_row(){
+        crate::builtin::with_language(i18n::Lang::English, || {
         use crate::bigpicture::system::net_diag::EthernetRoutes;
         let dns:Vec<_>=(1..=8).map(|i|format!("2001:db8:ffff:abcf:1234:5678:9abc:{i:04x}")).collect();
         let value=dns.join(", ");
@@ -2511,10 +2536,12 @@ mod tests {
             assert_eq!(body.action,None);
             body.next_y
         });
+        });
     }
 
     #[test]
     fn w49_wired_section_has_distinct_keys_and_never_uses_wireless_addresses() {
+        crate::builtin::with_language(i18n::Lang::English, || {
         use crate::bigpicture::system::net_diag::EthernetRoutes;
         let sample = EthernetReadback {
             status: EthernetStatus::Connected,
@@ -2540,10 +2567,12 @@ mod tests {
         let rows = ethernet_readouts(&stale_input);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].value, t!("Disconnected"));
+        });
     }
 
     #[test]
     fn w52_ethernet_link_local_rows_do_not_borrow_the_wifi_or_other_wired_zone() {
+        crate::builtin::with_language(i18n::Lang::English, || {
         use crate::bigpicture::system::net_diag::EthernetRoutes;
 
         let dns = vec!["fe80::53".to_owned(), "2001:db8::53".to_owned()];
@@ -2587,10 +2616,12 @@ mod tests {
         }
         wired.routes = None;
         assert!(ethernet_readouts(&wired)[1..].iter().all(|row| row.value == t!("Unknown")));
+        });
     }
 
     #[test]
     fn w52_network_route_names_stay_distinct_across_cached_link_transitions() {
+        crate::builtin::with_language(i18n::Lang::English, || {
         use crate::bigpicture::system::net_diag::EthernetRoutes;
 
         let dns = vec!["2001:db8::53".to_owned()];
@@ -2641,6 +2672,7 @@ mod tests {
         };
         assert_route(&project_ipv6(&wifi, replacement)[0], "ipv6", &wifi_label, "2001:db8::2/64");
         assert_route(&ethernet_readouts(&wired)[4], "wired-ipv6", &wire_label, t!("Unknown"));
+        });
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2673,8 +2705,10 @@ mod tests {
         let wifi = fixture(&dns);
         let inet6 = CachedIpv6 { device: Some("a-one"),
             address: Some(("2001:db8::17".parse().unwrap(), 64)), gateway: Some("fe80::1".parse().unwrap()) };
+        crate::builtin::with_language(i18n::Lang::English, || {
         assert_eq!(project_with_family(&wifi, inet6.device, Some(inet6))[2].value, "192.0.2.27/24");
         assert_eq!(project(&wifi)[4].value, "192.0.2.53");
+        });
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(760.0, 600.0));
         let pane = Rect::from_min_size(pos2(160.0, 12.0), vec2(285.0, 390.0));
         for (lang, none, unknown) in [(i18n::Lang::SimplifiedChinese, "无", "未知"),
@@ -2732,6 +2766,7 @@ mod tests {
 
     #[test]
     fn w53_m45x_ethernet_visit_retires_old_offline_reason_before_new_default() {
+        crate::builtin::with_language(i18n::Lang::English, || {
         use crate::bigpicture::system::net_diag::EthernetRoutes;
 
         // A valid current negative receipt keeps its explicit negative label.
@@ -2799,6 +2834,7 @@ mod tests {
             assert_eq!(rows.len(), 1, "an absent link has no route rows");
             assert_eq!(rows[0].value, expected);
         }
+        });
     }
 
     #[test]
@@ -2958,11 +2994,13 @@ mod tests {
 
     #[test]
     fn w44_network_back_reveals_before_acting_at_large_text_scale() {
+        crate::builtin::with_language(i18n::Lang::English, || {
         let dns = Vec::new();
         let cached = fixture(&dns);
         check_cached_back_reveal(back_id(), |ui, focus, clip, y, s, active| {
             draw(ui, focus, clip, clip.x_range(), y, s, active, Place::Page, &cached).action
                 == Some(DetailsAction::Back)
+        });
         });
     }
 
@@ -3054,6 +3092,7 @@ mod tests {
 
     #[test]
     fn w52_m24c_network_dualstack_async_interface_reflow_reveals_current_focus() {
+        crate::builtin::with_language(i18n::Lang::English, || {
         use crate::bigpicture::system::net_diag::EthernetRoutes;
         let short_dns = vec!["192.0.2.53".to_owned()];
         let long_dns: Vec<_> = (1..=8).map(|i| format!("2001:db8:abcd:ffff:eeee:dddd:cccc:{i:x}")).collect();
@@ -3148,6 +3187,7 @@ mod tests {
         let (out, _, moved) = frame(pane, partial_origin, &new_wifi, new_v6, &new_wire, new_defaults);
         assert!(!out.intersect(pane).is_positive());
         assert!(moved, "losing the last visible portion on reflow must reveal the same row");
+        });
     }
 
     #[test]
@@ -3179,6 +3219,7 @@ mod tests {
 
     #[test]
     fn w52_network_readout_keeps_high_contrast_focus_on_the_wrapped_row() {
+        crate::builtin::with_language(i18n::Lang::English, || {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 780.0));
         let pane = Rect::from_min_size(pos2(240.0, 12.0), vec2(156.0, 740.0));
         let dns = Vec::new();
@@ -3240,10 +3281,12 @@ mod tests {
                     usize::from(high_contrast));
             }
         }
+        });
     }
 
     #[test]
     fn w52_passive_network_details_cannot_erase_active_reflow_observation() {
+        crate::builtin::with_language(i18n::Lang::English, || {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0));
         let initial = Rect::from_min_size(pos2(240.0, 20.0), vec2(460.0, 660.0));
         let resized = Rect::from_min_size(initial.min, vec2(180.0, 100.0));
@@ -3272,6 +3315,7 @@ mod tests {
             assert!(!resized.intersects(focus.focused().unwrap().0));
             assert!(focus.moved, "viewport reflow must reveal the same focused readout");
         }));
+        });
     }
 
     #[test]
@@ -3299,6 +3343,7 @@ mod tests {
 
     #[test]
     fn m5_network_details_keeps_genuine_snapshot_values_and_hides_unmatched_routes() {
+        crate::builtin::with_language(i18n::Lang::English, || {
         let dns = vec![
             "192.0.2.53".to_owned(),
             "garbage".to_owned(),
@@ -3357,10 +3402,12 @@ mod tests {
                 .iter()
                 .all(|f| f.value == t!("Unknown"))
         );
+        });
     }
 
     #[test]
     fn w40_anonymous_scoped_route_does_not_inherit_hotspot_label_or_signal() {
+        crate::builtin::with_language(i18n::Lang::English, || {
         let long = "2001:db8:ffff:abcf:1234:5678:9abc:def0";
         let dns = vec![long.to_owned()];
         let mut cached = fixture(&dns);
@@ -3385,11 +3432,13 @@ mod tests {
         assert!(during_transition[..5].iter().all(|field| field.value == t!("Unknown")));
         cached.status_label = Some(t!("Wi-Fi operation pending"));
         assert_eq!(project(&cached)[0].value, t!("Wi-Fi operation pending"));
+        });
     }
 
 
     #[test]
     fn m25f_confirm_reads_a_tall_dns_tail_without_leaving_the_cached_row() {
+        crate::builtin::with_language(i18n::Lang::English, || {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(530.0, 390.0));
         let pane = Rect::from_min_size(pos2(240.0, 70.0), vec2(154.0, 102.0));
         let dns = (1..=8)
@@ -3447,10 +3496,12 @@ mod tests {
                 assert!(page < 127, "readout paging failed to settle at the tail");
             }
         }
+        });
     }
 
     #[test]
     fn w34_long_dns_uses_native_t_and_paints_to_the_end_of_its_focused_row() {
+        crate::builtin::with_language(i18n::Lang::English, || {
         // The Wi-Fi readout parses the addresses and displays canonical IPv6,
         // not the original spelling. Non-sorted input also detects reordering.
         let dns: Vec<_> = [8_u16, 1, 6, 2, 5, 3, 7, 4]
@@ -3476,10 +3527,12 @@ mod tests {
             assert_eq!(body.action, None);
             body.next_y
         });
+        });
     }
 
     #[test]
     fn w52_wifi_hot_refresh_keeps_scaled_ssid_focus_without_old_signal_or_routes() {
+        crate::builtin::with_language(i18n::Lang::English, || {
         let ssid = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW";
         let status = |signal: u8, reach: &str| format!(
             "{} · {ssid} ({signal}%) · {} · {}: {reach}",
@@ -3596,10 +3649,12 @@ mod tests {
                 assert_no_retired_paint(&shown_shapes);
             }
         }
+        });
     }
 
     #[test]
     fn w37_full_length_unbroken_ssid_keeps_real_focus_and_scrollable_tail() {
+        crate::builtin::with_language(i18n::Lang::English, || {
         // 32 ASCII bytes, no real network identity or connection operation.
         let ssid = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW";
         let dns = Vec::new();
@@ -3612,10 +3667,12 @@ mod tests {
             assert_eq!(body.action, None);
             body.next_y
         });
+        });
     }
 
     #[test]
     fn w41_ipv6_is_independent_of_ipv4_but_never_outlives_the_group() {
+        crate::builtin::with_language(i18n::Lang::English, || {
         let dns = Vec::new();
         let mut input = fixture(&dns);
         input.addresses = Some(CachedAddresses { ipv4: "", gateway: "", dns: &dns });
@@ -3636,10 +3693,12 @@ mod tests {
         input.address_receipt_current = true;
         input.cache_unsettled = true;
         assert!(project_ipv6(&input, ip).iter().all(|entry| entry.value == t!("Unknown")));
+        });
     }
 
     #[test]
     fn w41_full_ipv6_cidr_wraps_with_read_only_focus_and_a_scrollable_tail() {
+        crate::builtin::with_language(i18n::Lang::English, || {
         let value = "2001:db8:ffff:abcf:1234:5678:9abc:def0/128";
         let dns = Vec::new();
         let input = fixture(&dns);
@@ -3654,10 +3713,12 @@ mod tests {
             assert_eq!(body.action, None);
             body.next_y
         });
+        });
     }
 
     #[test]
     fn w52_scoped_ipv6_and_dns_list_paint_complete_readable_tail_at_large_text_scale() {
+        crate::builtin::with_language(i18n::Lang::English, || {
         let dns = vec!["fe80:abcd:ef01:2345:6789:abcd:ef01:2345".to_owned(),
             "2001:db8:ffff:abcf:1234:5678:9abc:def0".to_owned()];
         let device = "wlan-fixture123";
@@ -3671,6 +3732,7 @@ mod tests {
                 assert_eq!(body.action, None);
                 body.next_y
             });
+        });
     }
 
 
@@ -3815,6 +3877,7 @@ mod tests {
 
     #[test]
     fn m5_network_details_reads_in_memory_and_back_restores_real_settings_parent() {
+        crate::builtin::with_language(i18n::Lang::English, || {
         let ctx = egui::Context::default();
         let mut bp = BigPicture::default();
         bp.open_settings_at(INTERNET, 0.0);
@@ -3888,6 +3951,7 @@ mod tests {
         assert!(nav.enter(true, None, f32::NAN, f32::INFINITY));
         assert_eq!(nav.back().unwrap().scroll, 0.0);
         nav.clear();
+        });
     }
 
     #[test]
@@ -4260,6 +4324,7 @@ mod tests {
 
     #[test]
     fn m48p_network_leaf_wired_to_addressless_wifi_to_ipv6_retires_old_paint() {
+        crate::builtin::with_language(i18n::Lang::English, || {
         use crate::bigpicture::system::net_diag::EthernetRoutes;
         use egui::{Pos2, Shape, vec2};
         let ssid = "公共图书馆访客无线";
@@ -4379,6 +4444,7 @@ mod tests {
             assert_eq!(back, ReturnFocus { row: entry_id(), row_index: Some(7), scroll: 54.0, scroll_target: 61.0 });
             assert!(!nav.is_open());
         }
+        });
     }
 
     #[test]
@@ -4616,18 +4682,32 @@ mod tests {
             gateway: Some("fe80::1".parse().unwrap()), device: Some("wifi-a-fixture") };
         let new_v6 = CachedIpv6 { address: Some(("2001:db8:2::7".parse().unwrap(), 64)),
             gateway: Some("fe80::2".parse().unwrap()), device: Some("wifi-b-fixture") };
-        let other_locale_error = crate::builtin::with_language(i18n::Lang::English, ||
-            format!("{} 路 {} 路 {}: {}", t!("Adapter unavailable"), t!("Wi-Fi"),
-                t!("Internet"), t!("Unknown")));
+        // This is the actual closed native delimiter (U+00B7), not the
+        // mojibake U+8DEF that makes a valid current label look untrusted.
+        let other_locale_error = crate::builtin::with_language(i18n::Lang::English, || {
+            let label = format!("{} \u{00b7} {} \u{00b7} {}: {}", t!("Adapter unavailable"), t!("Wi-Fi"),
+                t!("Internet"), t!("Unknown"));
+            assert_eq!(split_reachability_status(&label), Some((t!("Adapter unavailable"), t!("Unknown"))));
+            label
+        });
         for language in [i18n::Lang::French, i18n::Lang::SimplifiedChinese] {
             crate::builtin::with_language(language, || {
-                let old_status = format!("{} 路 {a} (99%) 路 {} 路 {}: {}",
+                let old_status = format!("{} \u{00b7} {a} (99%) \u{00b7} {} \u{00b7} {}: {}",
                     t!("Connected"), t!("Wi-Fi"), t!("Internet"), t!("Connected"));
-                let unknown_status = format!("{} 路 {} 路 {}: {}",
+                let new_status = format!("{} \u{00b7} {b} (74%) \u{00b7} {} \u{00b7} {}: {}",
+                    t!("Connected"), t!("Wi-Fi"), t!("Internet"), t!("Connected"));
+                assert!(current_connected_status(&old_status, Some(a), true));
+                assert!(current_connected_status(&new_status, Some(b), true));
+                assert!(!current_connected_status(&old_status, Some(b), true));
+                assert!(!current_connected_status(&new_status, Some(b), false));
+                let malformed = old_status.replace('\u{00b7}', "\u{8def}");
+                assert!(!current_connected_status(&malformed, Some(a), true),
+                    "do not accept the corrupted separator as native grammar");
+                let unknown_status = format!("{} \u{00b7} {} \u{00b7} {}: {}",
                     t!("Connected"), t!("Wi-Fi"), t!("Internet"), t!("Unknown"));
-                let pending_status = format!("{} 路 {} 路 {}: {}",
+                let pending_status = format!("{} \u{00b7} {} \u{00b7} {}: {}",
                     t!("Wi-Fi operation pending"), t!("Wi-Fi"), t!("Internet"), t!("Unknown"));
-                let disconnected_status = format!("{} 路 {} 路 {}: {}",
+                let disconnected_status = format!("{} \u{00b7} {} \u{00b7} {}: {}",
                     t!("Disconnected"), t!("Wi-Fi"), t!("Internet"), t!("Unknown"));
                 for (scale, pct) in [(1.0, 100), (1.42, 150), (1.5, 150)] {
                     let ctx = egui::Context::default();
@@ -4639,24 +4719,27 @@ mod tests {
                     nav.bind_visit((12, 7));
                     let screen = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 2400.0));
                     let pane = Rect::from_min_size(pos2(20.0, 10.0), vec2(220.0, 2300.0));
-                    for step in 0..6 {
+                    for step in 0..7 {
                         // A current receipt, then selection B while A is still
-                        // cached; new B, busy B, stale-language error, real disconnect.
-                        let fresh = step == 2 || step == 3;
+                        // cached; new B, busy B, stale-language error, real disconnect,
+                        // then B with exact same bytes but expired address receipt.
+                        let fresh = step == 2 || step == 3 || step == 6;
                         let authorized = step == 0 || step == 2;
                         let snapshot = CachedNetwork {
-                            link: if step < 4 { Link::Connected } else { Link::Unknown },
+                            link: if step < 4 || step == 6 { Link::Connected } else { Link::Unknown },
                             status_label: Some(match step {
                                 3 => pending_status.as_str(),
                                 4 => other_locale_error.as_str(),
                                 5 => disconnected_status.as_str(),
+                                6 => new_status.as_str(),
                                 _ => old_status.as_str(),
                             }),
                             observed_ssid: Some(if step == 0 { a } else { b }),
                             cache_active_ssid: Some(if fresh { b } else { a }),
                             cache_unsettled: step == 3,
-                            // Even a true receipt bit cannot repair mismatched bytes.
-                            address_receipt_current: true,
+                            // Even a true receipt bit cannot repair mismatched bytes;
+                            // even exact B bytes cannot repair expired proof.
+                            address_receipt_current: step != 6,
                             addresses: Some(CachedAddresses {
                                 ipv4: if fresh { "198.51.100.7/24" } else { "192.0.2.7/24" },
                                 gateway: if fresh { "198.51.100.1" } else { "192.0.2.1" },
@@ -4676,7 +4759,7 @@ mod tests {
                                 Some(if fresh { 120_500 } else { 866_700 }), None, Some(defaults), false);
                             let row = |key| layout.rows.iter().find(|(r, _, _)| r.key == key).unwrap();
                             assert_eq!(row("status").0.value, match step {
-                                0 => old_status.as_str(), 1 | 2 => unknown_status.as_str(),
+                                0 => old_status.as_str(), 1 | 2 | 6 => unknown_status.as_str(),
                                 3 => t!("Wi-Fi operation pending"), 4 => t!("Unknown"),
                                 _ => t!("Disconnected"),
                             });

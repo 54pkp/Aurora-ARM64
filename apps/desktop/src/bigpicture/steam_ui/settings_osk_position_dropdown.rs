@@ -2401,6 +2401,7 @@ pub(super) mod tests {
                          opening: bool, back: bool, events: Vec<Event>| {
                 *time += 0.21;
                 let surface = settings_picker_body(bounds, body(bounds));
+                let mut card = None;
                 let mut out = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(bounds), time: Some(*time), focused: true, events,
                     ..Default::default()
@@ -2416,9 +2417,14 @@ pub(super) mod tests {
                     }
                     resolve_osk_position_dropdown(bp, ui, surface, 1.42,
                         &SettingsDropdownFrame::default(), |next| writes.push(next.clone()));
+                    // The paint receipt belongs to this exact frame/pass, not the
+                    // next frame after run_ui returns. Observe the actual dropdown,
+                    // not a preview or an inference from its expected geometry.
+                    card = crate::shell::painted_keyboard_notice_regions(&ctx)[3];
                 });
                 textures.finish(&mut out);
-                let card = crate::shell::painted_keyboard_notice_regions(&ctx).into_iter().flatten().next();
+                assert_eq!(crate::shell::painted_keyboard_notice_regions(&ctx), [None; 4],
+                    "a completed frame cannot lend its paint receipt to the next one");
                 if let Some(card) = card {
                     assert!(surface.contains_rect(card), "painted card crosses safe body");
                 }
@@ -2445,7 +2451,8 @@ pub(super) mod tests {
             };
             let root = root_focus_id();
 
-            step(&mut bp, &mut writes, wide, true, false, vec![]);
+            let (opening_card, _, _, _) = step(&mut bp, &mut writes, wide, true, false, vec![]);
+            assert!(opening_card.is_none(), "opening gesture is not a painted dropdown");
             let (card, _, top, _) = step(&mut bp, &mut writes, wide, false, false, vec![]);
             assert!(card.is_some());
             let (_, clip, old_top) = top.expect("bottom option at original resolution");
@@ -2537,6 +2544,111 @@ pub(super) mod tests {
             assert_eq!(bp.focus.current, Some(root));
             assert!(!bp.settings.osk_position_dropdown.is_open());
         });
+    }
+
+
+    #[test]
+    fn m56s_localized_card_receipt_is_current_at_open_resize_and_back() {
+        use super::super::dropdowns::{
+            consume_osk_position_back, resolve_osk_position_dropdown, settings_picker_body,
+            try_open_osk_position_row, SettingsDropdownFrame,
+        };
+        use egui::{TouchDeviceId, TouchId, TouchPhase};
+        use OskPositionMode::{AutoAvoidFocus, DockTop};
+
+        for lang in i18n::Lang::ALL {
+            with_position_wake_epoch(7, || crate::builtin::with_language(lang, || {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                ui::install_fonts(&ctx);
+                super::super::super::paint::set_reduced_motion_ctx(&ctx, true);
+                let mut textures = FrameTextures::default();
+                let mut bp = boxed_bigpicture();
+                bp.open_settings_at(KEYBOARD, 0.0);
+                apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+                bp.sync_skin_with_ctx(&ctx);
+                bp.settings.osk_prefs_loaded = true;
+                bp.settings.osk_prefs.position = AutoAvoidFocus;
+                let before = bp.settings.osk_prefs.clone();
+                let wide = Rect::from_min_size(Pos2::ZERO, vec2(920.0, 640.0));
+                let resized = Rect::from_min_size(Pos2::ZERO, vec2(780.0, 560.0));
+                let mut time = 0.5;
+                let mut writes = Vec::new();
+                let root = root_focus_id();
+                let target = Id::unique(("sp-dropdown-opt", title(), index(DockTop)));
+                let touch = |pos: Pos2, id, phase| vec![
+                    Event::Touch { device_id: TouchDeviceId(1), id: TouchId(id), phase, pos, force: None },
+                    Event::PointerMoved(pos),
+                    Event::PointerButton { pos, button: PointerButton::Primary,
+                        pressed: phase == TouchPhase::Start, modifiers: Modifiers::NONE },
+                ];
+                fn painted_label(shapes: &[egui::epaint::ClippedShape], label: &str) -> Option<Pos2> {
+                    fn find(shape: &egui::Shape, clip: Rect, label: &str) -> Option<Pos2> {
+                        match shape {
+                            egui::Shape::Text(t) if t.galley.text() == label => {
+                                let pos = t.pos + t.galley.size() * 0.5;
+                                clip.contains(pos).then_some(pos)
+                            }
+                            egui::Shape::Vec(items) => items.iter().find_map(|s| find(s, clip, label)),
+                            _ => None,
+                        }
+                    }
+                    shapes.iter().find_map(|s| find(&s.shape, s.clip_rect, label))
+                }
+                let mut frame = |bp: &mut BigPicture, writes: &mut Vec<OskPreferences>,
+                    bounds: Rect, open, back, events| {
+                    time += 1.0 / 60.0;
+                    let surface = settings_picker_body(bounds, bounds.shrink2(vec2(14.0, 34.0)));
+                    let mut card = None;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(bounds), time: Some(time), focused: true, events,
+                        ..Default::default()
+                    }, |ui| {
+                        assert_eq!(crate::shell::painted_keyboard_notice_regions(&ctx), [None; 4]);
+                        if open { assert!(try_open_osk_position_row(bp, &ctx, ROW_KEY, true, true)); }
+                        if back { assert!(consume_osk_position_back(bp)); }
+                        resolve_osk_position_dropdown(bp, ui, surface, 1.42,
+                            &SettingsDropdownFrame::default(), |next| writes.push(next.clone()));
+                        card = crate::shell::painted_keyboard_notice_regions(&ctx)[3];
+                        if let Some(r) = card { assert!(surface.contains_rect(r), "{lang:?}"); }
+                    });
+                    textures.finish(&mut out);
+                    assert_eq!(crate::shell::painted_keyboard_notice_regions(&ctx), [None; 4]);
+                    let hit = ctx.read_response(target).map(|r| r.interact_rect);
+                    let pos = painted_label(&out.shapes, DockTop.display_name(lang));
+                    (card, hit, pos)
+                };
+                assert!(frame(&mut bp, &mut writes, wide, true, false, vec![]).0.is_none());
+                let (card, hit, pos) = frame(&mut bp, &mut writes, wide, false, false, vec![]);
+                let (card, hit, pos) = (card.expect("first real paint"), hit.expect("first hit"),
+                    pos.expect("actual translated Dock Top ink"));
+                assert!(card.contains_rect(hit) && hit.contains(pos), "{lang:?}");
+                assert_eq!(frame(&mut bp, &mut writes, wide, false, false, vec![]),
+                    (Some(card), Some(hit), Some(pos)), "{lang:?}: stable paint and hit");
+                frame(&mut bp, &mut writes, wide, false, false, touch(pos, 1, TouchPhase::Start));
+                crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, 150);
+                assert!(frame(&mut bp, &mut writes, resized, false, true,
+                    touch(pos, 1, TouchPhase::End)).0.is_none());
+                assert!(writes.is_empty());
+                assert_eq!(bp.settings.osk_prefs, before);
+                assert_eq!(bp.focus.current, Some(root));
+                assert!(frame(&mut bp, &mut writes, resized, true, false, vec![]).0.is_none());
+                let (new_card, hit, pos) = frame(&mut bp, &mut writes, resized, false, false, vec![]);
+                let new_card = new_card.expect("real resized paint");
+                let (hit, pos) = (hit.expect("fresh resized hit"), pos.expect("fresh translated ink"));
+                assert_ne!(card, new_card, "{lang:?}");
+                assert!(new_card.contains_rect(hit) && hit.contains(pos), "{lang:?}");
+                frame(&mut bp, &mut writes, resized, false, false, touch(pos, 2, TouchPhase::Start));
+                assert!(writes.is_empty());
+                assert!(frame(&mut bp, &mut writes, resized, false, false,
+                    touch(pos, 2, TouchPhase::End)).0.is_none());
+                assert_eq!(writes.len(), 1);
+                assert_eq!(bp.settings.osk_prefs.position, DockTop);
+                assert_eq!(bp.settings.osk_prefs.overlay_position, Some(AutoAvoidFocus));
+                assert_eq!(bp.focus.current, Some(root));
+                assert!(!bp.settings.osk_position_dropdown.is_open());
+            }));
+        }
     }
 
 }

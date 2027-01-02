@@ -1477,6 +1477,13 @@ impl SteamosRadioTap {
     }
 }
 
+// Keep the measured horizontal edges. Reconstructing right as left + width
+// can exceed the viewport by one f32 ULP and invalidate a genuinely visible
+// full-width control in the drawer's exact paint/activation fence.
+fn full_width_filter_row(viewport: Rect, y: f32, height: f32) -> Rect {
+    Rect::from_min_max(pos2(viewport.left(), y), pos2(viewport.right(), y + height))
+}
+
 fn draw_steamos_filter_row(body: &Ui, p: &Painter, focus: &mut Focus,
     tap: &mut SteamosRadioTap, viewport: Rect,
     y: f32, row_h: f32, units: impl Into<FilterUnits>, normal: Color32, mode: SteamOsFilter, label: &str,
@@ -1490,7 +1497,7 @@ fn draw_steamos_filter_row(body: &Ui, p: &Painter, focus: &mut Focus,
     ));
     let block_h = title.size().y + description.as_ref().map_or(0.0, |galley| galley.size().y);
     let height = row_h.max(block_h + 16.0 * s);
-    let r = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), height));
+    let r = full_width_filter_row(viewport, y, height);
     let accessible_label = if description.is_some() {
         std::borrow::Cow::Owned(format!("{label}. {desc}"))
     } else {
@@ -2173,12 +2180,12 @@ fn draw_centered_live_for_language(state: &mut LibraryFilterDrawerState, ui: &mu
         let header_h=(42.0*s).max(row_text_height(&paintp,viewport.width()-32.0*s,group.title(),18.0*t,12.0*s));
         let heights: Vec<_>=rows.iter().map(|row|checkbox_height(&paintp,viewport,row_h,units,row)).collect();
         let h=header_h+heights.iter().map(|h|*h+2.0*s).sum::<f32>()+8.0*s;
-        let panel_group=Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),h));
+        let panel_group=full_width_filter_row(viewport,y,h);
         let group_id = group.id();
         let within = edit == Some(*group) || state.focus.current == Some(group_id);
         paintp.rect_filled(panel_group,CornerRadius::ZERO,
             if within { FOCUS } else { SpPalette::GREYNEUTRAL_6 });
-        let heading=Rect::from_min_size(panel_group.min,vec2(panel_group.width(),header_h));
+        let heading=full_width_filter_row(viewport,y,header_h);
         let (_, activate_group) = state.gap16.live_input.control(&body, &mut state.focus, group_id,
             heading, viewport, blocked, |focus| Some(button(&body, focus, group_id, heading, viewport, group.title())));
         let group_focused = state.focus.current == Some(group_id);
@@ -2205,7 +2212,7 @@ fn draw_centered_live_for_language(state: &mut LibraryFilterDrawerState, ui: &mu
     wrapped_row_text(&paintp, Rect::from_min_size(pos2(viewport.left(), y),
         vec2(viewport.width(), count_h)), &count_label, 15.0*t, normal);
     y += count_h + gap;
-    let clear=Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),row_h.max(24.0*t+6.0*s)));
+    let clear=full_width_filter_row(viewport,y,row_h.max(24.0*t+6.0*s));
     let clear_id = drawer_clear_filters_id();
     let (_, activate_clear) = state.gap16.live_input.control(&body, &mut state.focus, clear_id,
         clear, viewport, blocked, |focus| Some(primitives::sp_row_action(&body, focus, clear_id,
@@ -2226,7 +2233,7 @@ fn draw_centered_live_for_language(state: &mut LibraryFilterDrawerState, ui: &mu
             else { std::borrow::Cow::Owned(format!("{} · {}", dynamic_save_label(), t!("Unavailable"))) };
         let label = label.as_ref();
         let h = row_h.max(row_text_height(&paintp, viewport.width() - 28.0*s, label, 15.0*t, 8.0*s));
-        let save = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), h));
+        let save = full_width_filter_row(viewport, y, h);
         let id = Id::unique("bp-filter-save-dynamic");
         let (_, activated) = state.gap16.live_input.control(&body, &mut state.focus, id, save,
             viewport, blocked, |focus| facet_hit(&body, focus, id, save, viewport,
@@ -2712,7 +2719,8 @@ mod w40_library_filter_tests {
         });
         // The offline harness has no renderer consuming the generated font atlas.
         textures.finish(&mut out);
-        assert_eq!(observations.len(), i18n::Lang::ALL.len() * 4 * 3 * 6);
+        // Four facet labels (including the centered Ready copy), plus three SteamOS texts.
+        assert_eq!(observations.len(), i18n::Lang::ALL.len() * 4 * 3 * (4 + 3));
         assert!(wrapped, "at least one narrow localized row should wrap");
         for (lang, scale, width, label, fits) in observations {
             assert!(fits && !label.contains('|') && !label.is_empty(),
@@ -2862,6 +2870,22 @@ mod w40_library_filter_tests {
 
 
     #[test]
+    fn full_width_filter_paint_uses_viewport_edges_and_rejects_actual_clipping() {
+        // The centered 640-wide sheet has non-integral insets. For the
+        // first span, left + (right - left) lies one ULP beyond right.
+        for (left, right) in [(154.184_f32, 485.816_f32), (12.75, 201.125)] {
+            let viewport = Rect::from_min_max(pos2(left, 32.0), pos2(right, 240.0));
+            let row = full_width_filter_row(viewport, 96.0, 50.0);
+            assert_eq!(row.x_range(), viewport.x_range());
+            assert!(FilterControlPaint::visible(row, viewport).is_some());
+            // A true clip, even by one representable coordinate, stays ineligible.
+            let clipped = Rect::from_min_max(viewport.min,
+                pos2(f32::from_bits(right.to_bits() - 1), viewport.bottom()));
+            assert!(FilterControlPaint::visible(row, clipped).is_none());
+        }
+    }
+
+    #[test]
     fn m52d_mixed_filter_middle_tag_and_cancel_clear_live_drawer() {
         let mut m = model(LibraryTab::AllGames, "");
         let tags = ["Cooperative", "Long shared screen adventure with translated multiplayer", "Strategy"];
@@ -2896,8 +2920,11 @@ mod w40_library_filter_tests {
         let settle = |drawer: &mut LibraryFilterDrawerState, target, frame: &mut dyn FnMut(&mut LibraryFilterDrawerState)->u64| {
             for _ in 0..96 {
                 let nr = frame(drawer);
+                // The scroller steps after these controls are painted. A snapped
+                // target alone can still describe the previous, moving paint.
                 if drawer.focus.current==Some(target)
                     && (drawer.scroll.pos-drawer.scroll.target).abs()<=0.01
+                    && drawer.gap16.painted_layout.is_some_and(|(_, _, offset)| offset == drawer.scroll.pos)
                     && let Some((r,clip))=drawer.gap16.test_current_control_paint(target,nr)
                 {
                     assert!(clip.bottom() < view.bottom());

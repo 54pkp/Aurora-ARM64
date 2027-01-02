@@ -1222,8 +1222,23 @@ mod tests {
                                     name: "fixture.sav".into(), local_time: 30, cloud_time: 25,
                                     local_size: 9, cloud_size: 8,
                                 }],
+                                // Positive cloud conflict metadata needs the exact
+                                // listed remote object, not just an opaque review.
+                                files: vec![model::CloudFile {
+                                    raw: "fixture.sav".into(), name: "fixture.sav".into(),
+                                    size: 8, size_reported: true, time: 25,
+                                }],
+                                cloud_files: 1, cloud_bytes: 8, finished: 31,
                                 ..Default::default()
                             };
+                            let mut missing = report.clone();
+                            missing.files.clear();
+                            bp.cloud_conflict.open_manual(7, 440, "synthetic/install".into(), missing, DriveLocation::Internal, 1);
+                            assert!(!bp.cloud_conflict.is_open(), "a token does not authorize an incomplete remote listing");
+                            let mut mismatched = report.clone();
+                            mismatched.files[0].time += 1;
+                            bp.cloud_conflict.open_manual(7, 440, "synthetic/install".into(), mismatched, DriveLocation::Internal, 1);
+                            assert!(!bp.cloud_conflict.is_open(), "old remote metadata cannot open a different reviewed version");
                             bp.cloud_conflict.open_manual(7, 440, "synthetic/install".into(), report, DriveLocation::Internal, 1);
                             assert!(bp.cloud_conflict.is_open());
                         }
