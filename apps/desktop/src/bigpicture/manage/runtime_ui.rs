@@ -1218,16 +1218,12 @@ fn show_tool_picker_for_arch(
                 icons::GEAR
             };
             let rect = Rect::from_min_size(pos2(left + indent, *y), vec2(sub_w, sub_h));
-            if render_row(
-                bp,
-                ui,
-                row_id,
-                rect,
-                icon,
-                &opt.label,
-                &status,
-            )
-            .activated
+            let hit = render_row(bp, ui, row_id, rect, icon, &opt.label, &status);
+            // Offscreen logical focus can request a scroll reveal, but it
+            // must not turn an unseen choice into a preference write.
+            if hit.activated
+                && hit.response.as_ref().is_some_and(|response|
+                    response.enabled() && response.interact_rect.contains_rect(rect))
                 && !just_opened
                 && !busy
                 && !selected
@@ -3736,4 +3732,67 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn m53p_inline_picker_confirms_only_a_visible_choice_after_return() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        const APP: AppId = 553420;
+        let snap = snapshot_with(config_with_tool(Some(client::NATIVE)), Vec::new(), None,
+            EffectiveRuntime::NativeArm64, BinaryKind::WindowsX64ViaProtonFex);
+
+        for (skin, scale) in [(ActiveSkin::SteamGameMode, 1.42), (ActiveSkin::AuroraDefault, 1.5)] {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            bp.skin.set_skin(skin);
+            bp.sync_skin_with_ctx(&ctx);
+            let opener = tool_opener_id(APP);
+            bp.focus.current = Some(opener);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 420.0));
+            let frame = |bp: &mut BigPicture, top, bottom, confirm| {
+                let mut report = None;
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                    ..Default::default() }, |ui| {
+                    let view = Rect::from_min_max(pos2(12.0, 0.0), pos2(628.0, bottom));
+                    ui.set_clip_rect(view);
+                    bp.focus.begin(ui, None, confirm);
+                    let mut y = top;
+                    let h = paint::row_height(58.0, scale);
+                    let steam = bp.is_steam_skin();
+                    report = Some(show_tool_picker_for_arch(bp, ui, APP, &snap, "Compatibility tool", "",
+                        false, steam, false, ui.visuals().weak_text_color(), true,
+                        &mut y, 24.0, 520.0, scale, h, h+8.0,
+                        |bp, ui, id, rect, icon, label, status|
+                            headless_render_row(bp, ui, view, scale, id, rect, icon, label, status)));
+                    bp.focus.end(&[opener], opener);
+                });
+                crate::test_textures::finish_frame(&ctx, &mut output);
+                report.expect("actual picker frame")
+            };
+
+            assert!(frame(&mut bp, 28.0, 420.0, true).confirmed_choice.is_none());
+            assert!(bp.manage.runtime.tools_open);
+            let automatic = bp.manage.runtime.choice_id(None).expect("eligible Automatic row");
+            bp.focus.current = Some(automatic);
+            assert!(frame(&mut bp, 28.0, 420.0, false).confirmed_choice.is_none());
+            let hidden = frame(&mut bp, 28.0, 95.0, true);
+            assert!(hidden.choice_rects.iter().any(|(key, rect)| key.is_none() && rect.top() > 95.0));
+            assert_eq!(bp.focus.current, Some(automatic), "keep logical focus for the parent scroll");
+            assert!(hidden.confirmed_choice.is_none(), "logical focus on a clipped row is not permission to save");
+
+            assert!(bp.manage.runtime.dismiss_tools());
+            bp.focus.redirect_direction(opener);
+            assert!(frame(&mut bp, 28.0, 420.0, false).confirmed_choice.is_none());
+            assert_eq!(bp.focus.current, Some(opener));
+            assert!(frame(&mut bp, 28.0, 420.0, true).confirmed_choice.is_none());
+            let fresh_auto = bp.manage.runtime.choice_id(None).unwrap();
+            assert_ne!(fresh_auto, automatic, "Back retires the old choice ID");
+            bp.focus.current = Some(fresh_auto);
+            assert!(frame(&mut bp, 28.0, 420.0, false).confirmed_choice.is_none());
+            let choice = frame(&mut bp, 28.0, 420.0, true).confirmed_choice.expect("fresh visible confirm");
+            let mut writes = 0;
+            choice.commit_if_current(&snap, true, |_| { writes += 1; Ok(()) }).unwrap();
+            assert!(choice.key.is_none());
+            assert_eq!(writes, 1, "only the fresh visible A reaches the checked writer");
+        }
+    }
 }

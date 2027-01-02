@@ -1449,4 +1449,51 @@ mod tests {
         assert_eq!(ime.commit(0), Some("方案"));
         assert!(ime.is_empty());
     }
+
+    #[test]
+    fn w53_space_on_short_last_page_consumes_only_its_raw_prefix() {
+        let mut ime = compose("He\u{2019}Nu\u{2019}E");
+        assert!(ime.next_page());
+        let before_append = ime.revision();
+        assert!(ime.push('R'));
+        assert_ne!(ime.revision(), before_append);
+        assert_eq!((ime.preedit(), ime.page()), ("he'nu'er", 1));
+        assert_eq!(ime.candidates()[0], "\u{548c}\u{52aa}\u{5c14}");
+
+        // Space maps to index 0. The same key on page 1 commits the whole phrase.
+        let mut first_page = ime.clone();
+        assert_eq!(first_page.commit(0), Some("\u{548c}\u{52aa}\u{5c14}"));
+        assert!(first_page.is_empty());
+
+        while ime.next_page() {}
+        assert!(ime.page() > 1);
+        let before_erase = ime.revision();
+        assert!(ime.backspace());
+        assert_ne!(ime.revision(), before_erase);
+        assert_eq!((ime.preedit(), ime.page()), ("he'nu'e", 1));
+        let before_retype = ime.revision();
+        assert!(ime.push('r'));
+        assert_ne!(ime.revision(), before_retype);
+        assert_eq!((ime.preedit(), ime.page()), ("he'nu'er", 1));
+
+        while ime.next_page() {}
+        let page = ime.page();
+        let count = ime.page_count();
+        let words = ime.candidates().to_vec();
+        let revision = ime.revision();
+        assert!(page > 1);
+        assert_eq!(page, count);
+        assert!(words.len() < PAGE_SIZE);
+        assert_eq!(words[0], "\u{7fef}");
+        assert_eq!(ime.commit(PAGE_SIZE - 1), None);
+        assert_eq!((ime.preedit(), ime.page(), ime.page_count()), ("he'nu'er", page, count));
+        assert_eq!(ime.candidates(), words.as_slice());
+        assert_eq!(ime.revision(), revision);
+
+        assert_eq!(ime.commit(0), Some("\u{7fef}"));
+        assert_ne!(ime.revision(), revision);
+        assert_eq!((ime.preedit(), ime.page()), ("nu'er", 1));
+        assert_eq!(ime.commit(0), Some("\u{5973}\u{513f}"));
+        assert_eq!((ime.preedit(), ime.page(), ime.page_count()), ("", 0, 0));
+    }
 }

@@ -1342,7 +1342,22 @@ pub(crate) fn paint_candidate_bar<'a>(
         sp.rect_filled(*rect, CornerRadius::ZERO, bg);
         let num = format!("{}", idx + 1);
         let gutter = ime_ordinal_width(s, text_factor).min(rect.width() * 0.25);
-        let number_rect = Rect::from_min_max(rect.min, pos2(rect.left() + gutter, rect.bottom()));
+        // A narrow, tall slot can still show both the number and the word.
+        // Stack their ink only when the usual gutter cannot fit the smallest
+        // digit; widening that gutter here can erase the neighboring word.
+        // While the ink can reflow, the shared visual/hit cell cannot.
+        let digit_floor = sp.layout_no_wrap(num.clone(),
+            FontId::new(5.0_f32.min(num_font.size), num_font.family.clone()), num_fg)
+            .mesh_bounds.width();
+        let (number_rect, word_rect) = if gutter < digit_floor + 0.25 && rect.height() >= 24.0 {
+            let split = rect.top() + rect.height() * 0.28;
+            (Rect::from_min_max(rect.min, pos2(rect.right(), split)),
+             Rect::from_min_max(pos2(rect.left(), split), rect.max))
+        } else {
+            let split = rect.left() + gutter;
+            (Rect::from_min_max(rect.min, pos2(split, rect.bottom())),
+             Rect::from_min_max(pos2(split, rect.top()), rect.max))
+        };
         paint_ime_line(
             &sp,
             number_rect,
@@ -1352,7 +1367,6 @@ pub(crate) fn paint_candidate_bar<'a>(
             num_font.clone(),
             num_fg,
         );
-        let word_rect = Rect::from_min_max(pos2(number_rect.right(), rect.top()), rect.max);
         paint_candidate_word(&sp, word_rect, word, cand_font.clone(), fg, text_factor > 1.0);
     }
 
@@ -3451,6 +3465,82 @@ mod tests {
                         }
                     }
                 });
+            }
+        }
+    }
+
+    #[test]
+    fn m53p_narrow_pinyin_keeps_visible_ordinals_with_their_live_words() {
+        let ctx = egui::Context::default();
+        let mut fonts = FontDefinitions::empty();
+        fonts.font_data.insert("inter".into(), Arc::new(FontData::from_static(include_bytes!(
+            "../../../../../crates/ui/assets/fonts/Inter-Regular.ttf"
+        ))));
+        fonts.font_data.insert("cjk".into(), Arc::new(FontData::from_static(include_bytes!(
+            "sort_font_w52/DroidSansFallback-W52.ttf"
+        ))));
+        fonts.families.insert(FontFamily::Proportional, vec!["inter".into(), "cjk".into()]);
+        ctx.set_fonts(fonts);
+
+        // Synthetic content from the checked-in CJK subset: one long
+        // candidate alongside much shorter candidates in the same rail.
+        let title = "\u{548c}\u{597d}\u{53cb}\u{5011}\u{5728}\u{661f}\u{661f}\u{91cc}\u{73a9}";
+        let first = [title, "\u{548c}\u{597d}\u{53cb}\u{4eec}\u{73a9}", "\u{6211}\u{548c}\u{53cb}",
+            "\u{597d}\u{73a9}", "\u{5728}\u{5730}"];
+        let second = ["\u{4f60}", "\u{6211}", "\u{4ed6}", "\u{5011}", "\u{597d}"];
+        let page_count = 4;
+
+        // A long first-page word narrows its real neighboring cells; check
+        // both automatic CSS and separately enlarged OSK pixel geometry.
+        let frames = [(240.0, 1.42), (240.0, 1.5), (960.0, 1.5), (240.0, 1.5)];
+        for (step, (width, scale)) in frames.into_iter().enumerate() {
+            let (page, words) = if step == 3 { (2, &second) } else { (1, &first) };
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width + 24.0, 650.0));
+            let rail = Rect::from_min_size(
+                pos2(11.37, 450.23), vec2(width, CANDIDATE_BAR_HEIGHT_CSS * scale),
+            );
+            let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point =
+                Some(1.42);
+            let mut layout = None;
+            let mut covered = false;
+            let mut output = ctx.run_ui(raw, |ui| {
+                let p = ui.painter();
+                covered = words.iter().all(|word| p.fonts_mut(|f|
+                    f.has_glyphs(&ime_word_font(scale, 1.5), word)));
+                let current = layout_candidate_bar_measured(
+                    p, rail, words, page, page_count, scale, 1.5,
+                );
+                paint_candidate_bar(
+                    p, &current, CandidateBarStatus::Editing { spelling: "hehaoyoumen", limit: None },
+                    words, 0, Some(CandidateBarFocus::Word(3)), page, page_count, scale,
+                );
+                layout = Some(current);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut output);
+            assert!(covered, "recorded candidates must have their actual glyphs");
+            let layout = layout.expect("current frame layout");
+            let ink = |label: &str, cell: Rect, full: bool| {
+                output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                    if t.galley.text() == label && (!full || !t.galley.elided)
+                        && cell.contains_rect(shape.clip_rect)
+                        && t.galley.mesh_bounds.is_positive()
+                        && shape.clip_rect.contains_rect(t.galley.mesh_bounds.translate(t.pos.to_vec2()))))
+            };
+            assert_eq!(layout.candidate_rects.len(), words.len());
+            assert!(ink(&format!("{}/{}", page, page_count), layout.page_rect, true));
+            assert!(ink(">", layout.next_btn, true));
+            if step == 3 {
+                assert!(!ink(title, rail, false), "previous page ink must retire");
+                assert!(ink("<", layout.prev_btn, true));
+            }
+            for (idx, (&word, &cell)) in words.iter().zip(&layout.candidate_rects).enumerate() {
+                assert!(cell.is_positive() && rail.contains_rect(cell));
+                assert_eq!(layout.candidate_rects.iter().position(|r| r.contains(cell.center())), Some(idx));
+                assert!(ink(&(idx + 1).to_string(), cell, true),
+                    "live ordinal {} disappeared at CSS scale {scale}, width {width}, page {}", idx + 1, page);
+                assert!(ink(word, cell, step >= 2 || idx >= 3),
+                    "candidate {idx} not painted inside its own slot");
             }
         }
     }

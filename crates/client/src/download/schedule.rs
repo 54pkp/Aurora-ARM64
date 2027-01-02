@@ -571,6 +571,60 @@ mod tests {
     }
 
     #[test]
+    fn m53w_midnight_fold_keeps_live_reservation_but_rejects_a_revised_fold() {
+        use crate::HeldReconnectOutcome::{Settled, WindowNotCommitted};
+        use HeldReopeningPhase::{Expired, Open, Waiting};
+
+        const HOUR: i64 = 3600;
+        const DAY: i64 = 24 * HOUR;
+        let opening = 21 * HOUR; // UTC+01:00; local 22:00 on the first day
+        let fold_at = 23 * HOUR + 15 * 60; // local 00:15 falls back to 23:15
+        let closing = DAY + 2 * HOUR; // UTC+00:00; local 02:00 on the second day
+        let refused = opening - 2;
+        let fold = |unix| Some(if unix < fold_at { 3600 } else { 0 });
+        let revised = |unix| Some(if unix < fold_at + 15 * 60 { 3600 } else { 0 });
+        let policy = ThrottlePolicy {
+            allowed_window: Some(ScheduleWindow::from_hours(22, 2)),
+            ..Default::default()
+        };
+        let revision = 11;
+        let writes = Cell::new(0);
+        let write = || writes.set(writes.get() + 1);
+
+        let Err(WindowNotCommitted(held)) =
+            reconnect_admission_at(&policy, revision, None, Some(refused), fold, write)
+        else { panic!("a closed request must reserve its actual next opening without writing") };
+        assert_eq!(writes.get(), 0);
+        assert_eq!(held.opening.unix, opening);
+        assert_eq!(held.closing.unix, closing);
+        assert_eq!(held.phase(&policy, revision, opening - 1, fold), Waiting);
+        assert_eq!(reconnect_admission_at(&policy, revision, Some(held), Some(opening - 1), fold, write), Err(Settled));
+        assert_eq!(held.phase(&policy, revision, opening, fold), Open);
+        assert_eq!(held.phase(&policy, revision, fold_at - 1, fold), Open);
+        assert_eq!(held.phase(&policy, revision, fold_at, fold), Open,
+            "crossing backward into yesterday does not end this continuous overnight window");
+        assert!(HeldReopening::next(&policy, revision, fold_at, fold).is_none());
+        assert_eq!(held.phase(&policy, revision, closing - 1, fold), Open);
+        assert_eq!(reconnect_admission_at(&policy, revision, Some(held), Some(closing), fold, write), Err(Settled));
+
+        // Both zone rules give the SAME UTC opening, SAME UTC closing, and SAME
+        // offset at each end. The changed in-window discontinuity still retires
+        // the held grant: it cannot be recalculated into new authority.
+        let rederived = HeldReopening::next(&policy, revision, refused, revised).unwrap();
+        assert_eq!((rederived.opening.unix, rederived.closing.unix), (opening, closing));
+        assert_eq!((fold(opening), fold(closing)), (revised(opening), revised(closing)));
+        assert_eq!(held.phase(&policy, revision, opening, revised), Expired);
+        assert_eq!(reconnect_admission_at(&policy, revision, Some(held), Some(opening), revised, write), Err(Settled));
+        assert_eq!(writes.get(), 0);
+
+        // An unchanged held grant and a fresh request already inside the
+        // revised window both pass live admission, rather than waiting a day.
+        assert_eq!(reconnect_admission_at(&policy, revision, Some(held), Some(fold_at), fold, write), Ok(()));
+        assert_eq!(reconnect_admission_at(&policy, revision, None, Some(fold_at), revised, write), Ok(()));
+        assert_eq!(writes.get(), 2);
+    }
+
+    #[test]
     fn w52_automatic_admission_rechecks_half_open_window_before_any_write() {
         let mut p = ThrottlePolicy { allowed_window: Some(ScheduleWindow::from_hours(22, 6)), ..Default::default() };
         let writes = Cell::new(0);

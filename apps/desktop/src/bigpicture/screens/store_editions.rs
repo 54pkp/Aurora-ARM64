@@ -852,6 +852,11 @@ fn layout_rows_with_evidence<'a, 'r>(p: &egui::Painter, comparison: &Comparison<
                     id, (group.key.as_deref(), group_title), name, state_kind,
                     comparison.is_free, observation,
                 );
+                // A same-size ownership refresh on the visible page must not
+                // spend an old edge to page past text the user has not read.
+                // Do not include other pages: their changes cannot retarget this row.
+                let witness = membership.as_ref().map_or(witness, |page|
+                    witness.with((&page.title, &page.lines)));
                 rows.push((id, package.package_id, row, name, action, witness));
             }
         }
@@ -2068,6 +2073,93 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn m53p_edition_visible_member_license_refresh_retires_old_edges() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let clip = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(1250.0, 950.0));
+        let mut state = state();
+        state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 8 });
+        let receipt = |turn, apps| client::Event::CurrentCatalogLicense(client::CurrentCatalogLicense {
+            owner: 7, epoch: 8, turn, apps,
+        });
+        let catalog = |ids: &[AppId]| client::Event::Apps(ids.iter().map(|&app_id|
+            model::OwnedApp { app_id, kind: "dlc".into(), ..Default::default() }
+        ).collect());
+        state.apply(&catalog(&[440, 442, 443]));
+        state.apply(&receipt(2, None));
+        state.apply(&receipt(2, Some(std::sync::Arc::new(
+            std::collections::BTreeSet::from([440]),
+        ))));
+        let details = details(42, "USD");
+        let scope = Scope::current(&state, &details, 42, false, 9, 1, "english").unwrap();
+        let row_id = scope.row_id(7);
+        let groups = [EditionGroup { key: None, title: None, packages: vec![
+            package(7, Some("Complete Edition"), Some((2399, "USD"))),
+        ] }];
+        let comparison = Comparison::from_scoped_reader(scope, |_, _, _| Some(&groups[..])).unwrap();
+        let apps = (440..444).map(|id| (id, format!("Expansion {id}"))).collect::<Vec<_>>();
+        let terms = DisplayTerms { initial: 2399, discount: 0, apps: &apps, complete: true };
+        let active = advance_members(None, row_id, member_offer(row_id, terms), apps.len()).unwrap();
+        let mut paint = |state: &client::State| {
+            let mut memo = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+                let p = ui.painter().with_clip_rect(clip);
+                let mut y = 16.0;
+                let (rows, _) = layout_rows_with_evidence(
+                    &p, &comparison, None, None, 20.0, 1160.0, 1.5, 1.5, &mut y,
+                    Some((active, state)), |_| Some(DisplayReceipt::Ready(terms)),
+                );
+                let [(id, _, layout, _, action, quote)] = rows.as_slice() else {
+                    panic!("expected exactly one edition row");
+                };
+                assert!(layout.member_aperture(clip).unwrap().readable);
+                card::paint(&p, layout, true, true, 1.5);
+                memo = Some(FocusMemo {
+                    app: 42, visit: 1, ids: vec![*id], actions: vec![*action],
+                    quotes: vec![*quote], rects: vec![layout.rect], clip, height: y,
+                    retired_contact: false, interrupted: false,
+                });
+            });
+            let line = textures.with_frame(&mut out, |_, output| {
+                output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text.starts_with("Expansion 440") =>
+                        Some(text.galley.job.text.clone()),
+                    _ => None,
+                }).expect("current membership line is painted")
+            });
+            (memo.unwrap(), line)
+        };
+        let (before, old_line) = paint(&state);
+        state.apply(&catalog(&[442, 443]));
+        state.apply(&receipt(3, None));
+        state.apply(&receipt(3, Some(std::sync::Arc::new(
+            std::collections::BTreeSet::from([442]),
+        ))));
+        let (after, new_line) = paint(&state);
+        let lang = i18n::language();
+        assert_eq!(old_line, member_line("Expansion 440", StoreLibraryProvenance::CurrentLicense, lang));
+        assert_eq!(new_line, member_line("Expansion 440", StoreLibraryProvenance::NotInCurrentCatalog, lang));
+        assert_eq!(before.rects, after.rects, "not a geometry change");
+        assert_eq!(before.actions, after.actions, "the same package and next page");
+        assert!(focused_action_changed(&before, &after.ids, &after.actions, &after.quotes,
+            &after.rects, clip, Some(row_id)), "old A must not hide the refreshed ownership label");
+        let changed = projection_changed(&before, &after.ids, &after.actions, &after.quotes, &after.rects, clip);
+        assert_eq!(pointer_fence(false, changed, true, false, false), (true, true));
+        assert_eq!(pointer_fence(true, false, false, false, true), (true, false));
+        state.apply(&receipt(4, None));
+        state.apply(&receipt(4, Some(std::sync::Arc::new(
+            std::collections::BTreeSet::from([442, 443]),
+        ))));
+        let (next, unchanged_line) = paint(&state);
+        assert_eq!(unchanged_line, new_line);
+        assert!(!focused_action_changed(&after, &next.ids, &next.actions, &next.quotes,
+            &next.rects, clip, Some(row_id)), "an off-page receipt must not eat fresh A");
+        assert!(!projection_changed(&after, &next.ids, &next.actions, &next.quotes, &next.rects, clip));
+        assert_eq!(pointer_fence(false, false, true, true, false), (false, false));
     }
 
     #[test]
