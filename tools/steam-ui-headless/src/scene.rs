@@ -870,6 +870,8 @@ include!("../../../apps/desktop/src/bigpicture/steam_ui/chrome_paint.rs");
 // Keep the paint-only harness independent of the application/model crates.
 type AppId = u32;
 type SteamId = u64;
+// This include retains the shared paint/geometry regressions. The two tests
+// that exercise the native art loader and focus/scroller are owned by home.rs.
 include!("../../../apps/desktop/src/bigpicture/steam_ui/home_recents_paint.rs");
 // Keep the shared shadow/background/keyline at scene scope for existing callers.
 use primitives::rect_is_finite;

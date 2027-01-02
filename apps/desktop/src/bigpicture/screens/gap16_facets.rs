@@ -385,7 +385,7 @@ mod tests {
         assert_eq!(hits(&filters), [101, 106]);
         assert_eq!(filters.active_filter_count(), 4);
         filters.genre_tags.toggle(Some("Indie".into()));
-        assert_eq!(hits(&filters), [], "no row satisfies all five conditions");
+        assert_eq!(hits(&filters), Vec::<u32>::new(), "no row satisfies all five conditions");
         assert_eq!(filters.active_filter_count(), 5);
         assert!(filters.genre_tags.contains("action") && filters.genre_tags.contains("indie"));
 

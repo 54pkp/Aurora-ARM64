@@ -4746,7 +4746,7 @@ mod row_renderer {
         assert_eq!(settings_text_rows(false, 3), 3);
     }
     use super::host::notification_provider;
-    use super::{hard_row_text_bounds, hard_row_text_layout, hard_row_text_origin};
+    use super::{StoreManageCaption, hard_row_text_bounds, hard_row_text_layout, hard_row_text_origin};
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     use super::{offer_system_device_version, system_device_version_label};
     use super::{host::*, settings_paint::{self, RowColumn}};

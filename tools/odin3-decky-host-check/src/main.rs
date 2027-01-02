@@ -343,10 +343,18 @@ mod local_bridge {
         }
     }
 
-    #[derive(Clone, Debug)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct HttpStreamKey {
+        pub(crate) stream_id: u64,
+        instance: u64,
+        generation: u64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub(crate) enum LoopbackStreamEvent {
-        Chunk { stream_id: u64, data: String },
-        Closed { stream_id: u64, error: Option<String> },
+        Chunk { key: HttpStreamKey, data: String },
+        Closed { key: HttpStreamKey, error: Option<String> },
+        OpenFailed { key: HttpStreamKey },
     }
 
     #[derive(Default)]
@@ -368,6 +376,7 @@ mod local_bridge {
             &mut self,
             _plugin_name: &str,
             _stream_id: u64,
+            _generation: u64,
             _req: LoopbackHttpRequest,
             _tx: mpsc::Sender<LoopbackStreamEvent>,
         ) -> std::result::Result<
@@ -375,6 +384,15 @@ mod local_bridge {
             LoopbackHttpError,
         > {
             Err(LoopbackHttpError)
+        }
+
+        pub(crate) fn take_event(
+            &mut self,
+            _event: LoopbackStreamEvent,
+            _generation: u64,
+        ) -> Option<LoopbackStreamEvent> {
+            // Every open is denied in the offline host check, so no live key can own an event.
+            None
         }
 
         pub(crate) fn close_stream(&mut self, _stream_id: u64) -> bool {

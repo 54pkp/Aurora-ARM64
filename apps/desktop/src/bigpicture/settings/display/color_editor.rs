@@ -2846,7 +2846,7 @@ fn color_fixture_output(ctx: &egui::Context, textures: &mut crate::test_textures
 #[cfg(test)]
 mod hdr_preview_tests {
     use super::*;
-    fn visit() -> Visit {
+    pub(super) fn visit() -> Visit {
         Visit { owner: Default::default(), launch: 3, connection: None, epochs: (1,2),
             page: 4, page_since: 5, viewport: egui::ViewportId::ROOT }
     }
@@ -5166,7 +5166,7 @@ mod tests {
 
     #[test]
     fn m55z_hdr_custom_saturation_and_shoulder_do_not_survive_preset_reset_or_close() {
-        let closed = HdrDraft::initial(visit(), 19);
+        let closed = HdrDraft::initial(super::hdr_preview_tests::visit(), 19);
         let opened = closed.next(HdrAction::Toggle).unwrap();
         let a = opened.next(HdrAction::Parameter(2, 6)).unwrap();
         let a = a.next(HdrAction::Parameter(3, 20)).unwrap();

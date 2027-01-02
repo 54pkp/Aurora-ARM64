@@ -2052,7 +2052,7 @@ mod tests {
 
     #[test]
     fn m55r_builtin_comments_same_profile_revisit_does_not_reuse_read() {
-        use client::Event;
+        use client::{Command, Event, social::comment_pagination};
         let mut f = CollectionReadFixture::new();
         f.step(|p, c| p.read_comments(c, 22, 0));
         let Ok(Command::LoadCommentsForVisit { read: first }) = f.rx.try_recv()

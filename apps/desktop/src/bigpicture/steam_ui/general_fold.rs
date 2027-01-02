@@ -1506,6 +1506,6 @@ mod tests {
                 assert_eq!(after.rect(Band::Cloud),long_lower.rect(Band::Cloud));
             }
         });
-        test_textures::finish_frame(&ctx,&mut output);
+        crate::test_textures::finish_frame(&ctx,&mut output);
     }
 }

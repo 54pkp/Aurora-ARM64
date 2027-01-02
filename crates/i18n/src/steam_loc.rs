@@ -338,10 +338,10 @@ const OFFLINE: &[(&str, [&str; 5])] = &[
     ("AppActivity_EventType_GameUpdate", ["Game Update", "游戏更新", "Обновление игры", "Mise à jour du jeu", "Actualización del juego"]),
     ("AppActivity_PostedScreenshot", [" shared a screenshot", " 分享了 1 张截图", " делится скриншотом", " a partagé une capture d'écran\u{a0}", " ha compartido una captura de pantalla"]),
     ("AppActivity_PostedVideo", [" shared a video", " 分享了 1 个视频", " делится видео", " a partagé une vidéo\u{a0}", " ha compartido un vídeo"]),
-    ("AppDetails_FriendsInGameNow", ["%1$s friend is playing right now", "%1$s 位好友正在玩", "Друзей в игре: %1$s", "%1$s ami joue en ce moment", "%1$s amigo está jugando ahora"]),
-    ("AppDetails_FriendsInGameNow_Plural", ["%1$s friends are playing right now", "%1$s 位好友正在玩", "Друзей в игре: %1$s", "%1$s amis jouent en ce moment", "%1$s amigos están jugando ahora"]),
-    ("AppDetails_FriendsPlayedRecently", ["%1$s friend has played recently", "%1$s 位好友最近玩过", "Друзей, игравших недавно: %1$s", "%1$s ami a joué récemment", "%1$s amigo ha jugado recientemente"]),
-    ("AppDetails_FriendsPlayedRecently_Plural", ["%1$s friends have played recently", "%1$s 位好友最近玩过", "Друзей, игравших недавно: %1$s", "%1$s amis ont joué récemment", "%1$s amigos han jugado recientemente"]),
+    ("AppDetails_FriendsInGameNow", ["%1$s friend is playing right now", "%1$s 位好友正在玩", "Друзей, играющих прямо сейчас: %1$s", "%1$s contact y joue en ce moment", "%1$s amigo está jugando a él ahora"]),
+    ("AppDetails_FriendsInGameNow_Plural", ["%1$s friends are playing right now", "%1$s 位好友正在玩", "Друзей, играющих прямо сейчас: %1$s", "%1$s contacts y jouent en ce moment", "%1$s amigos están jugando a él ahora"]),
+    ("AppDetails_FriendsPlayedRecently", ["%1$s friend has played recently", "%1$s 位好友最近玩过", "Друзей, игравших недавно: %1$s", "%1$s contact y a joué récemment", "%1$s amigo ha jugado a él recientemente"]),
+    ("AppDetails_FriendsPlayedRecently_Plural", ["%1$s friends have played recently", "%1$s 位好友最近玩过", "Друзей, игравших недавно: %1$s", "%1$s contacts y ont joué récemment", "%1$s\u{a0}amigos han jugado recientemente"]),
     ("AppDetails_SectionTitle_Achievements", ["Achievements", "成就", "Достижения", "Succès", "Logros"]),
     ("AppDetails_SectionTitle_Activity", ["Activity", "动态", "Активность", "Activité", "Actividad"]),
     ("AppDetails_SectionTitle_CloudStatus", ["Cloud Status", "云状态", "Облачные сохранения", "État du cloud", "Estado en Cloud"]),
@@ -523,7 +523,7 @@ mod tests {
             "%1$s friend is playing right now",
             "2 friends are playing right now",
             "2 位好友正在玩",
-            "2 amis jouent en ce moment",
+            "2 contacts y jouent en ce moment",
         );
     }
 
@@ -534,7 +534,7 @@ mod tests {
             "%1$s friend has played recently",
             "2 friends have played recently",
             "2 位好友最近玩过",
-            "2 amis ont joué récemment",
+            "2 contacts y ont joué récemment",
         );
     }
 

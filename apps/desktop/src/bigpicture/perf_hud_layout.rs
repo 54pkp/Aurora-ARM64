@@ -2483,7 +2483,7 @@ mod tests {
             .join("\n")
     }
 
-    fn sample_snapshot() -> PerfHudSnapshot {
+    pub(super) fn sample_snapshot() -> PerfHudSnapshot {
         let mut snap = PerfHudSnapshot {
             native_fps: Some(59.6),
             framegen_output_fps: None,
@@ -6017,6 +6017,7 @@ mod tests {
 #[cfg(test)]
 mod w21_hud_tests {
     use super::*;
+    use super::tests::sample_snapshot;
     #[test]
     fn wake_gap_does_not_become_a_frame_or_infer_generated_fps() {
         let mut sample = PerfHudSnapshot::default();
