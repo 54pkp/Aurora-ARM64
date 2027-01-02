@@ -5352,8 +5352,12 @@ with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as zf:
     #[test]
     fn m46a_store_standard_update_retains_lock_and_installed_identity() {
         let installed = [("Synthetic Themes".into(), "2.1".into()), ("Odin3 NPU Power".into(), "0.1.1".into())];
-        let update = synthetic_store_entry("synthetic themes", "v2.1.1", "source-a");
+        // Store upgrades must match the installed manifest name exactly.
+        let update = synthetic_store_entry("Synthetic Themes", "v2.1.1", "source-a");
         let protected = synthetic_store_entry("Odin3 NPU Power", "9.0.0", "source-a");
+        assert!(super::super::store_update_candidates(
+            &installed, std::slice::from_ref(&protected),
+        ).is_empty());
         let updates = super::super::store_update_candidates(&installed, &[protected, update.clone()]);
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].plugin_name, "Synthetic Themes");
@@ -5361,6 +5365,22 @@ with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as zf:
         assert_eq!(updates[0].available, update);
     }
 
+    #[test]
+    fn m50t_store_update_rejects_case_only_alias_and_ambiguous_artifact_sources() {
+        let installed = [("Synthetic Themes".into(), "2.1".into())];
+        let alias = synthetic_store_entry("synthetic themes", "v2.1.1", "source-a");
+        assert!(super::super::store_update_candidates(&installed, &[alias]).is_empty());
+
+        let a = synthetic_store_entry("Synthetic Themes", "v2.1.1", "source-a");
+        let b = synthetic_store_entry("Synthetic Themes", "v2.1.1", "source-b");
+        let updates = super::super::store_update_candidates(&installed, std::slice::from_ref(&a));
+        assert_eq!(updates.len(), 1);
+        assert!(super::super::store_update(&updates, &a).is_some());
+        assert!(super::super::store_update(&updates, &b).is_none());
+        for entries in [[a.clone(), b.clone()], [b, a]] {
+            assert!(super::super::store_update_candidates(&installed, &entries).is_empty());
+        }
+    }
 
     #[test]
     fn store_zip_url_and_catalog_filter_validate_https_and_exclude_npu() {
