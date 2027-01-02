@@ -3954,6 +3954,61 @@ mod tests{
     }
 
     #[test]
+    fn m51l_duplicate_completed_packet_cannot_reuse_stride_scratch_or_get_success() -> Result<()> {
+        let tight = Spec { format: XR24, width: 2, height: 2, stride: 8 };
+        let padded = Spec { stride: 12, ..tight };
+        let origin = 9_000_000_000;
+        let mut current = FrameOrder::default();
+        let mut scratch = FrameScratch::default();
+        let mut completed = 0;
+        for (spec, seq, tag) in [(tight, 1, 1u8), (padded, 2, 2u8)] {
+            let pts = origin + seq * 20_000_000;
+            let bytes = current.admitted_size(Some(tight), spec, (7, seq, seq, pts))?;
+            scratch.read_current(bytes, completed, pts, || Ok(()), |dst| {
+                dst.fill(0xee);
+                dst[..8].fill(tag);
+                dst[spec.stride as usize..spec.stride as usize+8].fill(tag + 10);
+                Ok(())
+            }).unwrap();
+            let mut encoded = Vec::new();
+            let mut partial = false;
+            let result = write_packet_chunks(spec.payload(scratch.pixels())?, &mut partial,
+                |data, _| {
+                    let count = data.len().min(3);
+                    encoded.extend_from_slice(&data[..count]);
+                    Ok(PipeWriteAttempt::Written(count))
+                })?;
+            assert!(result && partial);
+            assert_eq!(encoded, [vec![tag; 8], vec![tag+10; 8]].concat());
+            completed = pts;
+        }
+        // A duplicate callback has plausible updated PTS but the same sequence
+        // and commit as an already transmitted packet; it earns no new bytes.
+        let duplicate = current.admitted_size(Some(tight), padded, (7, 2, 2, completed+1));
+        if duplicate.is_err() { scratch.retire(); } // actual record-loop retirement
+        assert!(duplicate.is_err());
+        assert!(scratch.pixels().is_empty());
+        assert_eq!(scratch.0.capacity(), 0);
+        assert!(current.admitted_size(Some(tight), tight, (7, 3, 3, completed+2)).is_err());
+        assert!(capture_stream_result(Err(cancelled()), true, true, StreamStatus::Lost).is_err());
+        assert!(capture_end(duplicate.map(|_| ()), true, true, true).is_err());
+
+        // A fresh encoder generation may use a rotated geometry with the
+        // same byte count, but has no old allocation, ordering or packet PTS.
+        let portrait = Spec { width: 1, height: 4, stride: 4, ..tight };
+        let mut replacement = FrameOrder::default();
+        let size = replacement.admitted_size(None, portrait, (8, 1, 1, origin))?;
+        scratch.read_current(size, 0, origin, || Ok(()), |dst| {
+            assert!(dst.iter().all(|&b| b == 0));
+            dst.fill(3);
+            Ok(())
+        }).unwrap();
+        assert_eq!(portrait.payload(scratch.pixels())?.flatten().copied().collect::<Vec<_>>(),
+            vec![3; 16]);
+        Ok(())
+    }
+
+    #[test]
     fn ui_w12_recording_rejects_foreign_epoch_replay_and_out_of_order_timestamp(){
         let mut order=FrameOrder::default();
         assert!(!order.accept(0,1,1,1));

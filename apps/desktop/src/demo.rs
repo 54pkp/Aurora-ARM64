@@ -491,16 +491,16 @@ fn inventory(me: u64, now: u64) -> Vec<Event> {
             ],
             total: 2,
         })),
-        Event::SupportTickets(Ok(vec![
+        Event::DemoSupportTickets(vec![
             SupportTicket { id: "HT-DEMO-0001".into(), title: "Refund Request - Accidentally purchased twice".into(), area: "Dota 2".into(), icon: None, status: "Closed".into(), open: false, updated: "Oct 7".into(), url: "https://help.steampowered.com/en/wizard/HelpRequests".into() },
             SupportTicket { id: "HT-DEMO-0002".into(), title: "My game won't start after the update".into(), area: "Portal 2".into(), icon: None, status: "Waiting for you".into(), open: true, updated: "Nov 2".into(), url: "https://help.steampowered.com/en/wizard/HelpRequests".into() },
-        ])),
-        Event::SupportTicket {
+        ]),
+        Event::DemoSupportTicket {
             id: "HT-DEMO-0002".into(),
-            result: Ok(vec![
+            messages: vec![
                 SupportMessage { from_steam: false, header: "Message from you on Nov 1 @ 9:12pm".into(), html: "Since the last update the game closes right after the logo.".into() },
                 SupportMessage { from_steam: true, header: "Message from Steam Support on Nov 2 @ 10:03am".into(), html: "<b>Thanks for reaching out.</b><br>Please verify the game's files, then tell us if it still happens.<ul><li>Library → Portal 2 → Manage → Verify game files</li></ul>".into() },
-            ]),
+            ],
         },
         // A download in progress, to show install states in the library.
         Event::Download(model::DownloadStatus {

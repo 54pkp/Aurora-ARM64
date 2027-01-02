@@ -2078,3 +2078,96 @@ mod m48r_opening_reflow {
         }
     }
 }
+
+
+#[cfg(test)]
+mod m51h_rail_scope_reentry {
+    use super::*;
+    use super::super::panel_paint::{DEFAULT_RAIL_TABS_7, QamPalette, paint_qam_rail_tab};
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, ViewportId, pos2, vec2};
+
+    #[test]
+    fn w53_cover_and_same_geometry_scope_swap_retire_old_rail_contact_without_losing_fresh_body_route() {
+        let tab_ids = DEFAULT_RAIL_TABS_7.map(|icon| Id::unique(("m51h-scope-swap", icon as u8)));
+        let help = tab_ids[5];
+        let decky = tab_ids[6];
+        let body_id = Id::unique("m51h-body-action");
+        let button = |pos, pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        for ppp in [1.0_f32, 1.42, 2.0] {
+            for text in [75_u8, 100, 200] {
+                for game in [false, true] {
+                    let full = Rect::from_min_size(pos2(7.0, 11.0), vec2(1920.0/ppp, 1080.0/ppp));
+                    let body = Rect::from_min_max(pos2(full.left(),full.top()+56.8/ppp),
+                        pos2(full.right(),full.bottom()-59.0/ppp));
+                    let (layout, scale) = if game {
+                        compute_calibrated_qam_layout(full, 1.9/ppp, ppp, text, false, 1.0, true)
+                    } else {
+                        LauncherQamFrame { full, body, picture_scale: 1.42/ppp, auto_view:true }
+                            .layout(ppp,text,false,1.0)
+                    };
+                    let expect_width = if game { 660.0 } else { 346.5*1.42*f32::from(text)/100.0 };
+                    assert!((layout.panel_rect.width()*ppp-expect_width).abs()<0.1);
+                    assert!((scale*ppp-1.42*f32::from(text)/100.0).abs()<0.1);
+                    let slots = compute_calibrated_rail_slots(layout.rail_rect,&tab_ids,scale);
+                    assert_eq!(slots.len(),7);
+                    assert!(slots.windows(2).all(|w| w[0].rect.bottom()==w[1].rect.top()));
+                    let center=slots[6].rect.center();
+                    let ctx=egui::Context::default();
+                    let mut focus=Focus::default();
+                    let mut presentation=RailPresentation::default();
+                    let mut textures=crate::test_textures::FrameTextures::default();
+                    let mut time=10.0;
+                    let scope_a=Id::new(("launcher-or-game",game,1u64));
+                    let scope_b=Id::new(("launcher-or-game",game,2u64));
+                    let mut frame=|scope,live:bool,cover:bool,events:Vec<Event>,dir,confirm:bool,scroll:f32| {
+                        time+=0.1;
+                        let mut raw=RawInput{screen_rect:Some(full),time:Some(time),focused:true,events,..Default::default()};
+                        raw.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point=Some(ppp);
+                        let mut receipt=None;
+                        let mut out=ctx.run_ui(raw,|ui|{
+                            let clip=layout.visible_panel().intersect(ui.clip_rect());
+                            let paint_clip=if cover { Rect::NOTHING } else {clip};
+                            let (ready,handoff)=presentation.observe(scope,1,ui.ctx().cumulative_frame_nr(),clip,slots.clone(),live&&!cover);
+                            let rf=begin_focus(ui,&mut focus,RailInput{preferred_entry:&[body_id],visible_tabs:&tab_ids,active_tab:help,decky_subpage:false,dir,
+                                pressed:confirm&&ready,active:live&&!cover});
+                            if !ready { focus.retire_drawer_pointer_for_repaint(); focus.take_press(); }
+                            let mut actions=Vec::new();
+                            for (slot,icon) in slots.iter().zip(DEFAULT_RAIL_TABS_7) {
+                                let (hit,complete)=register_rail_slot(ui,&mut focus,slot.tab,slot.rect,clip,paint_clip,live&&!cover);
+                                assert_eq!(complete,live&&!cover);
+                                if hit.activated&&complete {actions.push(slot.tab);}
+                                paint_qam_rail_tab(&ui.painter().with_clip_rect(paint_clip),slot.rect,icon,slot.tab==help,hit.focused,false,0,scale);
+                            }
+                            let row=Rect::from_min_size(pos2(layout.viewport.left()+10.0,layout.viewport.top()+60.0-scroll),vec2((layout.viewport.width()-20.0).max(1.0),30.0));
+                            focus.item(ui,body_id,row,layout.viewport,Place::Page);
+                            if rf.entered_empty {focus.end_drawer_entry(&[body_id],help);} else {focus.end(&[help],help);}
+                            receipt=Some((ready,handoff,actions,focus.current));
+                        });
+                        textures.finish(&mut out);
+                        let painted=out.shapes.iter().find_map(|s| match &s.shape{
+                            egui::Shape::Rect(r) if matches!(r.fill,QamPalette::RAIL_TAB_FOCUSED_BG|QamPalette::RAIL_TAB_UNFOCUSED_BG)=>Some(s.clip_rect),_=>None});
+                        assert_eq!(painted,(!cover).then_some(slots[5].rect));
+                        receipt.unwrap()
+                    };
+                    assert!(!frame(scope_a,true,false,vec![],None,false,0.0).0);
+                    assert!(frame(scope_a,true,false,vec![Event::PointerMoved(center),button(center,true)],None,false,0.0).0);
+                    let swap=frame(scope_b,true,false,vec![button(center,false)],None,true,0.0);
+                    assert_eq!((swap.0,swap.1,swap.2),(false,false,vec![]),"identical geometry cannot transfer previous scope release or A");
+                    let down=frame(scope_b,true,false,vec![Event::PointerMoved(center),button(center,true)],None,false,0.0);
+                    assert!(down.0);
+                    assert!(frame(scope_b,true,true,vec![button(center,false)],None,false,0.0).2.is_empty());
+                    assert!(!frame(scope_b,true,false,vec![],None,false,0.0).0);
+                    assert!(frame(scope_b,true,false,vec![Event::PointerMoved(center),button(center,true)],None,false,0.0).0);
+                    assert_eq!(frame(scope_b,true,false,vec![button(center,false)],None,false,0.0).2,vec![decky]);
+                    // Body scrolling does not shift the rail. Right from hovered
+                    // Decky first returns to the currently displayed Help tab.
+                    assert_eq!(frame(scope_b,true,false,vec![],Some(Dir::Right),false,12.0).3,Some(help));
+                    assert_eq!(frame(scope_b,true,false,vec![],Some(Dir::Right),false,16.0).3,Some(body_id));
+                    assert_eq!(frame(scope_b,true,false,vec![],Some(Dir::Left),false,18.0).3,Some(help));
+                }
+            }
+        }
+    }
+}

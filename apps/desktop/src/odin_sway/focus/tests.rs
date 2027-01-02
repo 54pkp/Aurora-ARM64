@@ -3673,3 +3673,163 @@ fn m31r_select_refocus_game_recovers_on_external_outputs_720p_internal_and_portr
         assert_eq!(console_watch.select(&t, console_why, now), None, "{pointer}");
     }
 }
+
+// The same exact trees can describe consecutive left/right menu visits.
+fn m51l_native_menu_tree(phase: MenuPhase, popup: bool, xwayland: bool) -> Value {
+    let rect = json!({"x":0,"y":0,"width":1920,"height":1080});
+    let home = json!({"id":1218,"pid":57,"type":"con","shell":"xdg_shell","app_id":"SteamInRust",
+        "fullscreen_mode":0,"visible":false,"focused":false,"rect":rect.clone()});
+    let mut game = json!({"id":1225,"pid":201,"type":"con","shell":"xdg_shell","app_id":"steam_app_42",
+        "fullscreen_mode":u8::from(phase == MenuPhase::Before),
+        "visible":true,"focused":phase != MenuPhase::Exclusive,
+        "border":"none","deco_rect":{"height":0},"rect":rect.clone(),"nodes":[],"floating_nodes":[]});
+    if xwayland {
+        game["shell"] = json!("xwayland");
+        game["app_id"] = Value::Null;
+        game["window"] = json!(4225);
+        game["window_properties"] = json!({"class":"steam_app_42","window_type":"normal"});
+    }
+    let floats = if popup {
+        vec![json!({"id":900,"pid":201,"type":"floating_con","shell":"xdg_shell",
+            "xdg_role":"xdg_popup","visible":true,"focused":false,"fullscreen_mode":0,
+            "rect":{"x":200,"y":200,"width":300,"height":200}})]
+    } else {
+        vec![]
+    };
+    json!({"id":1,"type":"root","focus":[2],"nodes":[{"id":2,"type":"output","name":"DSI-1",
+        "active":true,"current_workspace":"1","focus":[4],"rect":rect.clone(),
+        "nodes":[{"id":4,"type":"workspace","name":"1","output":"DSI-1","visible":true,
+            "layout":"stacked","rect":rect,"focus":[1225,1218],"nodes":[home,game],"floating_nodes":floats}]}]})
+}
+
+fn m51l_native_menu_identify(pid: u32) -> Option<Process> {
+    (pid == 201).then(|| Process::test_game("app.slice/app-aurora-game42-57.scope", 17))
+}
+
+#[test]
+fn m51l_late_return_does_not_own_the_new_menu_with_identical_tree() {
+    let before = m51l_native_menu_tree(MenuPhase::Before, false, false);
+    let exclusive = m51l_native_menu_tree(MenuPhase::Exclusive, false, false);
+    let returned = m51l_native_menu_tree(MenuPhase::Returned, false, false);
+    let observe = |tree, known, phase| managed_menu_scene(tree, 57, known, phase, m51l_native_menu_identify);
+    let left = observe(&before, None, MenuPhase::Before).unwrap();
+    assert!(observe(&before, Some(&left), MenuPhase::Before).is_some());
+    assert!(observe(&exclusive, Some(&left), MenuPhase::Exclusive).is_some());
+    // A new right-menu visit starts with the same game, PID birth, width,
+    // workspace and stacking. A late observation/return from Left must lose.
+    let right = observe(&before, None, MenuPhase::Before).unwrap();
+    assert!(observe(&returned, Some(&left), MenuPhase::Returned).is_none(), "old Left teardown");
+    assert!(observe(&exclusive, Some(&left), MenuPhase::Exclusive).is_none(), "old Left exclusive packet");
+    assert!(observe(&before, Some(&left), MenuPhase::Before).is_none(), "old Left second prove");
+    assert!(observe(&exclusive, Some(&right), MenuPhase::Exclusive).is_some());
+    assert!(observe(&exclusive, Some(&right), MenuPhase::Returned).is_none(), "Right still owns focus");
+    assert!(observe(&returned, Some(&right), MenuPhase::Returned).is_some());
+    let mut different_game = returned.clone();
+    different_game["nodes"][0]["nodes"][0]["nodes"][1]["id"] = json!(1230);
+    different_game["nodes"][0]["nodes"][0]["focus"][0] = json!(1230);
+    assert!(observe(&different_game, Some(&right), MenuPhase::Returned).is_none());
+    let mut narrow = returned.clone();
+    narrow["nodes"][0]["nodes"][0]["nodes"][1]["rect"]["width"] = json!(960);
+    assert!(observe(&narrow, Some(&right), MenuPhase::Returned).is_none());
+    let mut split = returned.clone();
+    split["nodes"][0]["nodes"][0]["layout"] = json!("splith");
+    assert!(observe(&split, Some(&right), MenuPhase::Returned).is_none());
+}
+
+#[test]
+fn m51l_new_menu_obstructed_by_transient_still_retires_old_native_lease() {
+    let before = m51l_native_menu_tree(MenuPhase::Before, false, false);
+    let exclusive = m51l_native_menu_tree(MenuPhase::Exclusive, false, false);
+    let obstructed = m51l_native_menu_tree(MenuPhase::Before, true, false);
+    let returned = m51l_native_menu_tree(MenuPhase::Returned, false, false);
+    let observe = |tree, known, phase| managed_menu_scene(tree, 57, known, phase, m51l_native_menu_identify);
+    let first = observe(&before, None, MenuPhase::Before).unwrap();
+    assert!(observe(&exclusive, Some(&first), MenuPhase::Exclusive).is_some());
+    assert!(observe(&obstructed, None, MenuPhase::Before).is_none(), "new proof is unavailable");
+    assert!(observe(&returned, Some(&first), MenuPhase::Returned).is_none(), "old proof cannot reappear");
+    let fresh = observe(&before, None, MenuPhase::Before).unwrap();
+    assert!(observe(&returned, Some(&fresh), MenuPhase::Returned).is_some());
+
+    // Legacy policy remains untouched even when a second menu is seen.
+    let legacy = m51l_native_menu_tree(MenuPhase::Before, false, true);
+    let legacy_back = m51l_native_menu_tree(MenuPhase::Returned, false, true);
+    let old_xw = observe(&legacy, None, MenuPhase::Before).unwrap();
+    let _new_xw = observe(&legacy, None, MenuPhase::Before).unwrap();
+    assert!(observe(&legacy_back, Some(&old_xw), MenuPhase::Returned).is_some());
+}
+
+#[test]
+fn m51l_new_visit_during_process_check_retires_the_observed_return() {
+    let before = m51l_native_menu_tree(MenuPhase::Before, false, false);
+    let returned = m51l_native_menu_tree(MenuPhase::Returned, false, false);
+    let first = managed_menu_scene(&before, 57, None, MenuPhase::Before, m51l_native_menu_identify).unwrap();
+    let new = std::cell::OnceCell::new();
+    // A deterministic interleave: the old observation has already passed the
+    // entry check when the new visit starts during its live identity read.
+    let old = managed_menu_scene(&returned, 57, Some(&first), MenuPhase::Returned, |pid| {
+        new.set(managed_menu_scene(&before, 57, None, MenuPhase::Before, m51l_native_menu_identify).unwrap()).unwrap();
+        m51l_native_menu_identify(pid)
+    });
+    assert!(old.is_none(), "retired after entry, before return publication");
+    assert!(managed_menu_scene(&returned, 57, new.get(), MenuPhase::Returned, m51l_native_menu_identify).is_some());
+}
+
+#[test]
+fn m51l_native_home_return_does_not_displace_an_unfocused_visible_transient() {
+    use std::cell::Cell;
+    let home = json!({"type":"con","id":1218,"pid":57,"app_id":"SteamInRust","shell":"xdg_shell",
+        "focused":true,"visible":true});
+    let game = json!({"type":"con","id":1225,"pid":201,"app_id":"steam_app_42","shell":"xdg_shell",
+        "focused":false,"visible":true,"fullscreen_mode":0,"rect":{"width":1920,"height":1080}});
+    let popup = |visible| json!({"type":"floating_con","id":900,"pid":57,"shell":"xdg_shell",
+        "xdg_role":"xdg_popup","focused":false,"visible":visible,"fullscreen_mode":0});
+    let make = |loc: &str| {
+        let mut h = home.clone();
+        let mut g = game.clone();
+        if loc == "already-game" {
+            h["focused"] = json!(false);
+            g["focused"] = json!(true);
+        }
+        let local = match loc {
+            "shown" | "already-game" => vec![popup(true)],
+            "hidden" => vec![popup(false)],
+            _ => vec![],
+        };
+        let remote = if loc == "other-workspace" { vec![popup(true)] } else { vec![] };
+        json!({"type":"root","nodes":[
+            {"type":"workspace","id":4,"layout":"stacked","visible":true,"nodes":[h,g],"floating_nodes":local},
+            {"type":"workspace","id":5,"visible":true,"nodes":[],"floating_nodes":remote}
+        ]})
+    };
+    for (first, last, allowed, writes, expected_gets) in [
+        ("clear","shown",false,0,2),
+        ("shown","clear",false,0,1),
+        ("hidden","hidden",true,1,2),
+        ("other-workspace","other-workspace",true,1,2),
+        ("clear","already-game",true,0,2),
+    ] {
+        let gate = FocusTokenGate::new();
+        let token = gate.issue();
+        let gets = Cell::new(0);
+        let mut sent = Vec::new();
+        let ok = restore_game_focus_with_token(&gate,token,57,Some(42),true,m51l_native_menu_identify,|kind,payload| {
+            match kind {
+                FOCUS_GET_TREE => {
+                    gets.set(gets.get()+1);
+                    Some(make(if gets.get()==1 {first} else {last}))
+                }
+                FOCUS_GET_SEATS => Some(json!([{"name":"seat0","focus":
+                    if gets.get()==2 && last=="already-game" {1225} else {1218}}])),
+                FOCUS_RUN_COMMAND => {
+                    sent.push(payload.to_vec());
+                    Some(json!([{"success":true}]))
+                }
+                _ => panic!("unexpected query {kind}"),
+            }
+        });
+        assert_eq!((ok,sent.len(),gets.get()),(allowed,writes,expected_gets),"{first}->{last}");
+        if writes == 1 {
+            assert_eq!(sent[0],b"[con_id=1225 pid=201] focus");
+        }
+    }
+}

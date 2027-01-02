@@ -287,6 +287,21 @@ fn internal_head_scope<'a>(heads:impl IntoIterator<Item=(&'a str,Option<bool>)>)
     }
     dsi==1 && active==1
 }
+// The Wayland Done and IPC current_mode can agree while one side still
+// carries a previous mode catalogue (including a same-size other frequency).
+// Match exact timing tuples, independent of list order but not multiplicity.
+// A rollback must also have a unique original timing in that catalogue.
+fn same_panel_mode_roster(current: Mode, wire: impl IntoIterator<Item = Option<Mode>>, ipc: &Value) -> bool {
+    let Some(mut wire) = wire.into_iter().collect::<Option<Vec<_>>>() else { return false; };
+    let Some(ipc) = ipc.as_array() else { return false; };
+    if wire.is_empty() || wire.len() > MAX_MODES || ipc.len() != wire.len() { return false; }
+    let Some(mut ipc) = ipc.iter().map(Mode::json).collect::<Option<Vec<_>>>() else { return false; };
+    let key = |m: &Mode| (m.width, m.height, m.mhz);
+    wire.sort_unstable_by_key(key);
+    ipc.sort_unstable_by_key(key);
+    wire == ipc && wire.iter().filter(|&&m| m == current).count() == 1
+}
+
 fn internal_observation(seq: u32, heads: Vec<HeadState>, ipc: &Value,
     physical: impl FnOnce(&str) -> Option<Physical>) -> io::Result<Observation> {
     if !internal_head_scope(heads.iter().map(|h|(h.name.as_str(),h.enabled))) {
@@ -308,7 +323,9 @@ fn internal_observation(seq: u32, heads: Vec<HeadState>, ipc: &Value,
                 return Err(err("Internal panel is not the only active output"));
             }
             let scale = f64::from(h.scale256.ok_or_else(|| err("Unrepresentable output scale"))?) / 256.0;
-            if Mode::json(&r["current_mode"]) != h.current() || r["scale"].as_f64() != Some(scale)
+            if !h.current().is_some_and(|current| Mode::json(&r["current_mode"]) == Some(current)
+                    && same_panel_mode_roster(current, h.modes.iter().map(Advertised::value), &r["modes"]))
+                || r["scale"].as_f64() != Some(scale)
                 || h.transform.and_then(transform_name) != r["transform"].as_str()
                 || h.position.map(|(x,y)| (i64::from(x), i64::from(y))) !=
                     r["rect"]["x"].as_i64().zip(r["rect"]["y"].as_i64())
@@ -891,6 +908,30 @@ mod tests {
         assert_eq!(epoch.refresh(true, false, &mut next), Some(true));
         assert_eq!(epoch.lifetime, current.lifetime);
         assert!(!epoch.owns(current));
+    }
+
+    #[test]
+    fn m51l_internal_roster_rejects_late_catalogue_after_refresh_and_missing_rollback() {
+        use serde_json::json;
+        let fast = mode(1080, 1920, 119_880);
+        let slow = mode(1080, 1920, 59_940);
+        let alt = mode(720, 1280, 59_940);
+        let row = |m: Mode| json!({"width":m.width,"height":m.height,"refresh":m.mhz});
+        let roster = [fast, slow, alt];
+        let check = |current: Mode, ipc: Value| same_panel_mode_roster(current, roster.map(Some), &ipc);
+        // Refresh changes only frequency; reorder is legitimate, exact tuple list is not guessed.
+        assert!(check(slow, json!([row(alt),row(fast),row(slow)])));
+        assert!(!check(slow, json!([row(fast),row(slow),row(mode(720,1280,60_000))])));
+        assert!(!check(slow, json!([row(fast),row(slow)])));
+        assert!(!check(slow, json!([row(fast),row(slow),row(slow)])));
+        assert!(!check(slow, Value::Null));
+        assert!(!check(slow, json!([row(fast),row(slow),row(mode(720,1280,0))])));
+        assert!(!same_panel_mode_roster(slow, [Some(slow),Some(slow)], &json!([row(slow),row(slow)])));
+        assert!(!same_panel_mode_roster(slow, [Some(fast),None], &json!([row(fast),row(slow)])));
+        assert!(!same_panel_mode_roster(slow, [Some(fast)], &json!([row(fast)])));
+        // Same geometry is insufficient: exact refresh, including fractional rate, survives.
+        assert_eq!(candidates(slow, &[(fast,true),(slow,false),(alt,false)]),
+            (vec![alt.into(),slow.into()],Some(slow.into())));
     }
 
     #[test]

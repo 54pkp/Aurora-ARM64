@@ -1706,6 +1706,85 @@ mod tests {
     }
 
     #[test]
+    fn m51h_fps_scope_off_idle_and_view_gap_paint_only_the_current_profile() {
+        use client::perf_profile::{FpsLimit::{Fps24, Fps60, Fps120, Off}, ProfileStore,
+            LoadStatus, PROFILES_FILENAME, load_from_path, save_to_path_verified};
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+
+        let mut store = ProfileStore::default();
+        assert!(store.update_active(None, |p| p.fps_limit = Fps24));
+        for (app, cap) in [(41, Fps120), (42, Fps60)] {
+            assert!(store.set_per_game_enabled(app, true));
+            assert!(store.update_active(Some(app), |p| p.fps_limit = cap));
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(PROFILES_FILENAME);
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(855.0, 682.0));
+        let row = Rect::from_min_size(pos2(48.0, 128.0), vec2(299.0, 76.0));
+        let press = |at, pressed| Event::PointerButton {
+            pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let paint = |store: &ProfileStore, app, shown, events: Vec<Event>| {
+            let cap = store.active_profile(app).fps_limit.as_u32();
+            let fraction = cap.map(|v| (v - 24) as f32 / 96.0);
+            let caption = cap.map_or_else(|| "Off".to_owned(), |v| format!("{v} FPS"));
+            let mut travel = Rect::NOTHING;
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                if shown {
+                    travel = paint_performance_slider(ui.painter(), row, "FPS limit", &caption,
+                        fraction, &["24", "120"], true, 1.0, None);
+                }
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            let thumbs: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                Shape::Circle(c) if c.fill == SpPalette::FOCUS_BG => Some(c.center),
+                _ => None,
+            }).collect();
+            if let Some(value) = fraction.filter(|_| shown) {
+                assert!(travel.is_positive());
+                assert_eq!(thumbs.len(), 1);
+                let center = pos2(travel.left() + travel.width() * value, travel.center().y);
+                assert!(thumbs[0].distance(center) < 0.01);
+            } else {
+                assert_eq!(travel, Rect::NOTHING);
+                assert!(thumbs.is_empty(), "held old focus cannot paint a remembered Off cap or hidden rail");
+            }
+            if shown {
+                assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                    Shape::Text(t) if t.galley.text() == caption && !t.galley.elided)));
+            }
+            travel
+        };
+
+        let bar = paint(&store, Some(41), true, vec![]);
+        let at = bar.right_center();
+        paint(&store, Some(41), true, vec![Event::PointerMoved(at), press(at, true)]);
+        assert!(store.update_active(Some(41), |p| p.fps_limit = Off));
+        assert_eq!(store.remembered_fps(Some(41)), Some(Fps120));
+        save_to_path_verified(&path, &store).unwrap();
+        let (readback, status) = load_from_path(&path);
+        assert_eq!(status, LoadStatus::Loaded);
+        store = readback;
+        assert_eq!(store.remembered_fps(Some(41)), Some(Fps120));
+        paint(&store, Some(41), true, vec![Event::PointerMoved(bar.center())]);
+        paint(&store, None, false, vec![press(at, false), Event::PointerGone]);
+        paint(&store, None, true, vec![]);
+        assert_eq!(store.active_profile(None).fps_limit, Fps24);
+        assert_eq!(store.active_profile(Some(41)).fps_limit, Off);
+        assert_eq!(store.active_profile(Some(42)).fps_limit, Fps60);
+
+        let restore = store.remembered_fps(Some(41)).unwrap();
+        assert!(store.update_active(Some(41), |p| p.fps_limit = restore));
+        paint(&store, Some(41), true, vec![]);
+        paint(&store, Some(42), true, vec![]);
+        assert_eq!(store.active_profile(None).fps_limit, Fps24);
+        assert_eq!(store.active_profile(Some(41)).fps_limit, Fps120);
+        assert_eq!(store.active_profile(Some(42)).fps_limit, Fps60);
+    }
+
+    #[test]
     fn w49_paired_fps_shares_stock_rail_centres_and_off_has_no_target() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 520.0));
         for s in [1.0_f32, 1.25, 1.42, 1.5] {

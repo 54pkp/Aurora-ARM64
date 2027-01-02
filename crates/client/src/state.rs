@@ -440,6 +440,9 @@ pub struct State {
     notification_read_epoch: Option<(SteamId, u64)>,
     notification_read_epoch_floor: u64,
     pub support_tickets: Option<Result<Vec<model::SupportTicket>, String>>,
+    support_read_identity: Option<(SteamId, u64)>,
+    support_read_epoch_floor: u64,
+    support_reads: crate::support::ReadSlots,
     pub account_security: Option<Result<model::AccountSecurity, String>>,
     /// Purchase history loaded so far (pages appended).
     pub purchases: Option<Result<model::PurchasePage, String>>,
@@ -1760,6 +1763,7 @@ impl State {
         let avatar_motion_floor = self.avatar_motion_epoch_floor;
         let friend_request_floor = self.friend_request_epoch_floor;
         let notification_floor = self.notification_read_epoch_floor;
+        let support_floor = self.support_read_epoch_floor;
         let prior = self.connection_attempt;
         self.apply_projected(&projected);
         self.profile_page_retired_sequence = self.profile_page_retired_sequence.max(page_read_floor);
@@ -1771,6 +1775,7 @@ impl State {
         self.avatar_motion_epoch_floor = self.avatar_motion_epoch_floor.max(avatar_motion_floor);
         self.friend_request_epoch_floor = self.friend_request_epoch_floor.max(friend_request_floor);
         self.notification_read_epoch_floor = self.notification_read_epoch_floor.max(notification_floor);
+        self.support_read_epoch_floor = self.support_read_epoch_floor.max(support_floor);
         // Reducer resets use State::default(); never reset the attempt floor.
         self.connection_attempt_floor = self.connection_attempt_floor.max(floor);
         self.connection_attempt = match e {
@@ -1811,6 +1816,8 @@ impl State {
         {
             self.retire_properties_quota();
             self.properties_quota_epoch = None;
+            self.support_read_identity = None;
+            self.support_reads = Default::default();
             self.osk_inventory = Default::default();
             self.card_set_epoch = 0;
             self.card_sets.clear();
@@ -2382,7 +2389,16 @@ impl State {
             Event::NotificationReadReceipt { request, confirmed } =>
                 self.note_notification_receipt(request.clone(), *confirmed),
             Event::NotificationsArrived(_) | Event::NotificationPopupOffer { .. } | Event::NotificationPopupRetired => {}
-            Event::SupportTickets(r) => self.support_tickets = Some(r.clone()),
+            Event::SupportReadStarted { read } => {
+                if self.current_support_read(read) { self.support_reads.start(read); }
+            }
+            Event::SupportReadFinished { read, result } => self.finish_support_read(read, result),
+            Event::SupportTickets(_) | Event::SupportTicket { .. } => {} // Diagnostic, not state authority.
+            Event::DemoSupportTickets(rows) => {
+                if self.phase == Phase::LoggedIn && self.account == "demo" {
+                    self.support_tickets = Some(Ok(rows.clone()));
+                }
+            }
             Event::AccountSecurity(r) => self.account_security = Some(r.clone()),
             Event::Purchases { more, result } => match (more, &mut self.purchases, result) {
                 (true, Some(Ok(page)), Ok(next)) => {
@@ -2460,8 +2476,10 @@ impl State {
                     crate::family::refresh_trusted_copies(self);
                 }
             }
-            Event::SupportTicket { id, result } => {
-                self.support_messages.insert(id.clone(), result.clone());
+            Event::DemoSupportTicket { id, messages } => {
+                if self.phase == Phase::LoggedIn && self.account == "demo" {
+                    self.support_messages.insert(id.clone(), Ok(messages.clone()));
+                }
             }
             Event::FeeRules(r) => {
                 if self.market_currency().is_some() {
@@ -3056,6 +3074,12 @@ impl State {
                     self.properties_quota_epoch = (*owner != 0 && self.account != "demo").then_some((*owner, *epoch));
                     self.profile_review_login = (*owner != 0 && self.account != "demo").then_some((*owner, *epoch));
                     self.launch_epoch = *epoch;
+                    self.support_reads = Default::default();
+                    self.support_read_identity = None;
+                    if *owner != 0 && self.account != "demo" && *epoch > self.support_read_epoch_floor {
+                        self.support_read_epoch_floor = *epoch;
+                        self.support_read_identity = Some((*owner, *epoch));
+                    }
                     self.retire_recent_players_reads();
                     if *owner != 0 && self.account != "demo" && *epoch > self.recent_players_epoch_floor {
                         self.recent_players_epoch_floor = *epoch;
@@ -4357,6 +4381,37 @@ impl State {
             self.online() && self.phase==Phase::LoggedIn && self.account!="demo")
             .filter(|snapshot|snapshot.classified_members().iter().all(|id|
                 self.friends.get(id)==Some(&Relationship::Friend)))
+    }
+
+    /// Support reads require a fresh actor binding, not merely Online after
+    /// losing the old login transport. Already displayed offline cache is separate.
+    pub fn support_read_scope(&self) -> Option<(SteamId, u64)> {
+        (self.phase == Phase::LoggedIn && self.account != "demo" && self.online())
+            .then_some(self.support_read_identity)
+            .flatten()
+            .filter(|&(owner, epoch)| (owner, epoch) == (self.steam_id, self.launch_epoch))
+    }
+
+    fn current_support_read(&self, read: &crate::support::ReadRequest) -> bool {
+        self.support_read_scope().is_some_and(|(owner, epoch)| read.current(owner, epoch))
+    }
+
+    fn finish_support_read(&mut self, read: &crate::support::ReadRequest, result: &crate::support::ReadResult) {
+        use crate::support::{ReadResult, ReadTarget};
+        if !self.current_support_read(read) || !self.support_reads.finish(read, result) { return; }
+        match (read.target(), result) {
+            (ReadTarget::List, ReadResult::List(rows)) => self.support_tickets = Some(rows.clone()),
+            (ReadTarget::Ticket(id), ReadResult::Ticket(messages)) => {
+                self.support_messages.insert(id.clone(), messages.clone());
+            }
+            _ => unreachable!("the read slot only accepts the matching result kind"),
+        }
+    }
+
+    /// A view clears its pending affordance only after the exact terminal has
+    /// been admitted by State. The event name or matching ticket ID is not enough.
+    pub fn support_read_finished(&self, read: &crate::support::ReadRequest) -> bool {
+        self.current_support_read(read) && self.support_reads.finished(read)
     }
 
     /// Connected to Steam (not offline mode, not reconnecting).
@@ -9801,4 +9856,89 @@ fn w53_recent_players_login_boundary_rejects_late_begin_and_finish() {
     assert!(s.recent_players.is_none());
     s.apply(&end(fresh));
     assert!(matches!(&s.recent_players,Some(Ok(rows)) if rows.len()==1));
+}
+
+
+#[cfg(test)]
+mod support_read_order_tests {
+    use super::*;
+    use crate::{Link, support::{ReadHandle, ReadRequest, ReadResult, ReadTarget}};
+
+    fn authenticate(state: &mut State, owner: SteamId, epoch: u64) {
+        state.apply(&Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner, epoch });
+        state.apply(&Event::Link(Link::Online));
+    }
+
+    fn start(state: &mut State, read: &ReadRequest) {
+        state.apply(&Event::SupportReadStarted { read: read.clone() });
+    }
+
+    fn finish(state: &mut State, read: &ReadRequest, result: ReadResult) {
+        state.apply(&Event::SupportReadFinished { read: read.clone(), result });
+    }
+
+    #[test]
+    fn w53_support_state_rejects_inverted_same_id_late_starts_and_duplicate_terminals() {
+        let mut st = State::default();
+        authenticate(&mut st, 42, 1);
+        let l1 = ReadHandle::new(42, 1, ReadTarget::List).unwrap();
+        let l2 = ReadHandle::new(42, 1, ReadTarget::List).unwrap();
+        let d1 = ReadHandle::new(42, 1, ReadTarget::Ticket("HT-SAME".into())).unwrap();
+        let d2 = ReadHandle::new(42, 1, ReadTarget::Ticket("HT-SAME".into())).unwrap();
+        for read in [&l1, &d1, &l2, &d2, &l1, &d1] { start(&mut st, read.request()); }
+        // Hold *both* guards intentionally: latest exact admission must suffice,
+        // not merely the ordinary UI dropping the previous lease.
+        finish(&mut st, l1.request(), ReadResult::List(Err("old list".into())));
+        finish(&mut st, d1.request(), ReadResult::Ticket(Err("old detail".into())));
+        finish(&mut st, d2.request(), ReadResult::List(Err("cross lane".into())));
+        assert!(st.support_tickets.is_none());
+        assert!(st.support_messages.is_empty());
+        assert!(!st.support_read_finished(d2.request()));
+        finish(&mut st, d2.request(), ReadResult::Ticket(Ok(Vec::new())));
+        assert!(st.support_read_finished(d2.request()));
+        assert!(!st.support_read_finished(l2.request()));
+        start(&mut st, d2.request());
+        finish(&mut st, d2.request(), ReadResult::Ticket(Err("duplicate".into())));
+        finish(&mut st, l2.request(), ReadResult::List(Ok(Vec::new())));
+        finish(&mut st, l1.request(), ReadResult::List(Err("late duplicate".into())));
+        assert!(matches!(&st.support_messages["HT-SAME"], Ok(rows) if rows.is_empty()));
+        assert!(matches!(&st.support_tickets, Some(Ok(rows)) if rows.is_empty()));
+        assert!(st.support_read_finished(l2.request()));
+    }
+
+    #[test]
+    fn w53_support_state_requires_new_epoch_on_reconnect_same_owner_login_and_switch() {
+        let mut st = State::default();
+        authenticate(&mut st, 42, 1);
+        let view = ReadHandle::new(42, 1, ReadTarget::List).unwrap();
+        start(&mut st, view.request());
+        st.apply(&Event::Link(Link::Offline));
+        st.apply(&Event::Link(Link::Online));
+        st.apply(&Event::LaunchEpoch { owner: 42, epoch: 1 });
+        assert_eq!(st.support_read_scope(), None);
+        start(&mut st, view.request());
+        finish(&mut st, view.request(), ReadResult::List(Err("old transport".into())));
+        assert!(st.support_tickets.is_none());
+
+        st.apply(&Event::LaunchEpoch { owner: 42, epoch: 2 });
+        let fresh = ReadHandle::new(42, 2, ReadTarget::List).unwrap();
+        start(&mut st, fresh.request());
+        st.apply(&Event::LoggedIn { steam_id: 42, account: "fixture".into() });
+        assert_eq!(st.support_read_scope(), None);
+        finish(&mut st, fresh.request(), ReadResult::List(Err("old login".into())));
+        assert!(st.support_tickets.is_none());
+        st.apply(&Event::LoginCancelled);
+        authenticate(&mut st, 43, 2);
+        assert_eq!(st.support_read_scope(), None, "retired epoch cannot rebind after full reset");
+        authenticate(&mut st, 43, 3);
+        let current = ReadHandle::new(43, 3, ReadTarget::List).unwrap();
+        start(&mut st, current.request());
+        finish(&mut st, view.request(), ReadResult::List(Err("old owner".into())));
+        st.apply(&Event::SupportTickets(Err("unscoped diagnostic".into())));
+        st.apply(&Event::DemoSupportTickets(Vec::new()));
+        assert!(st.support_tickets.is_none());
+        finish(&mut st, current.request(), ReadResult::List(Ok(Vec::new())));
+        assert!(matches!(&st.support_tickets, Some(Ok(rows)) if rows.is_empty()));
+    }
 }

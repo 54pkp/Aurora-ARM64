@@ -1399,6 +1399,88 @@ mod tests {
     }
 
     #[test]
+    fn m51l_duplicate_completion_after_stride_change_retires_only_original_stream() {
+        use std::io::Read;
+        let _clock = ScopedLeaseClock::start(Instant::now());
+        for duplicate_before_delivery in [false, true] {
+            let (worker, scope) = fixture_worker();
+            let binding = worker.binding(&scope).unwrap();
+            let eligible = binding.eligible;
+            let (commands, acknowledgements) = mpsc::channel();
+            let mut state = State { app: scope.app_id, pid: 20, global: None, proxy: None,
+                registry_done: true, probed: true, eligible: Some(eligible), started_at_ns: Some(1),
+                live: binding.live.clone(), sequence: Sequence::default(), pending: None };
+            let (send, recv) = mpsc::sync_channel(1);
+            let mut consumer = GameFrames { binding, frames: fixture_inbox(recv),
+                delivered: None, audio_consumed: false };
+            let first = meta();
+            let first_bytes = frame_size(first.width, first.height, first.stride, first.format).unwrap();
+            assert_eq!(state.sequence.admit(eligible, 1, first), Some(first_bytes));
+            let pixels = vec![0x11; first_bytes as usize];
+            state.publish(&send, GameFrame::pending(first, synthetic_pixels(&pixels),
+                commands.clone(), state.live.clone())).unwrap();
+            assert!(acknowledgements.try_recv().is_err());
+            let mut held = consumer.next_frame(Duration::ZERO).unwrap().unwrap();
+            let mut seen = Vec::new();
+            held.file.as_mut().unwrap().read_to_end(&mut seen).unwrap();
+            assert_eq!(seen, pixels);
+            drop(held);
+            assert!(matches!(acknowledgements.try_recv(), Ok(Command::Release(seq)) if seq == first.seq));
+            assert!(state.sequence.release(first.seq));
+            assert!(!state.sequence.release(first.seq));
+            assert!(acknowledgements.try_recv().is_err());
+
+            // A legal stride change is a new descriptor, not a second completion
+            // of the released frame. Its pixel/padding bytes are distinct.
+            let second = Meta { seq: first.seq + 1, commit: first.commit + 1,
+                pts_ns: first.pts_ns + 1, stride: first.stride + 4, ..first };
+            let second_bytes = frame_size(second.width, second.height, second.stride, second.format).unwrap();
+            assert_eq!(state.sequence.admit(eligible, 1, second), Some(second_bytes));
+            let padded = vec![0x22; second_bytes as usize];
+            state.publish(&send, GameFrame::pending(second, synthetic_pixels(&padded),
+                commands.clone(), state.live.clone())).unwrap();
+            let outstanding = if duplicate_before_delivery { None } else {
+                let mut delivered = consumer.next_frame(Duration::ZERO).unwrap().unwrap();
+                assert_eq!(delivered.stride, second.stride);
+                let mut received = Vec::new();
+                delivered.file.as_mut().unwrap().read_to_end(&mut received).unwrap();
+                assert_eq!(received, padded);
+                Some(delivered)
+            };
+            assert!(acknowledgements.try_recv().is_err());
+            assert!(state.publish(&send, GameFrame::pending(second, synthetic_pixels(&padded),
+                commands.clone(), state.live.clone())).is_err());
+            assert_eq!(consumer.status(), StreamStatus::Lost);
+            drop(outstanding);
+            assert!(consumer.next_frame(Duration::ZERO).is_err());
+            assert!(consumer.frames.receiver.lock().unwrap().is_none());
+            assert_eq!(consumer.close(), StreamStatus::Lost);
+            assert!(acknowledgements.try_recv().is_err());
+
+            // New token, same numeric epoch and geometry are not old ownership.
+            let (replacement, replacement_scope) = fixture_worker();
+            let fresh = replacement.binding(&replacement_scope).unwrap();
+            assert_eq!(fresh.eligible, eligible);
+            let (fresh_send, fresh_recv) = mpsc::sync_channel(1);
+            let (fresh_cmd, fresh_acks) = mpsc::channel();
+            let mut snapshot = GameSnapshot { frames: GameFrames { binding: fresh.clone(),
+                frames: fixture_inbox(fresh_recv), delivered: None, audio_consumed: false }, frame: None };
+            let replacement_pixels = vec![0x33; first_bytes as usize];
+            fresh_send.send(GameFrame::pending(first, synthetic_pixels(&replacement_pixels),
+                fresh_cmd.clone(), fresh.live.clone())).unwrap();
+            assert!(snapshot.wait_frame(Duration::ZERO).unwrap());
+            let mut got = Vec::new();
+            snapshot.frame.as_mut().unwrap().file.as_mut().unwrap().read_to_end(&mut got).unwrap();
+            assert_eq!(got, replacement_pixels);
+            assert!(snapshot.wait_frame(Duration::ZERO).is_err(), "duplicate one-shot completion must retire");
+            assert!(snapshot.frame().is_none());
+            assert_eq!(fresh.live.status(), StreamStatus::Closed);
+            assert!(fresh_acks.try_recv().is_err(), "one-shot must not request another frame");
+            assert!(acknowledgements.try_recv().is_err(), "new completion cannot acknowledge old lease");
+        }
+    }
+
+    #[test]
     fn w51_game_capture_pre_export_poll_has_no_artificial_wait() {
         let now=Instant::now();
         let end=now+TICK;

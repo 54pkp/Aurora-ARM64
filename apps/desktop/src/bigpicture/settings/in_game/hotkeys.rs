@@ -156,6 +156,7 @@ struct ConfirmationFence {
     retire_pointer: bool,
     review: ReviewFence,
     edit: DraftEditFence,
+    keyboard_confirm: KeyboardConfirmFence,
 }
 
 impl ConfirmationFence {
@@ -270,6 +271,44 @@ impl ReviewFence {
 // invalid key is not the same consent as a lone fresh bare Enter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CaptureKeys { Quiet, Enter, Competing }
+
+
+// A base key is still part of the captured chord even between repeat
+// events or after its modifiers were released. It is not a neutral frame
+// for consent. Keep explicit Cancel and draft-only Reset independent.
+fn confirmation_key_level(ctx: &egui::Context, keys: CaptureKeys) -> bool {
+    ctx.input(|i| i.modifiers == egui::Modifiers::NONE && match keys {
+        CaptureKeys::Quiet => i.keys_down.is_empty(),
+        CaptureKeys::Enter => i.keys_down.iter().all(|&key| key == egui::Key::Enter),
+        CaptureKeys::Competing => false,
+    })
+}
+
+#[derive(Clone, Debug, Default)]
+struct KeyboardConfirmFence {
+    frame: Option<u64>,
+    blocked_this_frame: bool,
+    retire_pointer: bool,
+}
+impl KeyboardConfirmFence {
+    fn observe(&mut self, ctx: &egui::Context, keys: CaptureKeys, pointer: bool) -> bool {
+        let frame = ctx.cumulative_frame_nr();
+        let key_ready = confirmation_key_level(ctx, keys);
+        let (pressed, released, down) = ctx.input(|i|
+            (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.primary_down()));
+        if self.frame != Some(frame) {
+            self.frame = Some(frame);
+            self.blocked_this_frame = false;
+            // A distinct fresh down may own a new contact, but not the mixed
+            // old-release/new-down batch. The existing layout fence still applies.
+            if pressed && !released { self.retire_pointer = false; }
+        }
+        self.retire_pointer |= !key_ready && pointer;
+        self.blocked_this_frame |= !key_ready || (self.retire_pointer && pointer);
+        if released && !down { self.retire_pointer = false; }
+        !self.blocked_this_frame
+    }
+}
 
 fn capture_key_batch(ctx: &egui::Context) -> CaptureKeys {
     ctx.input(|i| {
@@ -742,7 +781,7 @@ fn paint_capture_review(ctx: &egui::Context, scale: f32, stick_scroll: f32,
             let edit_released = edits.iter().any(|response|
                 response.clicked_by(egui::PointerButton::Primary));
             let valid = admitted_pass && !waiting_release && stable && !edit_released && candidate_visible
-                && !scroll_requested && !revealing && key_batch != CaptureKeys::Competing && shown.pair.is_some();
+                && !scroll_requested && !revealing && confirmation_key_level(ctx, key_batch) && shown.pair.is_some();
             let (confirm, cancel, footer_clip) = ui.horizontal(|ui| {
                 let half = ((ui.available_width()-ui.spacing().item_spacing.x)*0.5).max(1.0);
                 let size = vec2(half, footer_h);
@@ -869,7 +908,8 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
     let geometry = review.geometry;
     let review_stable = review_admission(&mut fence.review, ctx, &panel,
         pointer, edge, key_batch, waiting_release);
-    let stable = semantic_stable && review_stable;
+    let keyboard_stable = fence.keyboard_confirm.observe(ctx, key_batch, pointer);
+    let stable = semantic_stable && review_stable && keyboard_stable;
     if !admitted_pass { return; }
     let cancel = panel.is_top_modal && (review.cancel || panel.should_close());
     let proposed_edit = fence.edit.intent(ctx, &panel, semantic_stable && !waiting_release
@@ -2271,6 +2311,135 @@ mod tests {
         }
     }
 
+
+
+    #[test]
+    fn m51h_recording_confirm_requires_released_base_key_between_repeat_ticks() {
+        use egui::{Context, Event, Key, Modifiers, PointerButton, RawInput, Sense, pos2, vec2};
+        let chord_mods = Modifiers { shift: true, ctrl: true, command: true, ..Modifiers::NONE };
+        let edge = |key, pressed, modifiers| Event::Key {
+            key, physical_key: Some(key), pressed, repeat: false, modifiers,
+        };
+        for which in [Which::Manual, Which::Recent] {
+            let ctx = Context::default();
+            let mut textures = FrameTextures::default();
+            let defaults = menu_chords::MenuChords::default();
+            let mut draft = Draft::new(synthetic_draft().scope, which, defaults.clone(), 0);
+            let mut fence = KeyboardConfirmFence::default();
+            let target = Rect::from_min_size(pos2(20.0, 20.0), vec2(180.0, 55.0));
+            let at = target.center();
+            let contact = |pressed| Event::PointerButton {
+                button: PointerButton::Primary, pressed, pos: at, modifiers: Modifiers::NONE,
+            };
+            let mut run = |draft: &mut Draft, events, pad| {
+                let mut observed = None;
+                let mut out = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
+                    let ctx = ui.ctx();
+                    if ctx.current_pass_index() != 0 { return; }
+                    menu_chords::store_draft(ctx, Some(draft.clone()));
+                    if let Some(pad) = pad { menu_chords::queue_draft_pad(ctx, pad); }
+                    *draft = menu_chords::draft(ctx).unwrap();
+                    let (keys, edge, _, _) = capture_edge(ctx, draft);
+                    let pointer = ctx.input(|i| i.pointer.primary_down()
+                        || i.pointer.primary_pressed() || i.pointer.primary_released());
+                    let clicked = ui.interact(target, Id::unique("m51h-confirm-fixture"), Sense::click()).clicked();
+                    let confirmed = ConfirmationView::from_draft(draft).confirmed(
+                        draft, fence.observe(ctx, keys, pointer), false,
+                        confirm_intent(edge, clicked, keys, pointer));
+                    observed = Some((edge, clicked, confirmed));
+                });
+                textures.finish(&mut out);
+                observed.unwrap()
+            };
+            assert!(run(&mut draft, vec![], None).2.is_none());
+            run(&mut draft, vec![Event::ModifiersChanged(chord_mods), edge(Key::R, true, chord_mods)], None);
+            assert_eq!(draft.value.as_ref().and_then(menu_chords::Chord::recording_symbol), Some('r'));
+            let intended = draft.replacement().unwrap();
+            run(&mut draft, vec![Event::ModifiersChanged(Modifiers::NONE)], None);
+            run(&mut draft, vec![], None);
+            // A held R with modifiers up emits no repeat or fresh event.
+            // The lower reducer may report a new pad A; it is not consent.
+            let (proposal, _, confirmed) = run(&mut draft, vec![], Some(DraftEdge::Confirm));
+            assert_eq!(proposal, DraftEdge::Confirm);
+            assert!(confirmed.is_none());
+            assert_eq!(draft.replacement(), Some(intended.clone()));
+
+            // A pointer begun while R was down cannot confirm on the later
+            // up even if the keyboard is by then neutral. Fresh tap succeeds.
+            run(&mut draft, vec![Event::PointerMoved(at), contact(true)], None);
+            run(&mut draft, vec![edge(Key::R, false, Modifiers::NONE)], None);
+            let (_, clicked, confirmed) = run(&mut draft, vec![contact(false)], None);
+            assert!(clicked && confirmed.is_none());
+            run(&mut draft, vec![contact(true)], None);
+            let (_, clicked, confirmed) = run(&mut draft, vec![contact(false)], None);
+            assert!(clicked && confirmed == Some(intended.clone()));
+
+            // Back while the keyboard is still held is still Cancel only.
+            run(&mut draft, vec![Event::ModifiersChanged(chord_mods), edge(Key::K, true, chord_mods)], None);
+            run(&mut draft, vec![Event::ModifiersChanged(Modifiers::NONE)], None);
+            assert_eq!(run(&mut draft, vec![], Some(DraftEdge::Cancel)).0, DraftEdge::Cancel);
+            assert_eq!(draft.initial, defaults); // never a real config write
+        }
+    }
+
+    #[test]
+    fn m51h_real_recording_modal_requires_key_level_for_confirm_only() {
+        use egui::{Context, Event, Key, Modifiers, RawInput};
+        let ctx = Context::default();
+        let screen = Rect::from_min_size(pos2(0.0,0.0),vec2(1280.0,800.0));
+        let mut textures = FrameTextures::default();
+        let mods = Modifiers { shift:true,ctrl:true,command:true,..Modifiers::NONE };
+        let key = |key, pressed, modifiers| Event::Key {
+            key, physical_key:Some(key), pressed, repeat:false, modifiers,
+        };
+        let initial = menu_chords::MenuChords::default();
+        let mut draft = Draft::new(synthetic_draft().scope, Which::Recent, initial.clone(), 0);
+        let view = MenuChordView { pair:initial.clone(),pending:false,failed:false };
+        let mut fence = ConfirmationFence::default();
+        let mut run = |events, pad| {
+            let mut observed = None;
+            let mut out=ctx.run_ui(RawInput{screen_rect:Some(screen),events,..Default::default()},|ui|{
+                let ctx=ui.ctx();
+                if ctx.current_pass_index()!=0 || ctx.will_discard(){return;}
+                menu_chords::store_draft(ctx,Some(draft.clone()));
+                if let Some(pad)=pad {menu_chords::queue_draft_pad(ctx,pad);}
+                draft=menu_chords::draft(ctx).unwrap();
+                let competing=draft.current_pad_edge(ctx.cumulative_frame_nr(),None).is_some();
+                let (keys,edge,waiting,_)=capture_edge(ctx,&mut draft);
+                let shown=ConfirmationView::from_draft(&draft);
+                let pointer=ctx.input(|i|i.pointer.primary_down()||i.pointer.primary_pressed()||i.pointer.primary_released());
+                let semantic=fence.observe_capture(ctx.cumulative_frame_nr(),shown.clone(),pointer,keys,competing);
+                let panel=paint_capture_review(ctx,1.0,0.0,&draft,&view,&shown,true,waiting,semantic,
+                    keys,edge,competing,fence.review.shown.is_none());
+                let review=review_admission(&mut fence.review,ctx,&panel,pointer,edge,keys,waiting);
+                let stable=semantic&&review&&fence.keyboard_confirm.observe(ctx,keys,pointer);
+                if ctx.will_discard(){return;}
+                let proposal=shown.confirmed(&draft,stable,false,
+                    confirm_intent(edge,panel.inner.confirm,keys,pointer));
+                observed=Some((panel.inner.geometry,edge,proposal));
+            });
+            textures.finish(&mut out);
+            observed.unwrap()
+        };
+        run(vec![],None);
+        run(vec![Event::ModifiersChanged(mods),key(Key::R,true,mods)],None);
+        run(vec![Event::ModifiersChanged(Modifiers::NONE)],None);
+        for _ in 0..5 {assert!(run(vec![],None).2.is_none());}
+        let (geometry,edge,proposal)=run(vec![],Some(DraftEdge::Confirm));
+        assert!(geometry.full());
+        assert_eq!(edge,DraftEdge::Confirm);
+        assert!(proposal.is_none());
+        // Releasing R and receiving an independent Enter on a later paint
+        // must preserve the exact requested recording binding.
+        run(vec![key(Key::R,false,Modifiers::NONE)],None);
+        run(vec![],None);
+        let (_,edge,proposal)=run(vec![key(Key::Enter,true,Modifiers::NONE)],None);
+        assert_eq!(edge,DraftEdge::Confirm);
+        let proposed=proposal.expect("fresh Enter after full review");
+        assert_eq!(proposed.get(Which::Recent).and_then(menu_chords::Chord::recording_symbol),Some('r'));
+        assert_eq!(proposed.get(Which::Manual),None);
+        assert_eq!(draft.initial,initial);
+    }
 
     #[test]
     fn m48b_recording_capture_rejects_fresh_key_over_another_held_key() {

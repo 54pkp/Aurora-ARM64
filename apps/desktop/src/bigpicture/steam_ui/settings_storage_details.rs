@@ -764,7 +764,7 @@ fn list_amount(bytes: u128) -> String {
         return format!("{} {unit}", fixed_storage_amount(n, factor, 10));
     }
     let digits = fixed_storage_amount(n, factor, 100);
-    format!("{} {unit}", digits.trim_end_matches('0').trim_end_matches('.'))
+    format!("{} {unit}", digits.trim_end_matches('0').trim_end_matches(storage_decimal_separator()))
 }
 
 /// Share only this projection's exact copy catalog. Never persist an index in egui or
@@ -1712,11 +1712,91 @@ fn rounded_storage_amount(n: u64, factor: u128, scale: u128) -> u128 {
     value + u128::from(twice_remainder > factor || (twice_remainder == factor && value % 2 != 0))
 }
 
+// Use the same decimal punctuation as ui::decimal_one (media quantities).
+// Keep integer rounding: converting very large byte counts to f64 loses bits.
+fn storage_decimal_separator() -> char {
+    match i18n::language() {
+        i18n::Lang::French | i18n::Lang::Spanish | i18n::Lang::Russian => ',',
+        i18n::Lang::English | i18n::Lang::SimplifiedChinese => '.',
+    }
+}
+
 fn fixed_storage_amount(n: u64, factor: u128, scale: u128) -> String {
     let rounded = rounded_storage_amount(n, factor, scale);
     let (whole, fraction) = (rounded / scale, rounded % scale);
     let digits = if scale == 10 { 1 } else { 2 };
-    format!("{whole}.{fraction:0digits$}")
+    let separator = storage_decimal_separator();
+    format!("{whole}{separator}{fraction:0digits$}")
+}
+
+#[cfg(test)]
+#[test]
+fn w53_m51o_storage_numeric_locale_transition() {
+    use i18n::Lang;
+    const CHILD: &str = "AURORA_W53_M51O_DISK_LOCALE_CHILD";
+    const DONE: &str = "W53_M51O_DISK_LOCALE_DONE";
+    if std::env::var_os(CHILD).is_none() {
+        let module = module_path!().split_once("::").unwrap().1;
+        let name = format!("{module}::w53_m51o_storage_numeric_locale_transition");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1").output().unwrap();
+        assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE), "{out:?}");
+        return;
+    }
+    let mb = 1_u64 << 20;
+    // Repeated language edges in one exact formatter path; 2.5 MB is
+    // intentionally representable without any rounding ambiguities.
+    for lang in [Lang::French, Lang::Russian, Lang::English, Lang::Spanish, Lang::SimplifiedChinese] {
+        i18n::set_language(lang);
+        let comma = matches!(lang, Lang::French | Lang::Russian | Lang::Spanish);
+        let sep = if comma { ',' } else { '.' };
+        let sample = 5 * mb / 2;
+        assert_eq!(capacity_amount(sample), format!("{} {}", ui::decimal_one(2.5), t!("MB")));
+        assert_eq!(usage_bytes(sample), format!("2{sep}50 {}", t!("MB")));
+        assert_eq!(list_amount(u128::from(sample)), format!("2{sep}5 {}", t!("MB")));
+        assert_eq!(list_amount(u128::from(2 * mb)), format!("2 {}", t!("MB")));
+        assert_eq!(capacity_amount(0), ui::bytes(0));
+        assert_eq!(usage_bytes(0), ui::bytes(0));
+        assert_eq!(list_amount(0), ui::bytes(0));
+        assert_eq!(capacity_amount(mb - 40), format!("1{sep}0 {}", t!("MB")));
+        assert_eq!(capacity_amount(u64::MAX), format!("16777216{sep}0 {}", t!("TB")));
+        assert_eq!(usage_bytes(u64::MAX), format!("16777216{sep}00 {}", t!("TB")));
+        assert_eq!(list_amount(u128::MAX), format!("≥ 16777216{sep}0 {}", t!("TB")));
+        let line = GameLine { app_id: 42, name: "Synthetic shared title".into(),
+            bytes: u128::from(sample), kind: None };
+        assert_eq!(line.detail_value(), capacity_amount(sample));
+        assert_eq!(storage_top_apps::recorded_bytes_label(u128::from(sample)), capacity_amount(sample));
+    }
+    // Long names and localized amounts must remain legible at different scales.
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let shared = "SyntheticSharedVolumeLabel".repeat(10);
+    for lang in [Lang::French, Lang::English, Lang::Russian] {
+        i18n::set_language(lang);
+        for (width, scale) in [(180.0_f32, 1.0_f32), (340.0, 1.5)] {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                let font = FontId::proportional(18.0 * scale);
+                let label = storage_text_galley(ui.painter(), &shared, font.clone(), width);
+                assert_eq!(label.job.text, shared);
+                assert!(label.size().x <= width + 0.5);
+                assert!(label.rows.len() > 1);
+                let labels = [t!("Games"), t!("DLC"), t!("Shader cache"), t!("Media"), t!("Non-Steam"), t!("Free space")].map(str::to_owned);
+                let values = [Some(u64::MAX), Some(0), Some(5 * mb / 2), None, Some(0), Some(20)];
+                let legend = root_legend_items(ui.painter(), labels, values, font,
+                    width, 10.0 * scale, 6.0 * scale, scale);
+                for (item, value) in legend.iter().zip(values) {
+                    if let Some(bytes) = value {
+                        assert_eq!(item.amount.job.text, usage_bytes(bytes));
+                    }
+                    assert!(item.amount_offset.y + item.amount.size().y <= item.size.y + 0.5);
+                    assert!(item.amount_offset.x + item.amount.size().x <= item.size.x + 0.5);
+                }
+            });
+            textures.finish(&mut output);
+        }
+    }
+    println!("{DONE}");
 }
 
 fn volume_segments(values: [Option<u64>; 6], total: u64) -> Vec<(f32, egui::Color32)> {
@@ -1924,8 +2004,9 @@ fn root_legend_items(
         .map_or('8', |(c, _)| c)
         .to_string();
     let fraction = digit.repeat(2);
+    let separator = storage_decimal_separator();
     let pad_value = |digits: usize, unit: &str|
-        format!("{}.{fraction} {unit}", digit.repeat(digits));
+        format!("{}{separator}{fraction} {unit}", digit.repeat(digits));
     let byte_unit = t!("B");
     let units = [t!("KB"), t!("MB"), t!("GB"), t!("TB")];
     let compact_width = std::iter::once(format!("{} {byte_unit}", digit.repeat(3)))

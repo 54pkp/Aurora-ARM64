@@ -1779,6 +1779,7 @@ pub(super) struct MenuFullscreen {
     xid: Option<u64>,
     path: Vec<u64>,
     workspace_bounds: split::NativeMenuBounds,
+    native_visit: Option<FocusToken>,
 }
 
 impl MenuFullscreen {
@@ -1797,11 +1798,68 @@ pub(super) fn managed_menu_scene(
     tree: &Value, launcher: u32, known: Option<&MenuFullscreen>, phase: MenuPhase,
     identify: impl Fn(u32) -> Option<Process>,
 ) -> Option<MenuFullscreen> {
-    let scene = menu_scene_on(tree, super::ipc::active_workspace_one(tree)?, launcher, known, phase, identify)?;
-    // Opening or holding an exclusive QAM/menu immediately retires any older
-    // focus-return token so an earlier card/QAM teardown cannot steal focus.
-    if matches!(phase, MenuPhase::Before | MenuPhase::Exclusive) {
-        FOCUS_RETURN_GATE.revoke();
+    #[cfg(not(test))]
+    {
+        managed_menu_scene_for(&MANAGED_NATIVE_MENU_GATE, tree, launcher, known, phase, identify)
+    }
+    #[cfg(test)]
+    {
+        MANAGED_NATIVE_MENU_GATE.with(|gate| {
+            managed_menu_scene_for(gate, tree, launcher, known, phase, identify)
+        })
+    }
+}
+
+#[cfg(not(test))]
+static MANAGED_NATIVE_MENU_GATE: FocusTokenGate = FocusTokenGate::new();
+
+#[cfg(test)]
+std::thread_local! {
+    // Independent synthetic seats in parallel tests are not one real desktop.
+    static MANAGED_NATIVE_MENU_GATE: FocusTokenGate = const { FocusTokenGate::new() };
+}
+
+fn managed_menu_scene_for(
+    visits: &FocusTokenGate, tree: &Value, launcher: u32, known: Option<&MenuFullscreen>,
+    phase: MenuPhase, identify: impl Fn(u32) -> Option<Process>,
+) -> Option<MenuFullscreen> {
+    let ws = super::ipc::active_workspace_one(tree)?;
+    // Only the Before/None observation of a foreground fullscreen native
+    // client can start another lease. A transient can still prevent the
+    // stronger proof below; retire in that case, but not for a windowed
+    // observation with no fullscreen lease to offer.
+    let visit = match (phase, known) {
+        (MenuPhase::Before, None) => {
+            let mut opening = false;
+            visit_scene(ws, None, &mut |scope, node| {
+                opening |= scope.is_some_and(|scope| std::ptr::eq(scope, ws))
+                    && node["type"] == "con" && node["shell"] == "xdg_shell"
+                    && node["fullscreen_mode"] == 1 && node["visible"] == true
+                    && node["focused"] == true
+                    && View::from(node).is_some_and(|view| view.pid != launcher);
+            });
+            opening.then(|| visits.issue())
+        }
+        (_, Some(old)) => old.native_visit,
+        _ => None,
+    };
+    if visit.is_some_and(|token| !visits.is_current(token)) {
+        return None;
+    }
+    let mut scene = menu_scene_on(tree, ws, launcher, known, phase, identify)?;
+    let keep_menu_focus = || {
+        if matches!(phase, MenuPhase::Before | MenuPhase::Exclusive) {
+            FOCUS_RETURN_GATE.revoke();
+        }
+    };
+    if scene.xid.is_none() {
+        let token = visit?;
+        // Recheck after classifying the snapshot and its live PID. A late
+        // Exclusive from the old menu must not retire the new menu's token.
+        visits.if_current(token, keep_menu_focus)?;
+        scene.native_visit = Some(token);
+    } else {
+        keep_menu_focus(); // Existing XWayland policy.
     }
     Some(scene)
 }
@@ -1913,7 +1971,10 @@ fn menu_scene_on(
     // A menu may release only the original workspace geometry. XWayland
     // preserves an XID across an output reflow, so the XID is not bounds proof.
     let workspace_bounds = split::NativeMenuBounds::verify(ws, n)?;
-    let result = MenuFullscreen { game: v, process, home, workspace, xid, path, workspace_bounds };
+    let result = MenuFullscreen {
+        game: v, process, home, workspace, xid, path, workspace_bounds,
+        native_visit: known.and_then(|old| old.native_visit),
+    };
     known.is_none_or(|old| old == &result).then_some(result)
 }
 /// A native toplevel is an addressable leaf, not merely a node whose label or
@@ -2012,7 +2073,21 @@ pub(super) fn native_return_from_home(tree: &Value, target: View, launcher: u32)
     {
         return None;
     }
-    Some((home, workspace))
+    // A newly mapped native dialog/popup can be visible before it acquires
+    // keyboard focus. The seat can still name Home in both reads; that is
+    // not permission to dismiss the foreground transient by refocusing.
+    let active = focus_search_root(tree)?;
+    if active["id"].as_u64() != Some(workspace) {
+        return None;
+    }
+    let mut obstructed = false;
+    visit_scene(active, None, &mut |ws, node| {
+        obstructed |= ws.is_some_and(|ws| std::ptr::eq(ws, active))
+            && node["visible"] == true
+            && matches!(node["shell"].as_str(), Some("xdg_shell" | "xwayland"))
+            && is_secondary_surface(node);
+    });
+    (!obstructed).then_some((home, workspace))
 }
 
 /// Match the active live Main game view in one verified Aurora launch scope

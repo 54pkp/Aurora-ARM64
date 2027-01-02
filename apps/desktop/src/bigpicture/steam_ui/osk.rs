@@ -2024,3 +2024,60 @@ mod tests {
     }
 
 }
+
+
+#[test]
+fn w53_m51l_final_six_clusters_have_distinct_visible_labels_at_english_and_chinese_scale() {
+    let ctx=egui::Context::default();
+    let mut fonts=egui::FontDefinitions::empty();
+    for (family,name,bytes) in [
+        (egui::FontFamily::Proportional,"m51l-regular",&include_bytes!("../../../../../crates/ui/assets/fonts/Inter-Regular.ttf")[..]),
+        (w::font_semibold(14.0).family,"m51l-semib",&include_bytes!("../../../../../crates/ui/assets/fonts/Inter-SemiBold.ttf")[..]),
+    ] {
+        fonts.font_data.insert(name.into(),std::sync::Arc::new(egui::FontData::from_static(bytes)));
+        fonts.families.insert(family,vec![name.into()]);
+    }
+    ctx.set_fonts(fonts);
+    ctx.add_glyph_rasterizer(egui::GlyphRasterizer::new("m51l-shared-scalar",|req|{
+        let first=req.cluster.chars().next()?;
+        if !matches!(first,'\u{1f44b}'|'\u{1f469}') {return None;}
+        Some(egui::RasterizedGlyph{bitmap:egui::GlyphBitmap{
+            image:egui::ColorImage::filled([6,8],Color32::RED),offset_px:vec2(0.0,-7.0),is_color:true},
+            advance_px:req.font_size_px})
+    }));
+    let final_page=[
+        ("\u{1f44b}\u{1f3fd}","Mid wave"),
+        ("\u{1f469}\u{200d}\u{1f4bb}","Developer"),
+        ("\u{1f44b}\u{1f3fb}","Light wave"),
+        ("\u{1f44b}\u{1f3fc}","Light-mid"),
+        ("\u{1f44b}\u{1f3fe}","Mid-dark"),
+        ("\u{1f44b}\u{1f3ff}","Dark wave"),
+    ];
+    let mut textures=crate::test_textures::FrameTextures::default();
+    for (width,scale,lang) in [(660.0,1.0,i18n::Lang::English),(390.0,1.5,i18n::Lang::SimplifiedChinese),
+        (245.0,0.85,i18n::Lang::English),(660.0,1.25,i18n::Lang::SimplifiedChinese)] {
+        let panel=Rect::from_min_size(pos2(19.0,13.0),vec2(width,230.0*scale));
+        let grid=layout_emoji_panel(panel,8,scale);
+        assert_eq!(grid.grid_slots.len(),24);
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(panel),..Default::default()},|ui|{
+            for ((glyph,name),rect) in final_page.iter().zip(&grid.grid_slots) {
+                paint_emoji_label_for_language(ui.painter(),*rect,glyph,name,scale,Color32::WHITE,lang);
+            }
+        });
+        textures.finish(&mut out);
+        let mut shown=std::collections::HashSet::new();
+        for ((glyph,_),rect) in final_page.iter().zip(&grid.grid_slots) {
+            let (label,compact)=joined_emoji_labels(glyph,lang).unwrap();
+            let ink=out.shapes.iter().find_map(|s| match &s.shape{
+                egui::Shape::Text(text) if s.clip_rect==*rect=>Some(text),_=>None
+            }).expect("each last-page key retains an honest visible label");
+            assert!(ink.galley.job.text==label || ink.galley.job.text==compact);
+            assert!(rect.contains_rect(ink.galley.mesh_bounds.translate(ink.pos.to_vec2())));
+            assert!(shown.insert(ink.galley.job.text.clone()),"no indistinguishable tint label");
+        }
+        for blank in &grid.grid_slots[final_page.len()..] {
+            assert!(!out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(_))&&s.clip_rect==*blank),
+                "blank final-page slot must not borrow a text label");
+        }
+    }
+}

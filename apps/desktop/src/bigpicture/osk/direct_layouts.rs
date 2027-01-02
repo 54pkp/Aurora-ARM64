@@ -721,3 +721,105 @@ mod compact_runtime_tests {
         }
     }
 }
+
+
+#[cfg(test)]
+mod m51l_overlay_emoji_language_reentry {
+    use super::super::{
+        OskInput, OskInputLanguage::{EnUsQwerty, ZhCnPinyin}, OskPreferences,
+        OskState, OverlayAction, SteamExtraPage, Theme, EMOJI_DEV, EMOJI_FACES,
+        EMOJI_RAINBOW, apply_overlay_action, draw_overlay, emoji_category_id,
+        emoji_layout_key_id, emoji_page_id,
+    };
+    use super::super::tests::{m5_steam_context, w41_cap_rect, w41_steam_fixture};
+    use egui::{Event, Id, Modifiers, PointerButton, RawInput, Rect, TouchDeviceId, TouchId, TouchPhase, pos2, vec2};
+
+    // Real host route: after the last Faces page the actual Globe changes
+    // input language and returns to Keyboard. Reopen through the actual
+    // Emoji button, not a retained previous page or a synthetic glyph ID.
+    #[test]
+    fn w53_m51l_globe_from_last_emoji_page_reopens_current_unicode_and_touch() {
+        for (initial, next) in [(EnUsQwerty,ZhCnPinyin),(ZhCnPinyin,EnUsQwerty)] {
+            let ctx = m5_steam_context();
+            let screen = Rect::from_min_size(pos2(19.0, 13.0), vec2(1280.0, 720.0));
+            let mut state = w41_steam_fixture();
+            let owner = Id::unique("m51l-overlay-lang");
+            let mut text = String::new();
+            state.apply_preferences(OskPreferences {
+                enabled_languages: vec![EnUsQwerty,ZhCnPinyin], current_layout:Some(initial),
+                ..Default::default()
+            });
+            state.allow_pinyin(true);
+            state.sync_target(owner, &text);
+            state.set_active_layout(initial);
+            state.select_emoji_category(5);
+            let mut now = 1.0;
+            let mut frame = |state: &mut OskState, events: Vec<Event>, input: OskInput| {
+                now+=0.1;
+                let mut input = Some(input);
+                let mut actions=Vec::new();
+                let mut out=ctx.run_ui(RawInput {
+                    screen_rect:Some(screen),time:Some(now),events,focused:true,..Default::default()
+                }, |ui| {
+                    if let Some(input)=input.take(){
+                        actions=draw_overlay(state,ui,&Theme::default(),1.25,screen,now,"Done",input);
+                    }
+                });
+                crate::test_textures::finish_frame(&ctx,&mut out);
+                actions
+            };
+            let idle = OskInput::default;
+            let a = || OskInput{confirm:true,..idle()};
+            assert!(frame(&mut state,vec![],idle()).is_empty());
+            assert!(frame(&mut state,vec![],idle()).is_empty());
+            state.focus.current=Some(emoji_page_id(true));
+            assert!(frame(&mut state,vec![],a()).is_empty());
+            assert!(frame(&mut state,vec![],idle()).is_empty());
+            assert_eq!(state.steam_emoji_page,1);
+            assert!(!state.focus.exists(EMOJI_FACES[0].id()));
+            assert!(!state.focus.exists(emoji_page_id(true)));
+            assert!(state.focus.exists(EMOJI_DEV.id()));
+            state.focus.current=Some(EMOJI_DEV.id());
+            let actions=frame(&mut state,vec![],a());
+            assert_eq!(actions,EMOJI_DEV.0.chars().map(OverlayAction::Char).collect::<Vec<_>>());
+            for action in actions {apply_overlay_action(&mut state,&mut text,action,None,false);}
+            assert_eq!(text,EMOJI_DEV.0);
+            assert!(frame(&mut state,vec![],idle()).is_empty());
+            assert!(state.focus.exists(emoji_layout_key_id()));
+            state.focus.current=Some(emoji_layout_key_id());
+            assert!(frame(&mut state,vec![],a()).is_empty());
+            assert_eq!(state.current_language(),next);
+            assert_eq!(state.steam_extra_page,SteamExtraPage::Keyboard);
+            assert!(frame(&mut state,vec![],idle()).is_empty());
+            assert!(!state.focus.exists(EMOJI_DEV.id()));
+            assert!(!state.focus.exists(emoji_page_id(false)));
+            let entry=SteamExtraPage::Emoji.entry_id();
+            assert!(state.focus.exists(entry));
+            state.focus.current=Some(entry);
+            assert!(frame(&mut state,vec![],a()).is_empty());
+            assert!(frame(&mut state,vec![],idle()).is_empty());
+            assert_eq!(state.steam_emoji_page,0);
+            state.focus.current=Some(emoji_category_id(12));
+            assert!(frame(&mut state,vec![],a()).is_empty());
+            assert!(frame(&mut state,vec![],idle()).is_empty());
+            assert!(!state.focus.exists(EMOJI_DEV.id()));
+            assert!(state.focus.exists(EMOJI_RAINBOW.id()));
+            let pos=w41_cap_rect(&state,EMOJI_RAINBOW.id()).center();
+            let edge=|pressed| vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton{pos,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE},
+                Event::Touch{device_id:TouchDeviceId(1),id:TouchId(71),
+                    phase:if pressed {TouchPhase::Start}else{TouchPhase::End},pos,force:None},
+            ];
+            assert!(frame(&mut state,edge(true),idle()).is_empty());
+            let actions=frame(&mut state,edge(false),idle());
+            assert_eq!(actions,EMOJI_RAINBOW.0.chars().map(OverlayAction::Char).collect::<Vec<_>>());
+            for action in actions {apply_overlay_action(&mut state,&mut text,action,None,false);}
+            assert_eq!(text,format!("{}{}",EMOJI_DEV.0,EMOJI_RAINBOW.0));
+            apply_overlay_action(&mut state,&mut text,OverlayAction::Backspace,None,false);
+            assert_eq!(text,EMOJI_DEV.0,"variation selector and ZWJ are one grapheme");
+            apply_overlay_action(&mut state,&mut text,OverlayAction::Backspace,None,false);
+            assert!(text.is_empty(),"developer ZWJ remains one grapheme");
+        }
+    }
+}

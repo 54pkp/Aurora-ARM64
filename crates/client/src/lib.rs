@@ -2260,6 +2260,8 @@ pub enum Command {
     LoadSupportTickets,
     /// The messages in one support request.
     LoadSupportTicket { id: String, url: String },
+    /// Authenticated Support presentation read. The UI owns the revocable lease.
+    LoadScopedSupport { read: support::ReadRequest, url: Option<String> },
     /// Steam Guard, authenticator, phone, remembered devices (read only).
     LoadAccountSecurity,
     /// Purchase history: the first page, or the next after `cursor`.
@@ -2826,6 +2828,7 @@ impl std::fmt::Debug for Command {
             Command::MarkNotificationsRead { ids, .. } => f.debug_struct("MarkNotificationsRead").field("count", &ids.len()).finish(),
             Command::LoadSupportTickets => f.write_str("LoadSupportTickets"),
             Command::LoadSupportTicket { id, url } => f.debug_struct("LoadSupportTicket").field("id", id).field("url", url).finish(),
+        Command::LoadScopedSupport { .. } => f.write_str("LoadScopedSupport"),
             Command::LoadAccountSecurity => f.write_str("LoadAccountSecurity"),
             Command::LoadPurchases { language, cursor } => f.debug_struct("LoadPurchases").field("language", language).field("cursor", cursor).finish(),
             Command::LoadLicenses { language } => f.debug_struct("LoadLicenses").field("language", language).finish(),
@@ -3838,8 +3841,14 @@ pub enum Event {
     NotificationPopupOffer { proof: NotificationPopupProof, rows: Vec<model::Notification> },
     /// Repaint after a popup-only witness has retired; not an inbox mutation.
     NotificationPopupRetired,
+    // Legacy diagnostic callbacks; these have no authenticated UI cache authority.
     SupportTickets(Result<Vec<model::SupportTicket>, String>),
     SupportTicket { id: String, result: Result<Vec<model::SupportMessage>, String> },
+    SupportReadStarted { read: support::ReadRequest },
+    SupportReadFinished { read: support::ReadRequest, result: support::ReadResult },
+    /// Seed only the explicit local demo, never an authenticated account.
+    DemoSupportTickets(Vec<model::SupportTicket>),
+    DemoSupportTicket { id: String, messages: Vec<model::SupportMessage> },
     AccountSecurity(Result<model::AccountSecurity, String>),
     /// A page of purchase history; `more` is true when it continues the list.
     Purchases { more: bool, result: Result<model::PurchasePage, String> },

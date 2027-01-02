@@ -215,6 +215,20 @@ impl LoginEvents {
         }))
     }
 
+    /// Admit synchronously; the async provider gets one typed terminal callback.
+    /// The existing login lane still gates both events at synchronous enqueue.
+    pub(super) fn support_terminal(&self, read: crate::support::ReadRequest)
+        -> impl FnOnce(crate::support::ReadResult) + Send + 'static
+    {
+        (self.events)(Event::SupportReadStarted { read: read.clone() });
+        let sink = self.events.clone();
+        move |result| {
+            if read.live() && read.takes(&result) {
+                sink(Event::SupportReadFinished { read, result });
+            }
+        }
+    }
+
     /// The phase and exact actor ticket are checked before one terminal is
     /// forwarded. The dedicated LoginEvents lease owns synchronous enqueue,
     /// so replacing the lane cannot be raced by an old worker.
@@ -356,6 +370,8 @@ fn account_event(event: &Event) -> bool {
             | ProfileSaved { .. }
             | SupportTickets(_)
             | SupportTicket { .. }
+            | SupportReadStarted { .. }
+            | SupportReadFinished { .. }
             | TradeOfferSent { .. }
             | ItemListed { .. }
             | ListingCancelled { .. }
@@ -728,6 +744,36 @@ mod tests {
         assert!(rx.try_recv().is_err());
         (live.events)(Event::Wishlist(vec![(42, 0)]));
         assert!(matches!(rx.try_recv(), Ok(Event::Wishlist(list)) if list == [(42, 0)]));
+    }
+
+    #[test]
+    fn w53_support_callbacks_retire_with_view_or_login_and_preserve_typed_start() {
+        use crate::support::{ReadHandle, ReadResult, ReadTarget};
+        let (out, rx) = recorder();
+        let login = LoginEvents::new(&out);
+        let view = ReadHandle::new(7, 1, ReadTarget::List).unwrap();
+        let read = view.request().clone();
+        let old = login.support_terminal(read.clone());
+        assert!(matches!(rx.try_recv(), Ok(Event::SupportReadStarted { read: started }) if started.same(&read)));
+        drop(view);
+        old(ReadResult::List(Ok(Vec::new())));
+        assert!(rx.try_recv().is_err());
+
+        let view = ReadHandle::new(7, 1, ReadTarget::Ticket("same".into())).unwrap();
+        let read = view.request().clone();
+        let old_login = login.support_terminal(read.clone());
+        assert!(matches!(rx.try_recv(), Ok(Event::SupportReadStarted { read: started }) if started.same(&read)));
+        drop(login);
+        old_login(ReadResult::Ticket(Ok(Vec::new())));
+        assert!(rx.try_recv().is_err(), "live view does not grant retired login callback authority");
+
+        let next = LoginEvents::new(&out);
+        let view = ReadHandle::new(7, 2, ReadTarget::Ticket("same".into())).unwrap();
+        let read = view.request().clone();
+        let current = next.support_terminal(read.clone());
+        assert!(matches!(rx.try_recv(), Ok(Event::SupportReadStarted { read: started }) if started.same(&read)));
+        current(ReadResult::Ticket(Ok(Vec::new())));
+        assert!(matches!(rx.try_recv(), Ok(Event::SupportReadFinished { read: finished, result: ReadResult::Ticket(Ok(ref rows)) }) if finished.same(&read) && rows.is_empty()));
     }
 
     #[test]

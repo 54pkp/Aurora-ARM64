@@ -597,8 +597,22 @@ impl EmojiTintPopup {
         self.selected=match dir {
             Dir::Left=>(self.selected+n-1)%n,
             Dir::Right=>(self.selected+1)%n,
-            Dir::Up=>(self.selected+n-columns)%n,
-            Dir::Down=>(self.selected+columns)%n,
+            Dir::Up | Dir::Down => {
+                // The last actual row may have fewer tint pills. Move to the
+                // same column (or its nearest existing neighbor) in the next
+                // physical row, rather than wrapping a missing cell into this
+                // row via the flattened variant count.
+                let rows = n.div_ceil(columns);
+                let row = self.selected / columns;
+                let col = self.selected % columns;
+                let target_row = if dir == Dir::Up {
+                    (row + rows - 1) % rows
+                } else {
+                    (row + 1) % rows
+                };
+                let start = target_row * columns;
+                start + col.min(n - start - 1)
+            },
         };
         self.pointer_capture=None;
     }
@@ -16968,6 +16982,77 @@ mod tests {
                     }
                 }
             });
+        }
+    }
+
+
+    #[test]
+    fn m51l_wrapped_emoji_tints_navigate_the_real_short_row_and_emit_whole_variant() {
+        for (cols, width) in [(1, 70.0), (2, 120.0), (3, 175.0),
+                              (4, 245.0), (5, 285.0), (6, 340.0)] {
+            let screen = Rect::from_min_size(pos2(19.0, 13.0), vec2(width, 340.0));
+            let anchor = Rect::from_min_size(pos2(screen.left()+6.0, 165.0), vec2(24.0, 24.0));
+            let layout = steam_osk::layout_emoji_tint_popup(anchor, screen, 1.0).unwrap();
+            assert_eq!(layout.columns, cols);
+            assert_eq!(layout.pills.len(), 6);
+            let owner = Id::unique("m51l-synthetic-tint-owner");
+            let base = EMOJI_DEV;
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            for index in 0..6 {
+                let mut tint = EmojiTintPopup {
+                    anchor_id: base.id(), anchor_rect: anchor, target: Some(owner),
+                    viewport: egui::ViewportId::ROOT, category: 5, page: 1, base,
+                    variants: base.tint_variants().unwrap(), selected: index,
+                    pointer_capture: None,
+                };
+                for dir in [Dir::Down, Dir::Up, Dir::Left, Dir::Right] {
+                    tint.selected = index;
+                    tint.pointer_capture = ExtendedPointerCapture::begin(
+                        layout.pills[index].center(), layout.panel, screen, &layout.pills);
+                    assert!(tint.pointer_capture.is_some());
+                    let mut action = None;
+                    let mut out = ctx.run_ui(egui::RawInput {screen_rect: Some(screen), ..Default::default()}, |ui| {
+                        // The real product invokes step once when direction owns
+                        // the modal batch; the same actual geometry paints selection.
+                        tint.step(dir, layout.columns);
+                        steam_osk::paint_emoji_tint_popup(ui.painter(), &layout, tint.selected, 1.0);
+                        action = Some(tint.variants[tint.selected]);
+                    });
+                    textures.finish(&mut out);
+                    let picked = tint.selected;
+                    assert!(picked < layout.pills.len());
+                    assert!(tint.pointer_capture.is_none());
+                    if matches!(dir, Dir::Down | Dir::Up) {
+                        let rows = layout.pills.len().div_ceil(cols);
+                        let row = index / cols;
+                        let target_row = if dir == Dir::Down {(row+1)%rows} else {(row+rows-1)%rows};
+                        let wanted_x = layout.pills[index].center().x;
+                        let wanted_y = layout.pills[target_row*cols].center().y;
+                        let nearest = layout.pills.iter().enumerate()
+                            .filter(|(_, rect)|rect.center().y==wanted_y)
+                            .min_by(|(_,a),(_,b)|(a.center().x-wanted_x).abs()
+                                .total_cmp(&(b.center().x-wanted_x).abs())).unwrap().0;
+                        assert_eq!(picked, nearest, "vertical selection must follow the adjacent painted row, cols={cols} start={index} {dir:?}");
+                    } else {
+                        assert_eq!(picked, if dir==Dir::Left {(index+5)%6} else {(index+1)%6});
+                    }
+                    assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                        egui::Shape::Rect(r) if r.fill == egui::Color32::WHITE && r.rect==layout.pills[picked])));
+                    let item = action.unwrap();
+                    assert_eq!(item, TINT_DEVELOPER[picked]);
+                    let center = layout.pills[picked].center();
+                    let capture = ExtendedPointerCapture::begin(center, layout.panel, screen, &layout.pills).unwrap();
+                    assert_eq!(capture.finish(center, layout.panel, screen, &layout.pills),
+                        Some(ExtendedPointerRelease::Variant(picked)));
+                    let mut state = OskState::local_draft();
+                    state.sync_target(owner, "");
+                    let mut actions = Vec::new();
+                    emit_emoji_choice(&mut state, base.id(), item, 1.0, &mut actions);
+                    assert_eq!(actions, item.0.chars().map(OverlayAction::Char).collect::<Vec<_>>());
+                    assert_eq!(state.pending_emoji_edit.unwrap().item, item);
+                }
+            }
         }
     }
 

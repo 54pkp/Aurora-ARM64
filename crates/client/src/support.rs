@@ -1,6 +1,120 @@
 //! Steam Support (help.steampowered.com). It has no API, so your requests
 //! and their messages are read from its pages with your signed-in session.
 
+use std::sync::{Arc, Weak, atomic::{AtomicU64, Ordering}};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadTarget {
+    List,
+    Ticket(String),
+}
+
+/// The producer receives only a weak lease. It cannot keep a closed or
+/// superseded presentation alive while work is queued or in flight.
+#[derive(Clone, Debug)]
+pub struct ReadRequest {
+    owner: model::SteamId,
+    epoch: u64,
+    order: u64,
+    target: ReadTarget,
+    lease: Weak<()>,
+}
+
+pub struct ReadHandle {
+    request: ReadRequest,
+    _lease: Arc<()>,
+}
+
+impl ReadHandle {
+    pub fn new(owner: model::SteamId, epoch: u64, target: ReadTarget) -> Option<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        if owner == 0 || epoch == 0 || matches!(&target, ReadTarget::Ticket(id) if id.is_empty()) {
+            return None;
+        }
+        let mut order = NEXT.load(Ordering::Relaxed);
+        loop {
+            match NEXT.compare_exchange_weak(order, order.checked_add(1)?, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(current) => order = current,
+            }
+        }
+        let lease = Arc::new(());
+        let request = ReadRequest { owner, epoch, order, target, lease: Arc::downgrade(&lease) };
+        Some(Self { request, _lease: lease })
+    }
+
+    pub fn request(&self) -> &ReadRequest { &self.request }
+}
+
+#[derive(Clone, Debug)]
+pub enum ReadResult {
+    List(Result<Vec<model::SupportTicket>, String>),
+    Ticket(Result<Vec<model::SupportMessage>, String>),
+}
+
+impl ReadRequest {
+    pub fn target(&self) -> &ReadTarget { &self.target }
+
+    pub fn same(&self, other: &Self) -> bool {
+        (self.owner, self.epoch, self.order, &self.target)
+            == (other.owner, other.epoch, other.order, &other.target)
+            && Weak::ptr_eq(&self.lease, &other.lease)
+    }
+
+    pub(crate) fn live(&self) -> bool { self.lease.strong_count() != 0 }
+
+    pub(crate) fn current(&self, owner: model::SteamId, epoch: u64) -> bool {
+        (self.owner, self.epoch) == (owner, epoch) && self.live()
+    }
+
+    pub(crate) fn takes(&self, result: &ReadResult) -> bool {
+        matches!((&self.target, result), (ReadTarget::List, ReadResult::List(_))
+            | (ReadTarget::Ticket(_), ReadResult::Ticket(_)))
+    }
+}
+
+/// List and detail retire separately; the detail page has a single current
+/// conversation, not one independent mutable slot for every historical ID.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ReadSlots {
+    list: Option<(ReadRequest, bool)>,
+    detail: Option<(ReadRequest, bool)>,
+}
+
+impl ReadSlots {
+    fn slot(&self, read: &ReadRequest) -> &Option<(ReadRequest, bool)> {
+        match read.target() {
+            ReadTarget::List => &self.list,
+            ReadTarget::Ticket(_) => &self.detail,
+        }
+    }
+
+    fn slot_mut(&mut self, read: &ReadRequest) -> &mut Option<(ReadRequest, bool)> {
+        match read.target() {
+            ReadTarget::List => &mut self.list,
+            ReadTarget::Ticket(_) => &mut self.detail,
+        }
+    }
+
+    pub(crate) fn start(&mut self, read: &ReadRequest) {
+        let slot = self.slot_mut(read);
+        if slot.as_ref().is_none_or(|(current, _)| read.order > current.order) {
+            *slot = Some((read.clone(), false));
+        }
+    }
+
+    pub(crate) fn finish(&mut self, read: &ReadRequest, result: &ReadResult) -> bool {
+        let Some((current, finished)) = self.slot_mut(read) else { return false; };
+        if *finished || !current.same(read) || !read.takes(result) { return false; }
+        *finished = true;
+        true
+    }
+
+    pub(crate) fn finished(&self, read: &ReadRequest) -> bool {
+        self.slot(read).as_ref().is_some_and(|(current, finished)| *finished && current.same(read))
+    }
+}
+
 pub(crate) fn clean(s: &str) -> String {
     let mut out = String::new();
     let mut tag = false;

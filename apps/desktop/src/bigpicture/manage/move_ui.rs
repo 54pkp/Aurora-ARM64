@@ -5956,6 +5956,164 @@ fn w53_m30w_compact_move_target_reveals_inline_margin_and_missing_source_full_pa
 
 #[cfg(test)]
 #[test]
+fn m51o_cancelled_late_failure_cannot_authorize_other_app_or_remounted_target() {
+    fn volume(path: &str, mount: u64) -> LibraryId {
+        serde_json::from_value(serde_json::json!({
+            "root": path, "canonical": path, "boot": "fixture-boot", "mount": mount,
+            "unique_mount": mount, "mount_point": path, "device": mount,
+            "root_inode": 1, "apps_inode": 2, "apps_device": mount
+        })).unwrap()
+    }
+    let target = PathBuf::from("/fixture/target");
+    let selected = |mount| Selection::selected(volume("/fixture/source", 1),
+        volume("/fixture/target", mount)).unwrap();
+    let game = model::InstalledGame {
+        app_id: 91, name: "Same caption".into(), library: "/fixture/source".into(),
+        install_dir: "/fixture/source/steamapps/common/First".into(), size_on_disk: 4096,
+        last_updated: Some(10), last_update_bytes: None, last_played: None,
+        playtime_minutes: None, state: model::InstallState::Installed,
+    };
+    let replacement = model::InstalledGame {
+        app_id: 92, install_dir: "/fixture/source/steamapps/common/Second".into(), ..game.clone()
+    };
+    let old_visit = w39_example_visit();
+    let new_visit = Visit { frame: old_visit.frame + 1, epoch: old_visit.epoch + 1, ..old_visit };
+    let capacity = ReviewedSpace { bytes: 4 << 30, valid_until: std::time::Instant::now() + SPACE_REVIEW_TTL };
+    let make = |g: &model::InstalledGame, visit, mount| StartMoveReview {
+        visit, inventory: 12, opened_frame: visit.frame, copy: ReviewedCopy::new(g),
+        destination: target.clone(), selection: selected(mount), same_mount: false,
+        space: SpaceProbe::Ready(Ok(capacity)), shader_cache: ShaderProbe::Unavailable,
+        confirming: None, final_receipt: None, presented_space_action: None, presented_layout: None,
+    };
+    let mut old = make(&game, old_visit, 2);
+    let old_origin = old.origin();
+    let old_return = MoveReturn { origin: old_origin, selection: old.selection.clone(),
+        wake: old_visit.wake, inventory: 12 };
+    let mut proof = None;
+    old.recheck_with(|_, p| {
+        proof = p;
+        SpaceProbe::Checking { slot: SpaceSlot::default(),
+            deadline: std::time::Instant::now() + PROBE_TIMEOUT }
+    });
+    let old_weak = proof.as_ref().unwrap().1.clone();
+    assert!(old_weak.upgrade().unwrap().get().is_none());
+    let mut old = Some(old);
+    // Simulate cancellation occurring inside the formerly admitted worker
+    // read; its late shortfall answer is not a result for the next review.
+    let late = checked_move_space(|| Ok(capacity.bytes), proof, || true, || {
+        drop(old.take());
+        Err(MovePreflightError::InsufficientSpace { required_bytes: 9216, margin_bytes: 512, available_bytes: 4096 })
+    });
+    assert_eq!(late, Ok(capacity.bytes));
+    assert!(old_weak.upgrade().is_none());
+    let mut next = make(&replacement, new_visit, 3);
+    assert_ne!(next.origin(), old_origin);
+    assert!(!old_return.matches(next.origin(), new_visit.wake, 12, true, Some(&next.selection)));
+    assert!(next.confirming.is_none() && next.final_receipt.is_none());
+    let count = std::cell::Cell::new(0);
+    let enqueue = |_: &StartMoveReview| { count.set(count.get() + 1); true };
+    assert!(consume_reviewed_move(&mut next, &replacement, new_visit, 12, true, None,
+        |_,_| Ok(selected(3)), enqueue).is_err());
+    assert_eq!(count.get(), 0);
+    let recheck = |r: &mut StartMoveReview| r.recheck_with(|_, proof| {
+        let original = proof.as_ref().unwrap().0;
+        let free = checked_move_space(|| Ok(original.bytes), proof, || true, || Ok(original.bytes)).unwrap();
+        SpaceProbe::Ready(Ok(ReviewedSpace { bytes: free, ..original }))
+    });
+    recheck(&mut next);
+    assert!(consume_reviewed_move(&mut next, &replacement, new_visit, 12, true, None,
+        |_,_| Err(StorageError::Unavailable), enqueue).is_err());
+    assert!(next.final_receipt.is_none());
+    assert_eq!(count.get(), 0);
+    recheck(&mut next);
+    // Even a current positive capacity cannot admit an old/replacement
+    // selection when the mount changed again during the review.
+    assert!(consume_reviewed_move(&mut next, &replacement, new_visit, 12, true, None,
+        |_,_| Ok(selected(4)), enqueue).is_err());
+    assert!(next.final_receipt.is_none());
+    assert!(consume_reviewed_move(&mut next, &replacement, new_visit, 12, true, None,
+        |_,_| Ok(selected(3)), enqueue).is_err());
+    assert_eq!(count.get(), 0);
+    recheck(&mut next);
+    assert!(consume_reviewed_move(&mut next, &replacement, new_visit, 12, true, None,
+        |_,_| Ok(selected(3)), enqueue).is_ok());
+    assert!(consume_reviewed_move(&mut next, &replacement, new_visit, 12, true, None,
+        |_,_| Ok(selected(3)), enqueue).is_err());
+    assert_eq!(count.get(), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn m51o_shortfall_recheck_resize_cannot_inherit_a_ready_footer() {
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let cap = ReviewedSpace {
+        bytes: 8192, valid_until: std::time::Instant::now() + SPACE_REVIEW_TTL,
+    };
+    let positive = SpaceProbe::Ready(Ok(cap));
+    let mailbox = FinalSlot::default();
+    let short = checked_move_space(|| Ok(cap.bytes),
+        Some((cap, std::sync::Arc::downgrade(&mailbox))), || true,
+        || Err(MovePreflightError::InsufficientSpace {
+            required_bytes: 9216, margin_bytes: 512, available_bytes: 4096,
+        }));
+    assert_eq!(short, Err(StorageError::Insufficient { required: 9216, available: 4096 }));
+    assert!(mailbox.get().is_none());
+    assert_eq!(review_step(false, Some(cap.bytes), Some(&short)), ReviewStep::Wait);
+    assert_eq!(review_step(true, Some(cap.bytes), Some(&short)), ReviewStep::Cancel);
+    let error = SpaceProbe::Ready(Err(short.unwrap_err()));
+    let fresh = SpaceProbe::Ready(Ok(ReviewedSpace {
+        bytes: cap.bytes, valid_until: cap.valid_until + PROBE_TIMEOUT,
+    }));
+    let mut presented = None;
+    for (frame, height, ready, expected) in [
+        (1, 600.0, true, false), (2, 600.0, true, true),
+        (3, 145.0, true, false), (4, 600.0, true, false),
+        (5, 600.0, false, false), (6, 600.0, false, true), (7, 600.0, true, false),
+        (8, 600.0, true, true),
+    ] {
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(560.0, height));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            if ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard() { return; }
+            let s = 1.5;
+            let action = if !ready { error.confirmation_action(None) }
+                else if frame >= 7 { fresh.confirmation_action(None) }
+                else { positive.confirmation_action(None) };
+            let probe = if ready { Ok(cap.bytes) } else { short };
+            let caption = if ready { "Confirm move" } else { "Recheck storage" };
+            let wanted = [move_footer_label_width(ui, icons::X, "Cancel", s),
+                move_footer_label_width(ui, icons::DRIVES, caption, s)];
+            let (_, measure, _) = move_confirm_modal_layout(view, s, wanted, 300.0);
+            let rows = [
+                move_review_row(ui, measure.width(), if ready { "Space required: 7168 bytes".into() } else { "Space required: 9216 bytes".into() },
+                    w::font(17.0 * s), egui::Color32::WHITE),
+                move_review_row(ui, measure.width(), if ready { "8192 bytes free".into() }
+                    else { "4096 bytes free".into() }, w::font_semibold(17.5 * s), egui::Color32::WHITE),
+            ];
+            let gap = 8.0 * s;
+            let space_h = move_review_rows_height(&rows, gap);
+            let (card, body, [cancel, confirm]) = move_confirm_modal_layout_prioritized(
+                view, s, wanted, 420.0, if ready { space_h + 1.0 } else { 0.0 });
+            let clip = card.intersect(view);
+            let reviewed = if frame == 4 { Rect::from_min_size(body.min, vec2(body.width(), space_h * 0.5)) } else { body };
+            let pair = paint_move_review_priority(ui, reviewed, &rows, gap);
+            let footer = move_footer_label_visible(ui, confirm, clip, icons::DRIVES, caption, s);
+            let cancel_visible = move_footer_label_visible(ui, cancel, clip, icons::X, "Cancel", s);
+            assert!(cancel_visible, "cancel remains available at large font");
+            let visible = footer && move_space_action_readable(Some(&probe), pair);
+            if frame == 3 || frame == 4 {
+                assert!(!visible, "short viewport cannot expose unreviewed positive capacity consent");
+            } else {
+                assert!(visible, "full-size confirmed/recheck action is readable");
+            }
+            assert_eq!(observe_presented_space_action(&mut presented, action, frame, confirm, visible), expected);
+        });
+        textures.finish(&mut out);
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn w53_move_pending_note_and_confirm_gate_at_english_chinese_text_scales() {
     use client::MoveAdmissionDenial as Denial;
     use client::MoveAdmissionView as View;

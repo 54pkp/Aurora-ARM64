@@ -3,7 +3,7 @@
 //! their full conversations. Steam has no API for creating or answering
 //! requests, so those steps open the matching page on help.steampowered.com.
 
-use client::Command;
+use client::{Command, support::{ReadHandle, ReadTarget}};
 use egui::{Align, Align2, CornerRadius, Layout, Margin, Rect, Sense, Stroke, Ui, pos2, vec2};
 use extensions::{Ctx, Extension, Manifest, PageSpec};
 use i18n::t;
@@ -20,8 +20,9 @@ pub struct Support {
     search: String,
     open_ticket: Option<String>,
     requested: bool,
-    listing: bool,
-    asked: std::collections::HashSet<String>,
+    read_scope: Option<(model::SteamId, u64)>,
+    list_read: Option<ReadHandle>,
+    detail_read: Option<ReadHandle>,
 }
 
 fn clean_name(name: &str) -> String {
@@ -84,7 +85,7 @@ fn current_owner(steam_id: model::SteamId, account: &str) -> Option<model::Steam
 }
 
 fn can_read(ctx: &Ctx) -> bool {
-    ctx.state.steam_id != 0 && ctx.state.account != "demo" && ctx.state.online()
+    ctx.state.support_read_scope().is_some()
 }
 
 impl Support {
@@ -101,11 +102,52 @@ impl Support {
         false
     }
 
-    fn request_list(&mut self, ctx: &mut Ctx) {
-        if can_read(ctx) && !self.listing {
-            self.requested = true;
-            self.listing = true;
-            ctx.send(Command::LoadSupportTickets);
+    fn clear_reads(&mut self) {
+        self.list_read = None;
+        self.detail_read = None;
+        self.requested = false;
+    }
+
+    fn sync_read_scope(&mut self, scope: Option<(model::SteamId, u64)>) {
+        if self.read_scope != scope {
+            self.clear_reads();
+            self.read_scope = scope;
+        }
+    }
+
+    fn open_detail(&mut self, id: Option<String>) {
+        self.detail_read = None;
+        self.open_ticket = id;
+    }
+
+    fn request_list(&mut self, ctx: &Ctx) {
+        self.sync_read_scope(ctx.state.support_read_scope());
+        let Some((owner, epoch)) = self.read_scope else { return; };
+        if self.list_read.is_some() { return; }
+        let Some(handle) = ReadHandle::new(owner, epoch, ReadTarget::List) else { return; };
+        let read = handle.request().clone();
+        self.requested = true;
+        self.list_read = Some(handle);
+        ctx.send(Command::LoadScopedSupport { read, url: None });
+    }
+
+    fn request_detail(&mut self, ctx: &Ctx, id: String, url: String) -> bool {
+        self.sync_read_scope(ctx.state.support_read_scope());
+        let Some((owner, epoch)) = self.read_scope else { return false; };
+        if self.detail_read.is_some() { return false; }
+        let Some(handle) = ReadHandle::new(owner, epoch, ReadTarget::Ticket(id)) else { return false; };
+        let read = handle.request().clone();
+        self.detail_read = Some(handle);
+        ctx.send(Command::LoadScopedSupport { read, url: Some(url) });
+        true
+    }
+
+    fn sync_read_completions(&mut self, state: &client::State) {
+        if self.list_read.as_ref().is_some_and(|h| state.support_read_finished(h.request())) {
+            self.list_read = None;
+        }
+        if self.detail_read.as_ref().is_some_and(|h| state.support_read_finished(h.request())) {
+            self.detail_read = None;
         }
     }
 }
@@ -124,15 +166,15 @@ impl Extension for Support {
         self.game = arg.and_then(|a| a.strip_prefix("game:")).and_then(|a| a.parse().ok()).filter(|id| *id != 0);
         self.search.clear();
         // "ticket:HTGDW5X4C6B4HT" (from a notification) opens that request.
-        self.open_ticket = arg
+        self.clear_reads();
+        self.open_detail(arg
             .and_then(|a| a.strip_prefix("ticket:"))
             .map(str::trim)
             .filter(|id| !id.is_empty())
-            .map(String::from);
-        self.requested = self.listing;
+            .map(String::from));
     }
 
-    fn on_event(&mut self, event: &client::Event, _ctx: &mut Ctx) {
+    fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
         if let client::Event::LoggedIn { steam_id, account } = event {
             self.sync_account(current_owner(*steam_id, account));
         } else if super::community_home::viewer_changed(&mut self.owner, event)
@@ -140,22 +182,14 @@ impl Extension for Support {
         {
             *self = Self { bound: true, ..Self::default() };
         }
-        match event {
-            client::Event::SupportTickets(_) => self.listing = false,
-            client::Event::SupportTicket { id, .. } => {
-                self.asked.remove(id);
-            }
-            client::Event::Link(link) if *link != client::Link::Online => {
-                self.listing = false;
-                self.requested = false;
-                self.asked.clear();
-            }
-            _ => {}
-        }
+        self.sync_read_scope(ctx.state.support_read_scope());
+        self.sync_read_completions(ctx.state);
     }
 
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
         self.sync_account(current_owner(ctx.state.steam_id, &ctx.state.account));
+        self.sync_read_scope(ctx.state.support_read_scope());
+        self.sync_read_completions(ctx.state);
         let t = ctx.theme.clone();
         if !self.requested {
             self.request_list(ctx);
@@ -419,7 +453,7 @@ impl Support {
                         w::skeleton(ui, t, r.shrink2(vec2(0.0, 4.0)), t.corner_small());
                     }
                 }
-                Some(Err(_)) if self.listing => {
+                Some(Err(_)) if self.list_read.is_some() => {
                     ui.spinner();
                 }
                 Some(Err(e)) => {
@@ -460,7 +494,7 @@ impl Support {
                         p.with_clip_rect(row_clip)
                             .galley(pos2(status_x, status_y), status_galley, color);
                         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&tk.title).clicked() {
-                            self.open_ticket = Some(tk.id.clone());
+                            self.open_detail(Some(tk.id.clone()));
                         }
                     }
                 }
@@ -473,6 +507,8 @@ impl Support {
     }
 
     fn conversation(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: &str) {
+        self.sync_read_scope(ctx.state.support_read_scope());
+        self.sync_read_completions(ctx.state);
         // Notifications give the code without dashes; the list has them.
         let plain = |s: &str| s.replace('-', "");
         let code = plain(id);
@@ -480,7 +516,7 @@ impl Support {
             .and_then(|l| l.iter().find(|x| !code.is_empty() && plain(&x.id) == code)).cloned();
         ui.horizontal(|ui| {
             if w::button(ui, t, Some(icons::ARROW_LEFT), t!("Back"), w::Kind::Ghost, w::Size::Sm).clicked() {
-                self.open_ticket = None;
+                self.open_detail(None);
             }
             if let Some(tk) = &ticket {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -498,7 +534,7 @@ impl Support {
         let Some(tk) = ticket else {
             if !can_read(ctx) {
                 ui.label(w::text(t!("You're offline"), 13.0, t.text_dim));
-            } else if self.listing {
+            } else if self.list_read.is_some() {
                 ui.spinner();
             } else {
                 ui.label(w::text(t!("This support request is unavailable."), 14.0, t.text_dim));
@@ -513,7 +549,8 @@ impl Support {
         ui.add_space(12.0);
         let online = can_read(ctx);
         let messages = ctx.state.support_messages.get(&tk.id);
-        let pending = self.asked.contains(&tk.id);
+        let pending = self.detail_read.as_ref().is_some_and(|read|
+            matches!(read.request().target(), ReadTarget::Ticket(id) if id == &tk.id));
         // The service can return message headers with no renderable body.
         // Use the same parsed blocks for retry eligibility and for display.
         let parsed = messages.and_then(|result| result.as_ref().ok())
@@ -523,8 +560,7 @@ impl Support {
             || parsed.as_ref().is_some_and(|messages| messages.iter().all(|(_, blocks)| blocks.is_empty()));
         let retry = retryable && online && !pending
             && w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Sm).clicked();
-        if online && (messages.is_none() || retry) && self.asked.insert(tk.id.clone()) {
-            ctx.send(Command::LoadSupportTicket { id: tk.id, url: tk.url });
+        if online && (messages.is_none() || retry) && self.request_detail(ctx, tk.id, tk.url) {
             ui.spinner();
             return;
         }
@@ -667,8 +703,19 @@ mod tests {
     fn online_state() -> client::State {
         let mut state = client::State::default();
         state.apply(&client::Event::LoggedIn { steam_id: 76561198000000042, account: "fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: 76561198000000042, epoch: 1 });
         state.apply(&client::Event::Link(client::Link::Online));
         state
+    }
+
+    fn fixture_receipt(state: &mut client::State, target: ReadTarget, result: client::support::ReadResult) -> client::Event {
+        let (owner, epoch) = state.support_read_scope().expect("fixture has a live request scope");
+        let hold = ReadHandle::new(owner, epoch, target).unwrap();
+        let read = hold.request().clone();
+        state.apply(&client::Event::SupportReadStarted { read: read.clone() });
+        let event = client::Event::SupportReadFinished { read, result };
+        state.apply(&event);
+        event
     }
 
     #[test]
@@ -704,7 +751,7 @@ mod tests {
                     updated: "Oct 31, 2026".into(),
                     url: "https://help.steampowered.com/en/wizard/HelpRequest/HT-LONG-53".into(),
                 };
-                state.apply(&client::Event::SupportTickets(Ok(vec![ticket.clone()])));
+                fixture_receipt(&mut state, ReadTarget::List, client::support::ReadResult::List(Ok(vec![ticket.clone()])));
 
                 for width in [760.0_f32, 860.0_f32] {
                     let mut page = Support::default();
@@ -803,15 +850,12 @@ mod tests {
             url: "https://help.steampowered.com/en/wizard/HelpRequest/HT-NARROW-1".into(),
             ..Default::default()
         };
-        state.apply(&client::Event::SupportTickets(Ok(vec![ticket])));
-        state.apply(&client::Event::SupportTicket {
-            id: "HT-NARROW-1".into(),
-            result: Ok(vec![model::SupportMessage {
+        fixture_receipt(&mut state, ReadTarget::List, client::support::ReadResult::List(Ok(vec![ticket])));
+        fixture_receipt(&mut state, ReadTarget::Ticket("HT-NARROW-1".into()), client::support::ReadResult::Ticket(Ok(vec![model::SupportMessage {
                 from_steam: true,
                 header: "Support".into(),
                 html: "<p>Synthetic reply body</p>".into(),
-            }]),
-        });
+            }])));
         let mut page = Support::default();
         page.on_navigate("support", Some("ticket:HT-NARROW-1"));
         let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
@@ -834,8 +878,8 @@ mod tests {
         let mut actions = Vec::new();
 
         let mut state = online_state();
-        let err_event = client::Event::SupportTickets(Err("synthetic timeout".into()));
-        state.apply(&err_event);
+        let err_event = fixture_receipt(&mut state, ReadTarget::List,
+            client::support::ReadResult::List(Err("synthetic timeout".into())));
 
         let mut page = Support::default();
         page.on_navigate("support", Some("ticket:"));
@@ -880,14 +924,12 @@ mod tests {
             textures.finish(&mut release);
         }
 
-        assert!(page.listing, "clicking refresh after failure must enter listing state");
-        let mut requested_reload = false;
-        while let Ok(cmd) = rx.try_recv() {
-            if matches!(cmd, client::Command::LoadSupportTickets) {
-                requested_reload = true;
-            }
-        }
-        assert!(requested_reload, "clicking refresh after failure must emit LoadSupportTickets");
+        assert!(page.list_read.is_some(), "clicking refresh after failure must enter listing state");
+        let Command::LoadScopedSupport { read, url: None } = rx.try_recv()
+            .expect("clicking refresh after failure must emit a scoped list command") else { panic!("expected list command"); };
+        assert_eq!(read.target(), &ReadTarget::List);
+        assert!(rx.try_recv().is_err(), "only one list retry");
+        state.apply(&client::Event::SupportReadStarted { read: read.clone() });
 
         // While retry is in flight, stale error must be replaced by a loading indicator.
         {
@@ -908,7 +950,7 @@ mod tests {
         }
 
         // Once tickets arrive, listing clears and the ticket list renders.
-        let ok_event = client::Event::SupportTickets(Ok(vec![model::SupportTicket {
+        let ok_event = client::Event::SupportReadFinished { read, result: client::support::ReadResult::List(Ok(vec![model::SupportTicket {
             id: "HT-OK-99".into(),
             title: "Recovered ticket".into(),
             area: "Purchases".into(),
@@ -917,7 +959,7 @@ mod tests {
             updated: "Now".into(),
             url: "https://help.steampowered.com/en/wizard/HelpRequest/HT-OK-99".into(),
             ..Default::default()
-        }]));
+        }])) };
         state.apply(&ok_event);
         {
             let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
@@ -926,7 +968,7 @@ mod tests {
                 page.page("support", ui, &mut ctx);
             });
             textures.finish(&mut out);
-            assert!(!page.listing);
+            assert!(page.list_read.is_none());
             let texts = collect_texts(&out);
             assert!(texts.iter().any(|item| item.text == "Recovered ticket"));
         }
@@ -948,15 +990,14 @@ mod tests {
         let mut page = Support::default();
         page.on_navigate("support", Some("ticket:HT-EMPTY-53"));
         let mut state = online_state();
-        state.apply(&client::Event::SupportTickets(Ok(vec![model::SupportTicket {
+        fixture_receipt(&mut state, ReadTarget::List, client::support::ReadResult::List(Ok(vec![model::SupportTicket {
             id: id.into(), title: "Synthetic support request".into(), url: url.into(),
             ..Default::default()
         }])));
-        let blank = client::Event::SupportTicket {
-            id: id.into(),
-            result: Ok(vec![model::SupportMessage { from_steam: true, header: "Synthetic author".into(), html: "<p>&nbsp;</p>".into() }]),
-        };
-        state.apply(&blank);
+        fixture_receipt(&mut state, ReadTarget::Ticket(id.into()),
+            client::support::ReadResult::Ticket(Ok(vec![model::SupportMessage {
+                from_steam: true, header: "Synthetic author".into(), html: "<p>&nbsp;</p>".into(),
+            }])));
         let offline = client::Event::Link(client::Link::Offline);
         state.apply(&offline);
 
@@ -985,35 +1026,232 @@ mod tests {
         page.on_navigate("support", Some("ticket:HT-EMPTY-53"));
 
         state.apply(&client::Event::Link(client::Link::Online));
+        state.apply(&client::Event::LaunchEpoch { owner: 76561198000000042, epoch: 2 });
         let online_texts = render(&mut page, &state, None, None);
         assert!(online_texts.iter().any(|item| item.text == t!("No readable messages. Open the request on Steam Support.")));
         let retry = online_texts.iter().find(|item| item.text.ends_with(retry_label))
             .expect("a rendered unreadable body must expose retry after reconnect").rect.center();
         render(&mut page, &state, None, Some((retry, true)));
         render(&mut page, &state, None, Some((retry, false)));
-        match rx.try_recv().expect("retry must emit one offline-fixture read command") {
-            Command::LoadSupportTicket { id: got, url: got_url } => {
-                assert_eq!(got, id);
-                assert_eq!(got_url, url);
-            }
-            _ => panic!("expected a read-only request for the current ticket"),
-        }
+        let Command::LoadScopedSupport { read, url: Some(got_url) } =
+            rx.try_recv().expect("retry must emit one offline-fixture read command")
+        else { panic!("expected a read-only request for the current ticket"); };
+        assert_eq!(read.target(), &ReadTarget::Ticket(id.into()));
+        assert_eq!(got_url, url);
+        state.apply(&client::Event::SupportReadStarted { read: read.clone() });
         assert!(!has_retry(&render(&mut page, &state, None, None)));
         assert!(rx.try_recv().is_err(), "pending detail must not duplicate the read");
 
-        let recovered = client::Event::SupportTicket {
-            id: id.into(),
-            result: Ok(vec![model::SupportMessage { from_steam: true, header: "Synthetic author".into(), html: "<p>Recovered body.</p>".into() }]),
+        let recovered = client::Event::SupportReadFinished {
+            read,
+            result: client::support::ReadResult::Ticket(Ok(vec![model::SupportMessage {
+                from_steam: true, header: "Synthetic author".into(), html: "<p>Recovered body.</p>".into(),
+            }])),
         };
         state.apply(&recovered);
         let texts = render(&mut page, &state, Some(&recovered), None);
         assert!(!has_retry(&texts), "readable content must not offer the empty-detail retry");
         assert!(texts.iter().any(|item| item.text.contains("Recovered body.")));
-        assert!(!page.asked.contains(id));
+        assert!(page.detail_read.is_none());
         let back = texts.iter().find(|item| item.text.ends_with(t!("Back"))).expect("Back stays available").rect.center();
         render(&mut page, &state, None, Some((back, true)));
         render(&mut page, &state, None, Some((back, false)));
         assert!(page.open_ticket.is_none(), "Back must leave the detail");
         assert!(rx.try_recv().is_err(), "Back must not submit or enqueue a read");
+    }
+
+    struct ReadFixture {
+        state: client::State,
+        theme: Theme,
+        local: local::LocalState,
+        client: client::Client,
+        rx: tokio::sync::mpsc::UnboundedReceiver<Command>,
+        registry: extensions::Registry,
+        actions: Vec<extensions::Action>,
+    }
+
+    impl ReadFixture {
+        fn new() -> Self {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            Self { state: online_state(), theme: Theme::default(), local: local::LocalState::default(),
+                client: client::Client::from_sender(tx), rx, registry: extensions::Registry::default(), actions: Vec::new() }
+        }
+
+        fn ctx(&mut self) -> Ctx<'_> {
+            Ctx::new(&self.state, &self.local, &self.theme, 1.0, &self.client, &mut self.registry, &mut self.actions)
+        }
+
+        fn deliver(&mut self, page: &mut Support, event: client::Event) {
+            self.state.apply(&event);
+            page.on_event(&event, &mut self.ctx());
+        }
+
+        fn begin(&mut self, page: &mut Support, target: ReadTarget) -> client::support::ReadRequest {
+            let wanted_url = match &target {
+                ReadTarget::List => { page.request_list(&self.ctx()); None }
+                ReadTarget::Ticket(id) => {
+                    let url = format!("{HELP}HelpRequest/{id}");
+                    assert!(page.request_detail(&self.ctx(), id.clone(), url.clone()));
+                    Some(url)
+                }
+            };
+            let Command::LoadScopedSupport { read, url } = self.rx.try_recv().expect("real Support read command")
+            else { panic!("expected Support read command"); };
+            assert_eq!(read.target(), &target);
+            assert_eq!(url, wanted_url);
+            self.deliver(page, client::Event::SupportReadStarted { read: read.clone() });
+            read
+        }
+
+        fn finish(&mut self, page: &mut Support, read: client::support::ReadRequest, result: client::support::ReadResult) {
+            self.deliver(page, client::Event::SupportReadFinished { read, result });
+        }
+    }
+
+    // Preserve the independently useful older cross-ID, game and no-hit route
+    // regression, now with the real request/State/observer contract.
+    #[test]
+    fn w53_support_distinct_late_receipts_do_not_replace_new_route() {
+        use client::support::ReadResult;
+        let mut f = ReadFixture::new();
+        let mut page = Support::default();
+        page.on_navigate("support", Some("ticket:OLD"));
+        let old_list = f.begin(&mut page, ReadTarget::List);
+        let old = f.begin(&mut page, ReadTarget::Ticket("OLD".into()));
+
+        page.on_navigate("support", Some("game:123"));
+        page.search = "unmatched synthetic search".into();
+        f.finish(&mut page, old.clone(), ReadResult::Ticket(Ok(Vec::new())));
+        assert_eq!(page.game, Some(123));
+        assert!(page.open_ticket.is_none());
+        assert_eq!(page.search, "unmatched synthetic search");
+        assert!(page.detail_read.is_none());
+        f.finish(&mut page, old_list.clone(), ReadResult::List(Ok(Vec::new())));
+        assert!(page.list_read.is_none());
+        assert_eq!(page.game, Some(123));
+        assert!(page.open_ticket.is_none());
+        assert_eq!(page.search, "unmatched synthetic search");
+
+        f.deliver(&mut page, client::Event::Link(client::Link::Offline));
+        f.deliver(&mut page, client::Event::Link(client::Link::Online));
+        f.deliver(&mut page, client::Event::LaunchEpoch { owner: 76561198000000042, epoch: 2 });
+        page.on_navigate("support", Some("ticket:NEW"));
+        let current = f.begin(&mut page, ReadTarget::Ticket("NEW".into()));
+        f.finish(&mut page, old, ReadResult::Ticket(Err("late synthetic failure".into())));
+        assert_eq!(page.open_ticket.as_deref(), Some("NEW"));
+        assert!(page.game.is_none());
+        assert!(page.detail_read.is_some(), "a distinct late reply must not finish the new detail");
+        f.finish(&mut page, old_list, ReadResult::List(Err("late synthetic list failure".into())));
+        assert_eq!(page.open_ticket.as_deref(), Some("NEW"));
+        assert!(page.detail_read.is_some());
+        f.finish(&mut page, current, ReadResult::Ticket(Ok(Vec::new())));
+        assert_eq!(page.open_ticket.as_deref(), Some("NEW"));
+        assert!(page.detail_read.is_none());
+        assert!(f.rx.try_recv().is_err(), "route/event reduction must not issue another command");
+        assert!(f.actions.is_empty(), "late replies must not enqueue navigation");
+    }
+
+    #[test]
+    fn w53_support_same_id_reentry_read_order_is_independent_per_lane() {
+        use client::support::ReadResult;
+        for old_first in [true, false] {
+            let mut f = ReadFixture::new();
+            let mut page = Support::default();
+            let target = ReadTarget::Ticket("HT-SAME".into());
+            page.on_navigate("support", Some("ticket:HT-SAME"));
+            let old_list = f.begin(&mut page, ReadTarget::List);
+            let old_detail = f.begin(&mut page, target.clone());
+            // B/Back retires only the conversation. A new outside visit
+            // retires the list as well, even if the selected ticket ID is identical.
+            page.open_detail(None);
+            assert!(page.detail_read.is_none() && page.list_read.is_some());
+            page.on_navigate("support", Some("ticket:HT-SAME"));
+            let new_list = f.begin(&mut page, ReadTarget::List);
+            let new_detail = f.begin(&mut page, target);
+            let old_list_out = ReadResult::List(Err("retired list".into()));
+            let old_detail_out = ReadResult::Ticket(Err("retired detail".into()));
+            if old_first {
+                f.finish(&mut page, old_detail.clone(), old_detail_out.clone());
+                f.finish(&mut page, old_list.clone(), old_list_out.clone());
+                assert!(page.list_read.is_some() && page.detail_read.is_some());
+                assert!(f.state.support_tickets.is_none() && !f.state.support_messages.contains_key("HT-SAME"));
+            }
+            f.finish(&mut page, new_list.clone(), ReadResult::List(Ok(Vec::new())));
+            assert!(page.list_read.is_none() && page.detail_read.is_some(), "list completion cannot finish detail");
+            f.finish(&mut page, new_detail.clone(), ReadResult::List(Err("wrong result kind".into())));
+            assert!(page.detail_read.is_some(), "a wrong result kind cannot consume the request");
+            f.finish(&mut page, new_detail.clone(), ReadResult::Ticket(Ok(vec![model::SupportMessage {
+                header: "fresh detail".into(), html: "<p>fresh</p>".into(), from_steam: true,
+            }])));
+            assert!(page.detail_read.is_none());
+            f.finish(&mut page, old_list, old_list_out);
+            f.finish(&mut page, old_detail, old_detail_out);
+            f.finish(&mut page, new_detail, ReadResult::Ticket(Err("duplicate".into())));
+            assert!(matches!(&f.state.support_tickets, Some(Ok(rows)) if rows.is_empty()));
+            assert_eq!(f.state.support_messages["HT-SAME"].as_ref().unwrap()[0].header, "fresh detail");
+            assert_eq!(page.open_ticket.as_deref(), Some("HT-SAME"));
+            assert!(f.rx.try_recv().is_err() && f.actions.is_empty());
+        }
+    }
+
+    #[test]
+    fn w53_support_history_back_preserves_no_hit_search_and_game_origin() {
+        crate::builtin::with_language(i18n::Lang::English, || {
+            for origin in [None, Some("game:123")] {
+                let egui = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                ui::install_fonts(&egui);
+                let theme = Theme::default();
+                let local = local::LocalState::default();
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let client = client::Client::from_sender(tx);
+                let mut registry = extensions::Registry::default();
+                let mut actions = Vec::new();
+                let mut state = online_state();
+                let id = "HT-ROUTE-53";
+                let title = "Synthetic history route";
+                fixture_receipt(&mut state, ReadTarget::List, client::support::ReadResult::List(Ok(vec![model::SupportTicket {
+                    id: id.into(), title: title.into(), area: "Fixture".into(),
+                    ..Default::default()
+                }])));
+                let offline = client::Event::Link(client::Link::Offline);
+                state.apply(&offline);
+                let mut page = Support::default();
+                page.on_navigate("support", origin);
+                page.search = "no-hit-53".into();
+                let mut render = |page: &mut Support, event: Option<&client::Event>, click| {
+                    let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+                    if let Some(event) = event {
+                        page.on_event(event, &mut ctx);
+                    }
+                    let mut out = egui.run_ui(raw_input(vec2(1280.0, 1400.0), click), |ui| {
+                        page.page("support", ui, &mut ctx);
+                    });
+                    textures.finish(&mut out);
+                    collect_texts(&out)
+                };
+                let parent = render(&mut page, Some(&offline), None);
+                let parent_label = if origin.is_some() { t!("All topics") } else { t!("No games match.") };
+                assert!(parent.iter().any(|p| p.text.ends_with(parent_label)));
+                let history = parent.iter().find(|p| p.text == title)
+                    .expect("synthetic history row on origin").rect.center();
+                render(&mut page, None, Some((history, true)));
+                render(&mut page, None, Some((history, false)));
+                assert_eq!(page.open_ticket.as_deref(), Some(id), "real history row activation");
+                let detail = render(&mut page, None, None);
+                assert!(detail.iter().any(|p| p.text == t!("You're offline")));
+                let back = detail.iter().find(|p| p.text.ends_with(t!("Back")))
+                    .expect("offline Back stays available").rect.center();
+                render(&mut page, None, Some((back, true)));
+                render(&mut page, None, Some((back, false)));
+                assert!(page.open_ticket.is_none());
+                let restored = render(&mut page, None, None);
+                assert!(restored.iter().any(|p| p.text.ends_with(parent_label)));
+                assert_eq!(page.game, origin.map(|_| 123));
+                assert_eq!(page.search, "no-hit-53");
+                assert!(rx.try_recv().is_err(), "offline route and Back must not enqueue a read or write");
+                assert!(actions.is_empty(), "local Back returns to its origin rather than external navigation");
+            }
+        });
     }
 }

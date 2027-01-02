@@ -15301,6 +15301,7 @@ async fn online(
                     }
                 }
                 Some(Command::LoadSupportTickets) => st.support_tickets(sink),
+                Some(Command::LoadScopedSupport { read, url }) => st.load_scoped_support(read, url),
                 Some(Command::LoadAccountSecurity) => {
                     let (conn, sink) = (st.conn.clone(), sink.clone());
                     tokio::spawn(async move { sink(Event::AccountSecurity(crate::account::security(&conn).await)) });
@@ -20252,6 +20253,37 @@ impl Online {
         } else {
             sink(Event::NotificationReadReceipt { request: read, confirmed: false });
         }
+    }
+
+    fn load_scoped_support(&self, read: crate::support::ReadRequest, url: Option<String>) {
+        use crate::support::{ReadResult, ReadTarget};
+        if self.link != Link::Online || self.account == "demo" || !read.current(self.me, self.launch_epoch) {
+            return;
+        }
+        let (list, url) = match (read.target(), url) {
+            (ReadTarget::List, None) => (true, Ok("https://help.steampowered.com/en/wizard/HelpRequests".to_owned())),
+            (ReadTarget::Ticket(_), Some(url)) => (false, validate_support_ticket_url(&url).map(|u| u.to_string())),
+            _ => return,
+        };
+        let complete = self.profile_events.support_terminal(read.clone());
+        let url = match url {
+            Ok(url) => url,
+            Err(error) => { complete(ReadResult::Ticket(Err(error))); return; }
+        };
+        let owner = self.me;
+        self.with_web(&self.profile_events.events, move |web, _| async move {
+            if !read.live() { return; }
+            let body = match web {
+                Err(e) => Err(e),
+                Ok(web) if web.me == owner => crate::market::page(&web, &url).await,
+                _ => Err("Support session changed.".into()),
+            };
+            complete(if list {
+                ReadResult::List(body.map(|body| crate::support::parse_tickets(&body)))
+            } else {
+                ReadResult::Ticket(body.map(|body| crate::support::parse_messages(&body)))
+            });
+        });
     }
 
     fn support_tickets(&self, sink: &Sink) {
